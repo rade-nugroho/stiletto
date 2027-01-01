@@ -12,8 +12,8 @@ priv struct Acct {
     code: u32
     /// Bumped when the account is destroyed, so its old slots stop matching.
     generation: u32
-    /// Its storage holds nothing the chain knows of: it was created or destroyed here, or never used. An account that only
-    /// lost its code may have some: a delegation (EIP-7702) can write, and be taken back.
+    /// Its storage holds nothing the chain knows of: it was created or destroyed here. Any other account may have some, even
+    /// without code or nonce: a delegation (EIP-7702) can be taken back, and some contracts from before EIP-161 left only storage.
     fresh: bool
     /// The transaction that last touched it; warm when equal to the current one.
     warm: u64
@@ -143,7 +143,7 @@ priv fn account(mut w: World, address: stiletto.codec.Address) -> u64 needs { St
     let i = w.accounts.len()
     let code = intern(mut w, a.code)
     w.accounts.push(Acct {
-        address, nonce: a.nonce, balance: a.balance, code, generation: 0, fresh: code == 0 && a.nonce == 0, warm: 0, created: 0, destroyed: false
+        address, nonce: a.nonce, balance: a.balance, code, generation: 0, fresh: false, warm: 0, created: 0, destroyed: false
     })
     w.account_index.insert(address, i.to_u32())
     i

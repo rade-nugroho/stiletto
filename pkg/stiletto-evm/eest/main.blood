@@ -1,0 +1,102 @@
+namespace stiletto.eest
+
+/// Counts for the cases of one fork, or of one reason to skip.
+priv struct Tally { name: str, passed: u64 = 0, failed: u64 = 0, skipped: u64 = 0 }
+
+priv struct Report { tallies: Vec<Tally>, failures: Vec<str> }
+
+priv fn add(mut r: Report, t: Tally) {
+    for i in 0..r.tallies.len() {
+        if r.tallies[i].name == t.name {
+            r.tallies[i].passed += t.passed
+            r.tallies[i].failed += t.failed
+            r.tallies[i].skipped += t.skipped
+            return
+        }
+    }
+    r.tallies.push(t.clone())
+}
+
+/// Every `.json` file at or below `path`.
+priv fn find_files(path: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.ends_with(".json") {
+        out.push(path.clone())
+        return
+    }
+    for e in std.sys.Fs.list(path)? {
+        if e.kind is .Dir || e.name.ends_with(".json") { find_files(std.path.join(path, e.name), mut out)? }
+    }
+}
+
+/// Runs every case of one test, fork by fork. What is skipped gets a count of its own, by name.
+priv fn run_test(name: str, t: std.json.Cursor, mut r: Report) fails { stiletto.codec.BadJson } {
+    let .Some(posts) = stiletto.codec.maybe(t, "post")? else {
+        add(mut r, Tally { name: "not a state_test", skipped: 1 })
+        return
+    }
+    while next_entry(mut posts, "post")? is .Some(post) {
+        let fork_name = field_name(post)
+        let tally = Tally { name: fork_name.clone() }
+        let cases = post.value
+        while stiletto.codec.next_item(mut cases, "post")? is .Some(case) {
+            let .Some(fork) = stiletto.codec.Fork.parse(fork_name) else {
+                tally.skipped += 1
+                continue
+            }
+            // `Machine.apply` leaves the block's gas limit to its caller, so this rule is the node's.
+            if stiletto.codec.maybe(case, "expectException")? is .Some(v) && stiletto.codec.read_text(v, "expectException")? == "TransactionException.GAS_ALLOWANCE_EXCEEDED" {
+                add(mut r, Tally { name: "$fork_name, block gas limit", skipped: 1 })
+                continue
+            }
+            let why = run_case(t, case, fork, fork_name) catch {
+                stiletto.codec.BadJson { what } => "bad fixture: $what"
+                stiletto.evm.StateError { what } => what
+            }
+            if why.is_empty() {
+                tally.passed += 1
+            } else {
+                tally.failed += 1
+                r.failures.push("$name [$fork_name]: $why")
+            }
+        }
+        add(mut r, tally)
+    }
+}
+
+priv fn run_file(path: str) -> Report needs { std.sys.Fs } {
+    let r = Report { tallies: [], failures: [] }
+    let why = ""
+    try {
+        let doc = std.json.Cursor.new(std.sys.Fs.read(path)?)
+        while next_entry(mut doc, "file")? is .Some(f) { run_test(field_name(f), f.value, mut r)? }
+    } catch {
+        std.sys.IoError { .. } => why = "cannot be read"
+        stiletto.codec.BadJson { what } => why = "bad fixture: $what"
+    }
+    if !why.is_empty() {
+        add(mut r, Tally { name: "unreadable file", failed: 1 })
+        r.failures.push("$path: $why")
+    }
+    r
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let files: Vec<str> = []
+        for a in std.os.args() { find_files(a, mut files)? }
+        let total = Report { tallies: [], failures: [] }
+        let reports = std.tasks.par_map_dynamic(files, 1) { f => run_file(f) }
+        for r in reports {
+            for t in r.tallies { add(mut total, t) }
+            for f in r.failures { total.failures.push(f.clone()) }
+        }
+        for f in total.failures { std.sys.Stdio.write_out("FAIL $f\n")? }
+        let passed: u64 = 0
+        for t in total.tallies {
+            passed += t.passed
+            std.sys.Stdio.write_out("${t.name}: ${t.passed} passed, ${t.failed} failed, ${t.skipped} skipped\n")?
+        }
+        // Nothing run is not a success.
+        if total.failures.is_empty() && passed > 0 { 0 } else { 1 }
+    }
+}

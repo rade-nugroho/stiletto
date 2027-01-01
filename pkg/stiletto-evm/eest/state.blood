@@ -1,0 +1,193 @@
+namespace stiletto.eest
+
+/// Fixtures are trusted input, so a fixed hash key is fine here.
+priv const KEY: std.crypto.SipKey = std.crypto.SipKey.from_bytes([1; 16])
+
+/// One account of a fixture's `pre` or `state`.
+priv struct Entry { address: stiletto.codec.Address, account: stiletto.evm.Account, slots: Vec<(uint.U256, uint.U256)> }
+
+priv fn find(list: Vec<Entry>, a: stiletto.codec.Address) -> Option<u64> {
+    for i in 0..list.len() { if list[i].address == a { return .Some(i) } }
+    .None
+}
+
+priv fn slot_of(e: Entry, slot: uint.U256) -> uint.U256 {
+    for s in e.slots { if s.0 == slot { return s.1 } }
+    uint.U256.ZERO
+}
+
+/// The chain as a fixture's `pre` describes it. Block `n` hashes to the Keccak of `n` in decimal.
+layer Before(pre: Vec<Entry>): stiletto.evm.StateAccess {
+    fn account(address: stiletto.codec.Address) -> stiletto.evm.Account {
+        if find(pre, address) is .Some(i) { pre[i].account.clone() } else { stiletto.evm.Account {} }
+    }
+    fn storage(address: stiletto.codec.Address, slot: uint.U256) -> uint.U256 {
+        if find(pre, address) is .Some(i) { slot_of(pre[i], slot) } else { uint.U256.ZERO }
+    }
+    fn block_hash(number: u64) -> stiletto.codec.B256 { stiletto.codec.keccak("$number") }
+}
+
+priv fn field_name(f: std.json.Field) -> str { std.text.from_utf8_lossy(f.key_raw) }
+
+priv fn next_entry(mut c: std.json.Cursor, what: str) -> Option<std.json.Field> fails { stiletto.codec.BadJson } {
+    c.next_field() catch { _ => fail stiletto.codec.BadJson { what: what.clone() } }
+}
+
+priv fn read_accounts(c: std.json.Cursor) -> Vec<Entry> fails { stiletto.codec.BadJson } {
+    let out: Vec<Entry> = []
+    let accounts = c
+    while next_entry(mut accounts, "accounts")? is .Some(f) {
+        let name = field_name(f)
+        let address = stiletto.codec.address_from_hex(name) catch { _ => fail stiletto.codec.BadJson { what: name } }
+        let slots: Vec<(uint.U256, uint.U256)> = []
+        let list = stiletto.codec.need(f.value, "storage")?
+        while next_entry(mut list, "storage")? is .Some(s) {
+            let slot = stiletto.codec.parse_word(field_name(s)) catch { _ => fail stiletto.codec.BadJson { what: "slot" } }
+            slots.push((slot, stiletto.codec.read_u256(s.value, "slot value")?))
+        }
+        out.push(Entry {
+            address, slots, account: stiletto.evm.Account {
+                nonce: stiletto.codec.read_u64(stiletto.codec.need(f.value, "nonce")?, "nonce")?
+                balance: stiletto.codec.read_u256(stiletto.codec.need(f.value, "balance")?, "balance")?
+                code: stiletto.codec.read_data(stiletto.codec.need(f.value, "code")?, "code")?
+            }
+        })
+    }
+    out
+}
+
+/// The block a case runs in. The blob fee follows the schedule the fixture names for its fork.
+priv fn read_env(t: std.json.Cursor, fork: stiletto.codec.Fork, fork_name: str) -> stiletto.evm.BlockEnv fails { stiletto.codec.BadJson } {
+    let env = stiletto.codec.need(t, "env")?
+    let blob_base_fee = uint.U256.ONE
+    if fork.at_least(.Cancun) {
+        let schedule = stiletto.codec.need(stiletto.codec.need(stiletto.codec.need(t, "config")?, "blobSchedule")?, fork_name)?
+        blob_base_fee = stiletto.evm.blob_base_fee(
+            stiletto.codec.read_u64(stiletto.codec.need(env, "currentExcessBlobGas")?, "currentExcessBlobGas")?,
+            stiletto.codec.read_u64(stiletto.codec.need(schedule, "baseFeeUpdateFraction")?, "baseFeeUpdateFraction")?)
+    }
+    stiletto.evm.BlockEnv {
+        fork, blob_base_fee, chain_id: stiletto.codec.read_u64(stiletto.codec.need(stiletto.codec.need(t, "config")?, "chainid")?, "chainid")?
+        number: stiletto.codec.read_u64(stiletto.codec.need(env, "currentNumber")?, "currentNumber")?
+        timestamp: stiletto.codec.read_u64(stiletto.codec.need(env, "currentTimestamp")?, "currentTimestamp")?
+        beneficiary: stiletto.codec.read_address(stiletto.codec.need(env, "currentCoinbase")?, "currentCoinbase")?
+        gas_limit: stiletto.codec.read_u64(stiletto.codec.need(env, "currentGasLimit")?, "currentGasLimit")?
+        base_fee: stiletto.codec.read_u256(stiletto.codec.need(env, "currentBaseFee")?, "currentBaseFee")?
+        prev_randao: stiletto.codec.B256.from_word(stiletto.codec.read_u256(stiletto.codec.need(env, "currentRandom")?, "currentRandom")?)
+        slot: if fork.at_least(.Amsterdam) { stiletto.codec.read_u64(stiletto.codec.need(env, "slotNumber")?, "slotNumber")? } else { 0 }
+    }
+}
+
+/// What the fixtures call the rule a transaction broke, or the part of the name that all its variants share.
+priv fn rule(why: stiletto.evm.Invalid) -> str {
+    match why {
+        .TypeNotSupported => "_TX_PRE_FORK"
+        .WrongChain => "INVALID_CHAINID"
+        .NonceTooLow => "NONCE_MISMATCH_TOO_LOW"
+        .NonceTooHigh => "NONCE_MISMATCH_TOO_HIGH"
+        .NonceMax => "NONCE_IS_MAX"
+        .FeeBelowBase => "INSUFFICIENT_MAX_FEE_PER_GAS"
+        .PriorityAboveMax => "PRIORITY_GREATER_THAN_MAX_FEE_PER_GAS"
+        .GasAboveCap => "GAS_LIMIT_EXCEEDS_MAXIMUM"
+        .IntrinsicGas => "INTRINSIC_GAS_TOO_LOW"
+        .FloorGas => "INTRINSIC_GAS_BELOW_FLOOR_GAS_COST"
+        .InitCodeTooLarge => "INITCODE_SIZE_EXCEEDED"
+        .InsufficientFunds => "INSUFFICIENT_ACCOUNT_FUNDS"
+        .SenderNotEoa => "SENDER_NOT_EOA"
+        .BlobCreate => "TYPE_3_TX_CONTRACT_CREATION"
+        .BlobNone => "TYPE_3_TX_ZERO_BLOBS"
+        .BlobTooMany => "TYPE_3_TX_BLOB_COUNT_EXCEEDED"
+        .BlobVersion => "TYPE_3_TX_INVALID_BLOB_VERSIONED_HASH"
+        .BlobFeeTooLow => "INSUFFICIENT_MAX_FEE_PER_BLOB_GAS"
+        .AuthorizationsNone => "TYPE_4_EMPTY_AUTHORIZATION_LIST"
+        .SetCodeCreate => "TYPE_4_TX_CONTRACT_CREATION"
+    }
+}
+
+priv fn logs_hash(logs: Vec<stiletto.codec.Log>) -> stiletto.codec.B256 {
+    let out: Vec<u8> = []
+    for l in logs {
+        let at = out.len()
+        stiletto.codec.rlp.put_bytes(mut out, l.address.bytes)
+        let topics = out.len()
+        for t in l.topics { stiletto.codec.rlp.put_bytes(mut out, t.bytes) }
+        stiletto.codec.rlp.wrap_list(mut out, topics)
+        stiletto.codec.rlp.put_bytes(mut out, l.data)
+        stiletto.codec.rlp.wrap_list(mut out, at)
+    }
+    stiletto.codec.rlp.wrap_list(mut out, 0)
+    stiletto.codec.keccak(out)
+}
+
+/// Makes `World.touched` list these accounts and slots too.
+priv fn load(mut w: stiletto.evm.World, list: Vec<Entry>) needs { stiletto.evm.StateAccess } fails { stiletto.evm.StateError } {
+    for e in list {
+        let _ = w.balance(e.address)?
+        for s in e.slots { let _ = w.storage(e.address, s.0)? }
+    }
+}
+
+/// The first difference between the state after the transaction and `want`, or nothing. Every account and slot that either
+/// fixture state names or the transaction reached is compared. Only an account that exists but is empty goes unnoticed.
+priv fn state_diff(mut m: stiletto.evm.Machine, pre: Vec<Entry>, want: Vec<Entry>) -> str
+    needs { stiletto.evm.StateAccess } fails { stiletto.evm.StateError }
+{
+    load(mut m.world, pre)?
+    load(mut m.world, want)?
+    let nobody = Entry { address: stiletto.codec.Address.ZERO, account: stiletto.evm.Account {}, slots: [] }
+    for got in m.world.touched() {
+        let e = if find(want, got.address) is .Some(i) { want[i] } else { nobody }
+        let who = got.address.hex()
+        if got.nonce != e.account.nonce { return "$who has nonce ${got.nonce}, expected ${e.account.nonce}" }
+        if got.balance != e.account.balance { return "$who has balance ${stiletto.codec.quantity(got.balance)}, expected ${stiletto.codec.quantity(e.account.balance)}" }
+        if m.world.code(got.address)?.bytes != e.account.code { return "$who has other code than expected" }
+        for s in got.slots {
+            let value = slot_of(e, s.0)
+            if s.1 != value { return "$who has ${stiletto.codec.quantity(s.1)} in slot ${stiletto.codec.quantity(s.0)}, expected ${stiletto.codec.quantity(value)}" }
+        }
+    }
+    ""
+}
+
+/// Runs one case of a `state_test`. Empty when it passes: a transaction that should run has the gas, status, logs and state
+/// the fixture gives, and one that should be refused is, for the reason the fixture gives and without touching the state.
+priv fn run_case(t: std.json.Cursor, case: std.json.Cursor, fork: stiletto.codec.Fork, fork_name: str) -> str
+    fails { stiletto.codec.BadJson, stiletto.evm.StateError }
+{
+    let env = read_env(t, fork, fork_name)?
+    let pre = read_accounts(stiletto.codec.need(t, "pre")?)?
+    let want = read_accounts(stiletto.codec.need(case, "state")?)?
+    let raw = stiletto.codec.read_data(stiletto.codec.need(case, "txbytes")?, "txbytes")?
+    provide { Before(pre.clone()) } {
+        let m = stiletto.evm.Machine.new(KEY)
+        // The names the fixture may give the broken rule.
+        let refused: Vec<str> = []
+        let logs: Vec<stiletto.codec.Log> = []
+        match try { stiletto.codec.rlp.decode_tx(raw)? } {
+            // `v` holds both, and the decoder refuses one that fits neither a signature nor a 63-bit chain id.
+            .Err(_) => refused = ["INVALID_SIGNATURE_VRS", "INVALID_CHAINID"]
+            .Ok(tx) => if stiletto.crypto.sender(tx) is .Some(from) {
+                let p = stiletto.evm.Blind {}
+                match m.apply(env, tx, from, mut p)? {
+                    .Err(why) => refused = [rule(why)]
+                    .Ok(done) => {
+                        logs = done.logs.clone()
+                        if stiletto.codec.maybe(case, "receipt")? is .Some(r) {
+                            let gas = stiletto.codec.read_u64(stiletto.codec.need(r, "cumulativeGasUsed")?, "cumulativeGasUsed")?
+                            if done.gas_used != gas { return "used ${done.gas_used} gas, expected $gas" }
+                            let ok = stiletto.codec.need(r, "status")?.as_bool() catch { _ => fail stiletto.codec.BadJson { what: "status" } }
+                            if done.status.is_success() != ok { return "ended ${done.status}, expected success to be $ok" }
+                        }
+                    }
+                }
+            } else { refused = ["INVALID_SIGNATURE_VRS"] }
+        }
+        let expected = if stiletto.codec.maybe(case, "expectException")? is .Some(v) { stiletto.codec.read_text(v, "expectException")? } else { "" }
+        if refused.is_empty() && !expected.is_empty() { return "accepted, expected $expected" }
+        let known = false
+        for name in refused { if expected.contains(name) { known = true } }
+        if !refused.is_empty() && !known { return "refused for ${refused[0]}, expected ${if expected.is_empty() { "success" } else { expected }}" }
+        if logs_hash(logs) != stiletto.codec.read_b256(stiletto.codec.need(case, "logs")?, "logs")? { return "logs differ" }
+        state_diff(mut m, pre, want)?
+    }
+}
