@@ -1,0 +1,31 @@
+namespace stiletto.mcp
+
+// Runs z3 for the fuzzer, one process for each question. Whoever starts Stiletto names the program; no tool's argument does.
+
+/// An answer is a few numbers.
+priv const MOST_ANSWER: u64 = 1024 * 1024
+
+/// Asks `program`, a name on the PATH or a path, which must take z3's options.
+pub layer Z3(program: str): stiletto.evm.Solver needs { std.sys.Process } {
+    fn ask(query: str, millis: u64) -> str fails { stiletto.evm.SolverError } {
+        let c = std.sys.command(program)
+        for a in ["-in", "-smt2", "-memory:1024"] { std.sys.arg(mut c, a) }
+        // It has no business with the node's URL.
+        c.env = .Some([])
+        // It stops by itself when the time is up; one that does not is killed.
+        c.timeout_ns = (millis + 2000) * 1_000_000
+        let options = std.sys.SpawnOptions.piped()
+        options.stderr = .Null
+        let child = std.sys.spawn_io(c, options) catch { e => fail stiletto.evm.SolverError { what: "$program cannot be run (${e.kind})" } }
+        let said = std.bytes.Bytes.new()
+        let whole = try {
+            child.write_all(std.bytes.of_str(query))?
+            child.close_stdin()
+            while said.len() < MOST_ANSWER && child.read_stdout_some(mut said)? > 0 {}
+            true
+        } catch { std.sys.IoError { .. } => false }
+        std.sys.IoChild.abort(move child)
+        // Late or cut off is no answer, and no reason to stop asking.
+        if whole { said.to_str() ?? "" } else { "" }
+    }
+}

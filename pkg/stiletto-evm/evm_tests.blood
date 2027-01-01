@@ -138,6 +138,23 @@ test "transactions: fees, nonce and refused ones" {
     }
 }
 
+test "a transaction may carry only so many blobs" {
+    provide { StateAccess.Empty } {
+        let m = Machine.new(KEY)
+        let hash = stiletto.codec.B256.from_word(uint.U256.ONE.shl(248))
+        let p = Blind {}
+        for c in [(stiletto.codec.Fork.Cancun, 6u64), (.Prague, 9), (.Osaka, 6), (.Amsterdam, 6)] {
+            let tx = stiletto.codec.Transaction {
+                ty: 3, chain_id: .Some(1), nonce: 0, max_fee: num(0), priority_fee: num(0), gas_limit: 100_000, to: .Some(who(2)), value: num(0)
+                data: [], access_list: [], max_blob_fee: num(1), blob_hashes: Vec.filled(c.1, hash), authorizations: [], y_parity: 0, r: num(0), s: num(0)
+            }
+            assert m.apply(BlockEnv { fork: c.0 }, tx, who(1), mut p)? is .Err(.InsufficientFunds)
+            tx.blob_hashes.push(hash)
+            assert m.apply(BlockEnv { fork: c.0 }, tx, who(1), mut p)? is .Err(.BlobTooMany)
+        }
+    }
+}
+
 test "simulate changes nothing" {
     provide { StateAccess.Empty } {
         let m = with_code("600160005500")?
@@ -198,7 +215,7 @@ test "an account without code may still have storage" {
     provide { Undelegated } {
         let m = Machine.new(KEY)
         assert m.world.storage(who(7), num(0))? == num(5)
-        // One that was never used has none, and is not asked about.
-        assert m.world.storage(who(8), num(0))?.is_zero()
+        // So may one without a nonce.
+        assert m.world.storage(who(8), num(0))? == num(9)
     }
 }

@@ -18,6 +18,7 @@ pub enum Invalid {
     SenderNotEoa
     BlobCreate
     BlobNone
+    BlobTooMany
     BlobVersion
     BlobFeeTooLow
     AuthorizationsNone
@@ -80,11 +81,13 @@ priv fn check_static(tx: stiletto.codec.Transaction, from: stiletto.codec.Addres
     let (gas, floor) = intrinsic_gas(tx, from, env.fork)
     if tx.gas_limit < gas { return .Some(.IntrinsicGas) }
     if tx.gas_limit < floor { return .Some(.FloorGas) }
-    if amsterdam && std.num.max(gas, floor) > MAX_TX_GAS { return .Some(.GasAboveCap) }
+    if amsterdam && std.num.max(gas, floor) > MAX_TX_GAS { return .Some(.IntrinsicGas) }
     if tx.nonce == std.u64.MAX { return .Some(.NonceMax) }
     if tx.ty == 3 {
         if tx.to is .None { return .Some(.BlobCreate) }
         if tx.blob_hashes.is_empty() { return .Some(.BlobNone) }
+        // A block's limit in Cancun and Prague, and one transaction's from Osaka (EIP-7594).
+        if tx.blob_hashes.len() > (if env.fork is .Prague { 9 } else { 6 }) { return .Some(.BlobTooMany) }
         for h in tx.blob_hashes { if h.bytes[0] != 1 { return .Some(.BlobVersion) } }
         if tx.max_blob_fee.lt(env.blob_base_fee) { return .Some(.BlobFeeTooLow) }
     }

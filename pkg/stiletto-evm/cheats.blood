@@ -1,0 +1,509 @@
+namespace stiletto.evm
+
+// Foundry's cheatcodes, for test contracts run from an artifact: calls to one address that change the block, the state
+// or how the next call is made. None reads a file, runs a program or reaches the network. One that is missing makes its
+// caller fail and is noted, so that no check passes because nothing made it.
+
+/// `vm` of forge-std.
+priv const CHEATS: stiletto.codec.Address = stiletto.codec.Address { bytes: [
+    0x71, 0x09, 0x70, 0x9e, 0xcf, 0xa9, 0x1a, 0x80, 0x62, 0x6f, 0xf3, 0x98, 0x9d, 0x68, 0xf6, 0x7f, 0x5b, 0x1d, 0xd1, 0x2d,
+] }
+
+priv const CHEATCODES: [str; 56] = [
+    "warp(uint256)", "roll(uint256)", "fee(uint256)", "chainId(uint256)", "coinbase(address)", "prevrandao(bytes32)", "prevrandao(uint256)"
+    "getBlockTimestamp()", "getBlockNumber()", "getChainId()"
+    "deal(address,uint256)", "etch(address,bytes)", "store(address,bytes32,bytes32)", "load(address,bytes32)"
+    "setNonce(address,uint64)", "setNonceUnsafe(address,uint64)", "getNonce(address)"
+    "prank(address)", "prank(address,address)", "startPrank(address)", "startPrank(address,address)", "stopPrank()"
+    "expectRevert()", "expectRevert(bytes4)", "expectRevert(bytes)", "expectPartialRevert(bytes4)"
+    "expectEmit()", "expectEmit(address)", "expectEmit(bool,bool,bool,bool)", "expectEmit(bool,bool,bool,bool,address)"
+    "computeCreateAddress(address,uint256)", "computeCreate2Address(bytes32,bytes32,address)"
+    "getCode(string)", "deployCode(string)", "deployCode(string,bytes)"
+    "recordLogs()", "getRecordedLogs()", "snapshotState()", "snapshot()", "revertToState(uint256)", "revertTo(uint256)", "deleteStateSnapshot(uint256)"
+    "mockCall(address,bytes,bytes)", "mockCallRevert(address,bytes,bytes)", "clearMockedCalls()"
+    "assume(bool)", "addr(uint256)", "sign(uint256,bytes32)", "label(address,string)"
+    "toString(address)", "toString(uint256)", "toString(int256)", "toString(bool)", "toString(bytes)", "toString(bytes32)"
+    "assertTrue(bool)"
+]
+
+/// Common ones that are missing, to be called by name when a test needs them.
+priv const MISSING: [str; 10] = [
+    "expectCall(address,bytes)", "expectRevert(address)", "assumeNoRevert()"
+    "createSelectFork(string)", "createSelectFork(string,uint256)", "createFork(string)", "selectFork(uint256)"
+    "readFile(string)", "envString(string)", "skip(bool)"
+]
+
+/// Who the calls of one frame seem to come from.
+@derive(Copy)
+priv struct Prank { by: stiletto.codec.Address, sender: stiletto.codec.Address, origin: Option<stiletto.codec.Address>, depth: u64, once: bool }
+
+/// The revert data wanted, all of it or how it begins; anything when `None`.
+priv struct Refusal { depth: u64, data: Option<Vec<u8>>, part: bool }
+
+/// The next log is a pattern that the call after it must emit too.
+@derive(Copy)
+priv struct Emission { depth: u64, log: u64, topics: [bool; 3], data: bool, from: Option<stiletto.codec.Address> }
+
+/// An answer given in place of a call whose data begins with `data`.
+priv struct Mock { to: stiletto.codec.Address, data: Vec<u8>, answer: Vec<u8>, reverts: bool }
+
+pub struct Cheats {
+    /// Whether the cheatcode address answers.
+    priv on: bool = false
+    priv names: Map<u32, stiletto.codec.abi.Function> = Map.new()
+    /// Creation code of compiled contracts, for `vm.getCode`.
+    priv shelf: Map<str, Vec<u8>> = Map.new()
+    /// The block as the last transaction left it.
+    priv env: BlockEnv = BlockEnv {}
+    /// An assertion failed, and made its caller revert.
+    priv asserted: bool = false
+    /// The test was marked as failed in the way that does not revert.
+    priv marked: bool = false
+    /// The inputs were turned down by `assume`.
+    priv assumed: bool = false
+    /// A cheatcode that is not there.
+    priv missing: Option<str> = .None
+    /// Ether or callers were made up, so that what a sender gains proves nothing. Only the fuzzer takes this back.
+    priv meddled: bool = false
+    priv prank: Option<Prank> = .None
+    /// `tx.origin` to return to when the call from this depth ends.
+    priv origin: Option<(u64, stiletto.codec.Address)> = .None
+    priv refusal: Option<Refusal> = .None
+    /// Those whose call is running, innermost last.
+    priv refusals: Vec<Refusal> = []
+    priv emissions: Vec<Emission> = []
+    /// Depth of the call that must emit them, and where its logs begin.
+    priv emitting: Option<(u64, u64)> = .None
+    /// The first log to hand out.
+    priv recording: Option<u64> = .None
+    /// States to go back to, each taken by the frame at a depth.
+    priv saved: Vec<(u64, Checkpoint, BlockEnv)> = []
+    /// Kept from setUp() on; the fuzzer takes back those of a sequence.
+    priv mocks: Vec<Mock> = []
+    /// Makes the running frame revert with this.
+    priv stop: Option<Vec<u8>> = .None
+}
+
+/// Lets contracts use cheatcodes, and lifts the size limits that test contracts exceed.
+pub fn Machine.allow_cheats(mut m: Machine) needs { StateAccess } fails { StateError } {
+    m.cheats.on = true
+    m.world.roomy = true
+    for s in CHEATCODES { name(mut m.cheats, s) }
+    for s in MISSING { name(mut m.cheats, s) }
+    name(mut m.cheats, "assertFalse(bool)")
+    name(mut m.cheats, "assertTrue(bool,string)")
+    name(mut m.cheats, "assertFalse(bool,string)")
+    for of in ["bool", "uint256", "int256", "address", "bytes32", "string", "bytes"] {
+        for one in [of.clone(), "$of[]"] {
+            for check in ["assertEq", "assertNotEq"] { named_twice(mut m.cheats, "$check($one,$one") }
+        }
+    }
+    for of in ["uint256", "int256"] {
+        for check in ["assertLt", "assertGt", "assertLe", "assertGe"] { named_twice(mut m.cheats, "$check($of,$of") }
+        for check in ["assertEq", "assertNotEq", "assertLt", "assertGt", "assertLe", "assertGe"] { named_twice(mut m.cheats, "${check}Decimal($of,$of,uint256") }
+        for check in ["assertApproxEqAbs", "assertApproxEqRel"] {
+            named_twice(mut m.cheats, "$check($of,$of,uint256")
+            named_twice(mut m.cheats, "${check}Decimal($of,$of,uint256,uint256")
+        }
+    }
+    // Solidity only calls where there is code.
+    m.world.set_code(CHEATS, [0])?
+    let _ = m.world.finish_tx()
+}
+
+/// Lets `vm.getCode` and `vm.deployCode` find a contract, by `Name`, `File.sol:Name` or, when both are the same, `File.sol`.
+pub fn Machine.shelve(mut m: Machine, file: str, name: str, code: Vec<u8>) {
+    m.cheats.shelf.insert("$file:$name", code.clone())
+    m.cheats.shelf.insert(name.clone(), code.clone())
+    if file == "$name.sol" { m.cheats.shelf.insert(file.clone(), code.clone()) }
+}
+
+priv fn find_code(c: Cheats, path: str) -> Option<Vec<u8>> {
+    let last: str = path[(path.rfind("/") ?? std.u64.MAX).wrapping_add(1)..]
+    c.shelf.get_cloned(last.strip_suffix(".json") ?? last)
+}
+
+/// The init code that `vm.deployCode` is asked to run, if that is what `input` calls and the contract is known.
+priv fn code_asked(c: Cheats, input: [u8]) -> Option<Vec<u8>> {
+    if input.len() < 4 { return .None }
+    let .Some(f) = c.names.get_cloned(input[0].to_u32() << 24 | input[1].to_u32() << 16 | input[2].to_u32() << 8 | input[3].to_u32()) else { return .None }
+    if f.name != "deployCode" { return .None }
+    let args = stiletto.codec.abi.decode(f.inputs, input[4..]) catch { _ => return .None }
+    let .Tuple(a) = args else { return .None }
+    let .Some(code) = find_code(c, as_text(a[0])) else { return .None }
+    if a.len() > 1 { code.push_bytes(as_bytes(a[1])) }
+    .Some(code)
+}
+
+/// A creation by the frame at `depth` that returns the address as a call would.
+priv fn deploy_asked<P: Probe>(mut m: Machine, mut env: BlockEnv, mut tx: TxEnv, by: stiletto.codec.Address, code: Vec<u8>, gas: u64, depth: u64, mut p: P) -> Outcome
+    needs { StateAccess } fails { StateError }
+{
+    if depth >= MAX_DEPTH { return Outcome { status: .Reverted, gas_left: gas, output: complaint("vm.deployCode is nested too deeply") } }
+    let at = stiletto.crypto.create_address(by, m.world.nonce(by)?)
+    let msg = Message {
+        kind: .Create, caller: by, address: at, code_from: at, value: uint.U256.ZERO, moves_value: true, input: code.clone(), gas, is_static: false, creates: true
+    }
+    before_call(mut m, mut msg, mut tx, depth)?
+    let made = msg.address
+    m.world.set_nonce(msg.caller, m.world.nonce(msg.caller)? + 1)?
+    let o = run_from(mut m, mut env, mut tx, move msg, depth + 1, mut p)?
+    if o.status is .Success { o.output = made.to_word().to_be_bytes().to_vec() }
+    after_call(mut m, mut o, mut tx, depth)
+    o
+}
+
+/// The block after the last transaction, which began in `env`, with what cheatcodes changed in it.
+pub fn Machine.block_after(m: Machine, env: BlockEnv) -> BlockEnv { if m.cheats.on { m.cheats.env } else { env } }
+
+priv fn name(mut c: Cheats, signature: str) {
+    let f = stiletto.codec.abi.Function.parse(signature) catch { _ => return }
+    let s = f.selector()
+    c.names.insert(s[0].to_u32() << 24 | s[1].to_u32() << 16 | s[2].to_u32() << 8 | s[3].to_u32(), f)
+}
+
+/// An assertion as it is, and with a message.
+priv fn named_twice(mut c: Cheats, open: str) {
+    name(mut c, "$open)")
+    name(mut c, "$open,string)")
+}
+
+/// What a transaction begins with.
+priv fn begin_cheats(mut c: Cheats, env: BlockEnv) {
+    c.env = env
+    c.asserted = false
+    c.marked = false
+    c.assumed = false
+    c.missing = .None
+    c.prank = .None
+    c.origin = .None
+    c.refusal = .None
+    c.refusals.clear()
+    c.emissions.clear()
+    c.emitting = .None
+    c.recording = .None
+    c.saved.clear()
+    c.stop = .None
+}
+
+/// The mock for a call, the one with the most data if several fit.
+priv fn mocked(c: Cheats, to: stiletto.codec.Address, input: [u8]) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..c.mocks.len() {
+        let n = c.mocks[i].data.len()
+        if c.mocks[i].to != to || input.len() < n || input[0..n].to_vec() != c.mocks[i].data { continue }
+        if best is .Some(b) && c.mocks[b].data.len() > n { continue }
+        best = .Some(i)
+    }
+    best
+}
+
+/// `Error(string)`, as `require` makes it.
+priv fn complaint(text: str) -> Vec<u8> {
+    let out: Vec<u8> = [0x08, 0xc3, 0x79, 0xa0]
+    out.push_bytes(stiletto.codec.abi.encode(.Tuple([.Text]), .Tuple([.Text(std.bytes.of_str(text))])) ?? [])
+    out
+}
+
+priv fn word(x: uint.U256) -> Result<Vec<u8>, Vec<u8>> { .Ok(x.to_be_bytes().to_vec()) }
+
+priv fn as_word(v: stiletto.codec.abi.Value) -> uint.U256 {
+    match v {
+        .Uint(x) | .Int(x) => x
+        .Address(a) => a.to_word()
+        .Bool(b) => bool_word(b)
+        // `bytesN` stands at the front of its word.
+        .Bytes(b) => (uint.U256.from_be_slice(b) ?? uint.U256.ZERO).shl(8 * (32 - std.num.min(b.len(), 32)))
+        _ => uint.U256.ZERO
+    }
+}
+
+priv fn as_address(v: stiletto.codec.abi.Value) -> stiletto.codec.Address { stiletto.codec.Address.from_word(as_word(v)) }
+priv fn as_number(v: stiletto.codec.abi.Value) -> u64 { as_word(v).to_u64_saturating() }
+priv fn as_bytes(v: stiletto.codec.abi.Value) -> Vec<u8> { if v is .Bytes(b) | .Text(b) { b.clone() } else { [] } }
+
+/// A value as text, without the quotes of JSON.
+priv fn as_text(v: stiletto.codec.abi.Value) -> str {
+    match v {
+        .Text(b) => std.text.from_utf8_lossy(b)
+        .Bytes(b) => stiletto.codec.to_hex(b)
+        .Uint(x) => "$x"
+        .Int(x) => stiletto.codec.abi.signed_text(x)
+        .Address(a) => a.checksum()
+        .Bool(b) => if b { "true" } else { "false" }
+        _ => v.json()
+    }
+}
+
+priv fn less(a: stiletto.codec.abi.Value, b: stiletto.codec.abi.Value) -> bool {
+    // Turning the sign over puts negative numbers below the others.
+    let flip = if a is .Int(_) { uint.U256.ONE.shl(255) } else { uint.U256.ZERO }
+    as_word(a).bit_xor(flip).lt(as_word(b).bit_xor(flip))
+}
+
+/// Whether `a` and `b` are at most `most` apart: in units, or in parts of 10^18 of `b`.
+priv fn close(a: stiletto.codec.abi.Value, b: stiletto.codec.abi.Value, most: uint.U256, relative: bool) -> bool {
+    let apart = if less(a, b) { as_word(b).wrapping_sub(as_word(a)) } else { as_word(a).wrapping_sub(as_word(b)) }
+    if !relative { return apart.le(most) }
+    let size = if b is .Int(x) && x.bit(255) { x.wrapping_neg() } else { as_word(b) }
+    if size.is_zero() { return apart.is_zero() }
+    // apart * 10^18 / size <= most, rounding down, is apart * 10^18 < (most + 1) * size.
+    if most == uint.U256.MAX { return true }
+    apart.mul_wide(uint.U256.from_u64(1_000_000_000_000_000_000)).lt(most.wrapping_add(uint.U256.ONE).mul_wide(size))
+}
+
+/// What is wrong, if the assertion does not hold.
+priv fn refuted(name: str, a: [stiletto.codec.abi.Value]) -> Option<str> {
+    let plain = name.strip_suffix("Decimal") ?? name
+    if plain == "assertTrue" || plain == "assertFalse" {
+        let holds = as_word(a[0]).is_zero() == (plain == "assertFalse")
+        return if holds { .None } else if a.len() > 1 { .Some(as_text(a[1])) } else { .Some("assertion failed") }
+    }
+    // Encodings are equal only when the values are. Both sides have the same type.
+    let equal = a[0].json() == a[1].json()
+    let (holds, sign) = match plain {
+        "assertEq" => (equal, "!=")
+        "assertNotEq" => (!equal, "==")
+        "assertLt" => (less(a[0], a[1]), ">=")
+        "assertGt" => (less(a[1], a[0]), "<=")
+        "assertLe" => (!less(a[1], a[0]), ">")
+        "assertGe" => (!less(a[0], a[1]), "<")
+        "assertApproxEqAbs" => (close(a[0], a[1], as_word(a[2]), false), "!~=")
+        _ => (close(a[0], a[1], as_word(a[2]), true), "!~=")
+    }
+    if holds { return .None }
+    let what = "${as_text(a[0])} $sign ${as_text(a[1])}"
+    if a[a.len() - 1] is .Text(_) && a.len() > 2 { .Some("${as_text(a[a.len() - 1])}: $what") } else { .Some("assertion failed: $what") }
+}
+
+/// Carries out a cheatcode that the frame at `depth` called. Gives what it returns, or what it reverts with.
+priv fn cheat(mut m: Machine, mut env: BlockEnv, by: stiletto.codec.Address, depth: u64, input: [u8]) -> Result<Vec<u8>, Vec<u8>>
+    needs { StateAccess } fails { StateError }
+{
+    if input.len() < 4 { return .Err(complaint("no cheatcode named")) }
+    let id = input[0].to_u32() << 24 | input[1].to_u32() << 16 | input[2].to_u32() << 8 | input[3].to_u32()
+    let .Some(f) = m.cheats.names.get_cloned(id) else { return lacking(mut m.cheats, stiletto.codec.to_hex(input[0..4])) }
+    if is_missing(f.signature()) { return lacking(mut m.cheats, f.name) }
+    let args = stiletto.codec.abi.decode(f.inputs, input[4..]) catch { _ => return .Err(complaint("bad arguments for vm.${f.name}")) }
+    let .Tuple(a) = args else { return .Err([]) }
+    if f.name.starts_with("assert") {
+        if refuted(f.name, a) is .Some(why) {
+            m.cheats.asserted = true
+            return .Err(complaint(why))
+        }
+        return .Ok([])
+    }
+    match f.name {
+        "warp" => env.timestamp = as_number(a[0])
+        "roll" => env.number = as_number(a[0])
+        "fee" => env.base_fee = as_word(a[0])
+        "chainId" => env.chain_id = as_number(a[0])
+        "coinbase" => env.beneficiary = as_address(a[0])
+        "prevrandao" => env.prev_randao = stiletto.codec.B256.from_word(as_word(a[0]))
+        "getBlockTimestamp" => return word(uint.U256.from_u64(env.timestamp))
+        "getBlockNumber" => return word(uint.U256.from_u64(env.number))
+        "getChainId" => return word(uint.U256.from_u64(env.chain_id))
+        "deal" => {
+            m.cheats.meddled = true
+            m.world.set_balance(as_address(a[0]), as_word(a[1]))?
+        }
+        "etch" => {
+            m.cheats.meddled = true
+            m.world.set_code(as_address(a[0]), as_bytes(a[1]))?
+        }
+        "store" => {
+            let to = as_address(a[0])
+            // How `fail()` of forge-std marks a test.
+            if to == CHEATS { m.cheats.marked = true }
+            m.cheats.meddled = true
+            m.world.set_storage(to, as_word(a[1]), as_word(a[2]))?
+        }
+        "load" => return word(m.world.storage(as_address(a[0]), as_word(a[1]))?)
+        "setNonce" | "setNonceUnsafe" => m.world.set_nonce(as_address(a[0]), as_number(a[1]))?
+        "getNonce" => return word(uint.U256.from_u64(m.world.nonce(as_address(a[0]))?))
+        "prank" | "startPrank" => {
+            if m.cheats.prank is .Some(p) && p.once != (f.name == "prank") { return .Err(complaint("vm.${f.name} while another prank is on")) }
+            m.cheats.meddled = true
+            m.cheats.prank = .Some(Prank {
+                by, sender: as_address(a[0]), origin: if a.len() > 1 { .Some(as_address(a[1])) } else { .None }, depth, once: f.name == "prank"
+            })
+        }
+        "stopPrank" => m.cheats.prank = .None
+        "expectRevert" | "expectPartialRevert" => {
+            if m.cheats.refusal is .Some(_) { return .Err(complaint("vm.${f.name} before the last one was used")) }
+            m.cheats.refusal = .Some(Refusal { depth, data: if a.is_empty() { .None } else { .Some(as_bytes(a[0])) }, part: f.name == "expectPartialRevert" })
+        }
+        "expectEmit" => {
+            let some = a.len() >= 4
+            let from: Option<stiletto.codec.Address> = if a.len() == 1 || a.len() == 5 { .Some(as_address(a[a.len() - 1])) } else { .None }
+            m.cheats.emissions.push(Emission {
+                depth, log: m.world.logs.len(), from
+                topics: if some { [!as_word(a[0]).is_zero(), !as_word(a[1]).is_zero(), !as_word(a[2]).is_zero()] } else { [true; 3] }
+                data: !some || !as_word(a[3]).is_zero()
+            })
+        }
+        "computeCreateAddress" => return word(stiletto.crypto.create_address(as_address(a[0]), as_number(a[1])).to_word())
+        "computeCreate2Address" => return word(stiletto.crypto.create2_address(as_address(a[2]), as_word(a[0]), stiletto.codec.B256.from_word(as_word(a[1]))).to_word())
+        "assume" => if as_word(a[0]).is_zero() {
+            m.cheats.assumed = true
+            return .Err(complaint("vm.assume turned the inputs down"))
+        }
+        "addr" => {
+            let key = stiletto.crypto.public_key(as_word(a[0])) catch { _ => return .Err(complaint("not a private key")) }
+            return word(key.address().to_word())
+        }
+        "sign" => {
+            let hash = stiletto.codec.B256.from_word(as_word(a[1]))
+            let sig = stiletto.crypto.sign(hash, as_word(a[0])) catch { _ => return .Err(complaint("not a private key")) }
+            let out: Vec<u8> = uint.U256.from_u64(27 + sig.y_parity.to_u64()).to_be_bytes().to_vec()
+            out.push_bytes(sig.r.to_be_bytes())
+            out.push_bytes(sig.s.to_be_bytes())
+            return .Ok(out)
+        }
+        "recordLogs" => m.cheats.recording = .Some(m.world.logs.len())
+        "getRecordedLogs" => {
+            let t = stiletto.codec.abi.Type.parse("((bytes32[],bytes,address)[])") catch { _ => return .Err([]) }
+            let out: Vec<stiletto.codec.abi.Value> = []
+            for i in (m.cheats.recording ?? m.world.logs.len())..m.world.logs.len() {
+                let l = m.world.logs[i].clone()
+                let topics: Vec<stiletto.codec.abi.Value> = []
+                for x in l.topics { topics.push(.Bytes(x.bytes.to_vec())) }
+                out.push(.Tuple([.List(topics), .Bytes(l.data.clone()), .Address(l.address)]))
+            }
+            if m.cheats.recording is .Some(_) { m.cheats.recording = .Some(m.world.logs.len()) }
+            return .Ok(stiletto.codec.abi.encode(t, .Tuple([.List(out)])) ?? [])
+        }
+        "snapshotState" | "snapshot" => {
+            m.cheats.saved.push((depth, checkpoint(m.world), env))
+            return word(uint.U256.from_u64(m.cheats.saved.len() - 1))
+        }
+        "revertToState" | "revertTo" => {
+            let i = as_number(a[0])
+            // A frame entered since would undo too little if it failed, and setUp() is over.
+            if i >= m.cheats.saved.len() || m.cheats.saved[i].0 != depth { return lacking(mut m.cheats, "${f.name} from another function than took the snapshot") }
+            let was = m.cheats.saved[i]
+            revert(mut m.world, was.1)
+            env = was.2
+            m.cheats.env = env
+            m.cheats.saved.truncate(i + 1)
+            return word(uint.U256.ONE)
+        }
+        "mockCall" | "mockCallRevert" => {
+            let to = as_address(a[0])
+            m.cheats.meddled = true
+            m.cheats.mocks.push(Mock { to, data: as_bytes(a[1]), answer: as_bytes(a[2]), reverts: f.name == "mockCallRevert" })
+            // Solidity only calls where there is code.
+            if m.world.code(to)?.bytes.is_empty() { m.world.set_code(to, [0])? }
+        }
+        "clearMockedCalls" => m.cheats.mocks.clear()
+        "getCode" => {
+            let .Some(code) = find_code(m.cheats, as_text(a[0])) else { return .Err(complaint("no artifact for ${as_text(a[0])}")) }
+            return .Ok(stiletto.codec.abi.encode(.Tuple([.Bytes]), .Tuple([.Bytes(code)])) ?? [])
+        }
+        "deployCode" => return .Err(complaint("no artifact for ${as_text(a[0])}"))
+        "toString" => return .Ok(stiletto.codec.abi.encode(.Tuple([.Text]), .Tuple([.Text(std.bytes.of_str(as_text(a[0])))])) ?? [])
+        // `label` only names an address in traces, and a snapshot that is not used again costs nothing.
+        "deleteStateSnapshot" => return word(uint.U256.ONE)
+        _ => ()
+    }
+    m.cheats.env = env
+    .Ok([])
+}
+
+priv fn is_missing(signature: str) -> bool {
+    for s in MISSING { if s == signature { return true } }
+    false
+}
+
+priv fn lacking(mut c: Cheats, name: str) -> Result<Vec<u8>, Vec<u8>> {
+    if c.missing is .None { c.missing = .Some(name.clone()) }
+    .Err(complaint("Stiletto has no cheatcode $name"))
+}
+
+/// Before the frame at `depth` makes a call that is no cheatcode: applies its prank, and ties to the call what is expected of it.
+priv fn before_call(mut m: Machine, mut next: Message, mut tx: TxEnv, depth: u64) needs { StateAccess } fails { StateError } {
+    if m.cheats.prank is .Some(p) && p.depth == depth && p.by == next.caller && !(next.kind is .DelegateCall) {
+        if p.once { m.cheats.prank = .None }
+        next.caller = p.sender
+        if next.kind is .CallCode { next.caller = p.by }
+        if next.creates {
+            let nonce = m.world.nonce(p.sender)?
+            next.address = if next.kind is .Create2 { stiletto.crypto.create2_address(p.sender, next.salt, stiletto.codec.keccak(next.input)) } else { stiletto.crypto.create_address(p.sender, nonce) }
+            next.code_from = next.address
+        }
+        if p.origin is .Some(o) {
+            m.cheats.origin = .Some((depth, tx.origin))
+            tx.origin = o
+        }
+    }
+    if m.cheats.refusal is .Some(r) && r.depth == depth {
+        m.cheats.refusals.push(r.clone())
+        m.cheats.refusal = .None
+    }
+    if m.cheats.emitting is .None && !m.cheats.emissions.is_empty() && m.cheats.emissions[0].depth == depth { m.cheats.emitting = .Some((depth, m.world.logs.len())) }
+}
+
+/// After a call from the frame at `depth` ended with `o`, before the frame sees it.
+priv fn after_call(mut m: Machine, mut o: Outcome, mut tx: TxEnv, depth: u64) {
+    if m.cheats.origin is .Some(was) && was.0 == depth {
+        tx.origin = was.1
+        m.cheats.origin = .None
+    }
+    if m.cheats.emitting is .Some(e) && e.0 == depth {
+        let wanted = std.mem.take(mut m.cheats.emissions)
+        m.cheats.emitting = .None
+        let at = e.1
+        for w in wanted {
+            // Each must come after the one before it.
+            while at < m.world.logs.len() && !(w.log < e.1 && alike(w, m.world.logs[w.log], m.world.logs[at])) { at += 1 }
+            if at >= m.world.logs.len() {
+                fail_frame(mut m.cheats, "the call did not emit the event that vm.expectEmit wants")
+                break
+            }
+            at += 1
+        }
+    }
+    let n = m.cheats.refusals.len()
+    if n == 0 || m.cheats.refusals[n - 1].depth != depth { return }
+    let .Some(r) = m.cheats.refusals.try_pop() else { return }
+    // A check that failed inside, or could not be made, is not the revert that was meant.
+    if m.cheats.asserted || m.cheats.assumed || m.cheats.missing is .Some(_) { return }
+    if o.status is .Success {
+        fail_frame(mut m.cheats, "the call did not revert as vm.expectRevert wants")
+        return
+    }
+    if r.data is .Some(want) && !matches(want, r.part, o.output) {
+        fail_frame(mut m.cheats, "the call reverted with ${stiletto.codec.revert_reason(o.output)}, and not with ${stiletto.codec.revert_reason(want)}")
+        return
+    }
+    o.status = .Success
+    // Whatever type the caller decodes, it finds zeros.
+    o.output = Vec.filled(512, 0)
+}
+
+priv fn alike(w: Emission, a: stiletto.codec.Log, b: stiletto.codec.Log) -> bool {
+    if w.from is .Some(x) && b.address != x { return false }
+    if a.topics.len() != b.topics.len() || (w.data && a.data != b.data) { return false }
+    for i in 0..a.topics.len() { if (i == 0 || w.topics[i - 1]) && a.topics[i] != b.topics[i] { return false } }
+    true
+}
+
+/// Foundry takes the whole revert data, or the text inside `Error(string)`.
+priv fn matches(want: Vec<u8>, part: bool, got: Vec<u8>) -> bool {
+    if part { return got.len() >= want.len() && got[0..want.len()].to_vec() == want }
+    if got == want { return true }
+    if got.len() < 4 || stiletto.codec.to_hex(got[0..4]) != "0x08c379a0" { return false }
+    (try stiletto.codec.abi.decode(.Tuple([.Text]), got[4..])) is .Ok(.Tuple(items)) && items[0] is .Text(b) && b == want
+}
+
+priv fn fail_frame(mut c: Cheats, why: str) {
+    c.asserted = true
+    c.stop = .Some(complaint(why))
+}
+
+/// A frame must not return while it still waits for a call to revert or to emit.
+priv fn unmet(mut c: Cheats, depth: u64) -> bool {
+    if c.refusal is .Some(r) && r.depth == depth { fail_frame(mut c, "no call followed vm.expectRevert") }
+    if !c.emissions.is_empty() && c.emissions[0].depth == depth { fail_frame(mut c, "no call followed vm.expectEmit") }
+    c.stop is .Some(_)
+}

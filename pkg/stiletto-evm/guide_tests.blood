@@ -1,0 +1,196 @@
+namespace stiletto.evm
+
+// Runs z3 for the tests below; they say so when they skip for want of it.
+priv layer InstalledZ3: Solver needs { std.sys.Process } {
+    fn ask(query: str, _millis: u64) -> str fails { SolverError } {
+        let c = std.sys.command("z3")
+        std.sys.arg(mut c, "-in")
+        c.timeout_ns = 20_000_000_000
+        let child = std.sys.spawn_io(c, std.sys.SpawnOptions.piped()) catch { _ => fail SolverError { what: "no z3" } }
+        let sent = try {
+            child.write_all(std.bytes.of_str(query))?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        let out = std.sys.IoChild.close(move child) catch { _ => fail SolverError { what: "z3 failed" } }
+        if !sent { fail SolverError { what: "z3 took no input" } }
+        out.stdout.clone()
+    }
+}
+
+priv fn has_z3() -> bool needs { Solver, std.test.Asserts } {
+    let g = Guide {}
+    greet(mut g)
+    if g.report.failed is .None { return true }
+    std.test.skip("z3 is not installed")
+    false
+}
+
+priv const EDGES_OF_WORDS: [u64; 8] = [0, 1, 2, 31, 32, 255, 256, 0xffffffff]
+
+/// Small, near a power of two, a mask, or anything.
+priv fn any_word(mut r: Rng) -> uint.U256 {
+    let power = uint.U256.ONE.shl(pick(mut r, 256))
+    match pick(mut r, 8) {
+        0 => uint.U256.from_u64(EDGES_OF_WORDS[pick(mut r, 8)])
+        1 => power
+        2 => power.wrapping_sub(uint.U256.ONE)
+        3 => power.wrapping_neg()
+        4 => uint.U256.MAX
+        5 => uint.U256.from_u64(pick(mut r, 64))
+        _ => uint.U256.from_limbs([next(mut r), next(mut r), next(mut r), next(mut r)]).shr(8 * pick(mut r, 32))
+    }
+}
+
+priv const MODELLED: [u8; 24] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 0x0b, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d]
+
+/// Builds `count` terms on each other from inputs and fixed words, and checks each against the interpreter's arithmetic.
+priv fn grow_terms(mut t: Terms, mut r: Rng, count: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..3 {
+        let bits = [1u64, 8, 64, 160, 255, 256][pick(mut r, 6)]
+        out.push(input_term(mut t, i.to_u32(), bits, any_word(mut r).bit_and(above(bits).bit_not())))
+    }
+    for _ in 0..count {
+        let op = MODELLED[pick(mut r, 24)]
+        let args: [u32; 3] = [0; 3]
+        for k in 0..OPS[op.to_u64()].pops.to_u64() {
+            args[k] = if pick(mut r, 3) == 0 {
+                let w = any_word(mut r)
+                // Places and shift amounts are mostly small.
+                fixed(mut t, if k == 0 && (op == 0x0b || op == 0x1a) { num(pick(mut r, 34)) } else if k == 0 && op > 0x1a && pick(mut r, 2) == 0 { num(8 * pick(mut r, 33)) } else { w })
+            } else if pick(mut r, 2) == 0 { out[out.len() - 1] } else { out[pick(mut r, out.len())] }
+        }
+        let made = apply_op(mut t, op, args[0], args[1], args[2])
+        // BYTE and SIGNEXTEND at a place that is not fixed.
+        if made == 0 {
+            assert (op == 0x1a || op == 0x0b) && !is_fixed(t, args[0])
+            continue
+        }
+        let want = compute(op, term_at(t, args[0]).value, term_at(t, args[1]).value, term_at(t, args[2]).value)
+        assert want == .Some(term_at(t, made).value)
+        assert term_at(t, made).value.bit_and(term_at(t, made).zeros).is_zero()
+        if !is_fixed(t, made) { out.push(made) }
+    }
+    out
+}
+
+test "terms have the values the interpreter computes" (seed: u64) {
+    let r = Rng { state: seed }
+    for _ in 0..2_000 {
+        let t = new_terms(KEY)
+        let _ = grow_terms(mut t, mut r, 12)
+    }
+}
+
+test "words put together from bytes are the words in memory" (seed: u64) {
+    let r = Rng { state: seed }
+    for _ in 0..2_000 {
+        let p = new_shadow(KEY, .Osaka, Map.new())
+        let cells: Vec<u64> = []
+        let bytes: Vec<u8> = Vec.filled(128, 0)
+        for i in 0..128 { bytes[i] = (next(mut r) & 255).to_u8() }
+        for i in 0..4 {
+            let x = any_word(mut r)
+            let term = input_term(mut p.terms, i.to_u32(), 256, x)
+            let from = pick(mut r, 32)
+            let len = pick(mut r, 33 - from)
+            let at = pick(mut r, 129 - len)
+            put_cells(mut cells, at, cells_of(term), from, len)
+            let b = x.to_be_bytes()
+            for k in 0..len { bytes[at + k] = b[from + k] }
+        }
+        for at in 0..140 {
+            let w = word_term(mut p, cells, bytes, at)
+            assert !p.wrong && (w == 0 || term_at(p.terms, w).value == word_at(bytes, at))
+        }
+    }
+}
+
+test "hashes are equal when what they hash is" {
+    let t = new_terms(KEY)
+    let x = input_term(mut t, 0, 256, num(5))
+    let y = input_term(mut t, 1, 256, num(6))
+    let slot = fixed(mut t, num(2))
+    let hx = hash_term(mut t, [x, slot], 64, num(1).shl(200))
+    let hy = hash_term(mut t, [y, slot], 64, num(3).shl(200))
+    assert equal(mut t, hx, hy) == equal(mut t, x, y)
+    // A known one, and a word that is none.
+    let seven = fixed(mut t, num(7))
+    let known = hash_term(mut t, [seven, slot], 64, num(9).shl(200))
+    assert is_fixed(t, known) && equal(mut t, hx, known) == equal(mut t, x, seven)
+    let other = fixed(mut t, num(11).shl(200))
+    assert term_at(t, equal(mut t, hx, other)).value.is_zero() && is_fixed(t, equal(mut t, hx, other))
+    // Members of the structs at two keys.
+    let one = fixed(mut t, num(1))
+    let a = apply_op(mut t, 0x01, hx, one, 0)
+    let b = apply_op(mut t, 0x01, hy, one, 0)
+    assert equal(mut t, a, b) == equal(mut t, x, y) && is_fixed(t, equal(mut t, a, hy))
+}
+
+test "both ways to write a term give z3 its value and no other" (seed: u64) {
+    provide { std.sys.SystemProcess, InstalledZ3 } {
+        if !has_z3() { return }
+        let r = Rng { state: seed + 100 }
+        for _ in 0..8 {
+            let t = new_terms(KEY)
+            let made = grow_terms(mut t, mut r, 40)
+            for whole in [true, false] {
+                let claims: Vec<Claim> = []
+                // Every input is given, so that each term can have one value.
+                let all = fixed(mut t, uint.U256.ONE)
+                for n in 0..made.len() {
+                    let now = fixed(mut t, term_at(t, made[n]).value)
+                    let same = node(mut t, 0x14, made[n], now, 0, uint.U256.ONE, above(1))
+                    if n < 3 { claims.push(Claim { term: same, holds: true }) } else if query_of(t, [Claim { term: same, holds: true }], whole, 0) is .Some(_) {
+                        all = node(mut t, 0x16, all, same, 0, uint.U256.ONE, above(1))
+                    }
+                }
+                let .Some(possible) = query_of(t, claims, whole, 10_000) else { fail std.Malformed { at: 0 } }
+                assert Solver.ask(possible, 10_000)?.starts_with("sat")
+                claims.push(Claim { term: all, holds: false })
+                let .Some(other) = query_of(t, claims, whole, 10_000) else { fail std.Malformed { at: 1 } }
+                assert Solver.ask(other, 10_000)?.starts_with("unsat")
+            }
+        }
+    }
+}
+
+test "what a solver prints is read strictly" {
+    assert answer_of("sat\n((t1 #x000000000000000000000000000000000000000000000000000000000000002a))\n((t3 7))\n", 2) is .Inputs(v) && v == [num(42), num(7)]
+    assert answer_of("unsat\n(error \"no model\")\n", 1) is .Impossible
+    for bad in ["", "unknown\n", "sat\n", "sat\n((t1 7))\n((t2 8))\n", "sat\n((t1 (- 7)))\n", "sat\n((t1 x))\n", "sat\n((t1 #x1$FAR))\n", "saturated\n((t1 7))\n"] { assert answer_of(bad, 1) is .Unsure }
+}
+
+priv const FAR: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+// Creation code from solc 0.8.30 with the optimizer, of
+//     mapping(uint256 => uint256) held;
+//     function put(uint256 id, uint256 x) external { held[id] = x * 5 + 1; }
+//     function use(uint256 id, uint256 y) external view { assert(!(held[id] > 1e20 && y * 7 == held[id] + 3)); }
+//     function tail(bytes calldata b) external pure { if (b.length >= 32) assert(uint32(bytes4(b[20:24])) ^ uint32(bytes4(b[2:6])) != 0xfeedf00d); }
+//     function even(uint256 x) external pure { unchecked { assert(x * 2 % 2 == 0); } }
+priv const HIDDEN: str = "0x6080604052348015600e575f5ffd5b506102e58061001c5f395ff3fe608060405234801561000f575f5ffd5b506004361061004a575f3560e01c8063541aea0f1461004e5780639aef81fe146100635780639c806fae14610076578063ba5a076314610089575b5f5ffd5b61006161005c366004610189565b61009c565b005b6100616100713660046101a9565b6100c7565b610061610084366004610189565b6100dd565b6100616100973660046101c0565b610134565b6100a7816005610242565b6100b290600161025f565b5f928352600160205260409092209190915550565b600281810206156100da576100da610272565b50565b5f8281526001602052604090205468056bc75e2d6310000010801561012357505f8281526001602052604090205461011690600361025f565b610121826007610242565b145b1561013057610130610272565b5050565b602081106101305761014a600660028385610286565b610153916102ad565b60e01c610164601860148486610286565b61016d916102ad565b60e01c1863ffffffff1663feedf00d0361013057610130610272565b5f5f6040838503121561019a575f5ffd5b50508035926020909101359150565b5f602082840312156101b9575f5ffd5b5035919050565b5f5f602083850312156101d1575f5ffd5b823567ffffffffffffffff8111156101e7575f5ffd5b8301601f810185136101f7575f5ffd5b803567ffffffffffffffff81111561020d575f5ffd5b85602082840101111561021e575f5ffd5b6020919091019590945092505050565b634e487b7160e01b5f52601160045260245ffd5b80820281158282048414176102595761025961022e565b92915050565b808201808211156102595761025961022e565b634e487b7160e01b5f52600160045260245ffd5b5f5f85851115610294575f5ffd5b838611156102a0575f5ffd5b5050820193919092039150565b80356001600160e01b031981169060048410156102de576001600160e01b0319600485900360031b81901b82161691505b509291505056"
+priv const HIDDEN_ABI: str = r#"[{"inputs":[{"internalType":"uint256","name":"x","type":"uint256"}],"name":"even","outputs":[],"stateMutability":"pure","type":"function"},{"inputs":[{"internalType":"uint256","name":"id","type":"uint256"},{"internalType":"uint256","name":"x","type":"uint256"}],"name":"put","outputs":[],"stateMutability":"nonpayable","type":"function"},{"inputs":[{"internalType":"bytes","name":"b","type":"bytes"}],"name":"tail","outputs":[],"stateMutability":"pure","type":"function"},{"inputs":[{"internalType":"uint256","name":"id","type":"uint256"},{"internalType":"uint256","name":"y","type":"uint256"}],"name":"use","outputs":[],"stateMutability":"view","type":"function"}]"#
+
+test "the solver finds what chance does not, and only the concrete run reports it" {
+    provide { std.sys.SystemProcess, StateAccess.Empty, InstalledZ3 } {
+        if !has_z3() { return }
+        let (r, _) = hunt_with(HIDDEN, HIDDEN_ABI, FuzzConfig { runs: 2_000, solve: true })?
+        let names: Vec<str> = []
+        for f in r.failures { names.push("${f.kind} ${f.what}") }
+        names.sort()
+        assert names == ["assertion tail(bytes)", "assertion use(uint256,uint256)"]
+        let .Some(s) = r.solved else { fail std.Malformed { at: 0 } }
+        assert s.failed is .None && s.mismatches == 0 && s.found > 0
+    }
+}
+
+test "without a solver the run is the plain one, and says what is missing" {
+    provide { StateAccess.Empty, Solver.Absent } {
+        let (plain, _) = hunt_with(HIDDEN, HIDDEN_ABI, FuzzConfig { runs: 500 })?
+        let (r, _) = hunt_with(HIDDEN, HIDDEN_ABI, FuzzConfig { runs: 500, solve: true })?
+        assert plain.solved is .None && plain.failures.is_empty()
+        assert r.failures.is_empty() && r.calls == plain.calls && r.edges == plain.edges && r.corpus == plain.corpus
+        assert r.solved is .Some(s) && s.asked == 0 && s.failed == .Some("no solver was given")
+    }
+}

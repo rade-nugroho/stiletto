@@ -168,6 +168,18 @@ test "Amsterdam gas: burn accounting with base_fee > 0 is exact" {
     }
 }
 
+test "intrinsic gas above what a transaction may execute with is refused as such" {
+    provide { StateAccess.Empty } {
+        let m = ams_setup([])?
+        let tx = tx_to(0xdd, 100_000_000, 0)
+        tx.ty = 1
+        tx.chain_id = .Some(1)
+        tx.access_list = [stiletto.codec.AccessItem { address: who(0xdd), keys: Vec.filled(5000, uint.U256.ZERO) }]
+        let p = Blind {}
+        assert m.apply(ams_env(), tx, who(FROM), mut p)? is .Err(.IntrinsicGas)
+    }
+}
+
 test "state gas returns to where it came from" {
     let gas: u64 = 1000
     let s = StateGas { left: 300, base: 300 }

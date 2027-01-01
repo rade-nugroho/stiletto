@@ -1,0 +1,14 @@
+/// `stiletto.eest`: runs the `state_test` fixtures of Ethereum's official execution-spec tests against the interpreter.
+/// `blood build stiletto.eest.main -o /tmp/eest`, then `/tmp/eest PATH...`.
+Package {
+    name: "stiletto-evm.eest"
+    src: "."
+    entry: "stiletto.eest.main"
+    caps: [.Fs, .Env, .Stdio, .Scheduler, .Clock]
+    deps: [
+        Dep { name: "stiletto-codec" }
+        Dep { name: "stiletto-crypto" }
+        Dep { name: "stiletto-evm" }
+        Dep { name: "uint", source: .Blood }
+    ]
+}

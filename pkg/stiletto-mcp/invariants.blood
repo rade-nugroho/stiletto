@@ -1,0 +1,177 @@
+namespace stiletto.mcp
+
+// What a Foundry invariant test wants to be called: the contracts it names, or all that setUp() made.
+
+/// Contracts made while a test was set up, with the code that made each.
+priv struct Births { open: Vec<Option<Vec<u8>>>, places: Vec<stiletto.codec.Address>, made: Vec<(stiletto.codec.Address, Vec<u8>)> }
+
+impl stiletto.evm.Probe for Births {
+    fn wants_steps() -> bool { false }
+    fn step(mut _p: Self, _f: stiletto.evm.Frame, _pc: u64, _op: u8, _gas: u64, _depth: u64) {}
+    fn enter(mut p: Self, e: stiletto.evm.Entering) {
+        if e.kind is .SelfDestruct { return }
+        p.open.push(if e.kind is .Create | .Create2 { .Some(e.input.to_vec()) } else { .None })
+        p.places.push(e.to)
+    }
+    fn leave(mut p: Self, o: stiletto.evm.Outcome) {
+        let .Some(code) = p.open.try_pop() else { return }
+        let .Some(at) = p.places.try_pop() else { return }
+        if code is .Some(c) && o.status.is_success() { p.made.push((at, c)) }
+    }
+    fn log(mut _p: Self, _l: stiletto.codec.Log) {}
+    fn write(mut _p: Self, _account: stiletto.codec.Address, _slot: uint.U256, _old: uint.U256, _new: uint.U256) {}
+}
+
+/// Artifacts beside the test's own: Foundry keeps them in `out/File.sol/Contract.json`.
+priv const MOST_ARTIFACTS: u64 = 5000
+
+priv struct Artifact { file: str, name: str, links: Vec<Link>, creation: Vec<u8>, methods: Vec<stiletto.codec.abi.Method> }
+
+priv fn artifacts_near(path: str) -> Vec<Artifact> needs { std.sys.Fs } {
+    let out: Vec<Artifact> = []
+    let .Some(folder) = std.path.parent_view(path) else { return out }
+    let root: str = (std.path.parent_view(folder) ?? "").to_owned()
+    let left = MOST_ARTIFACTS
+    for d in std.sys.Fs.list(if root.is_empty() { ".".clone() } else { root.clone() }) catch { _ => return out } {
+        if !(d.kind is .Dir) || !d.name.ends_with(".sol") { continue }
+        let inside = std.path.join(root, d.name)
+        for f in std.sys.Fs.list(inside) catch { _ => continue } {
+            if !(f.kind is .File) || !f.name.ends_with(".json") || left == 0 { continue }
+            left -= 1
+            let bytes = std.sys.Fs.read(std.path.join(inside, f.name)) catch { _ => continue }
+            // Others in the folder may be unlinked or of another kind; only those that can be read are any use.
+            let l = artifact(std.text.from_utf8_lossy(bytes)) catch { _ => continue }
+            if !l.creation.is_empty() { out.push(Artifact { file: d.name.clone(), name: f.name[..f.name.len() - 5].clone(), links: l.links.clone(), creation: l.creation, methods: l.methods }) }
+        }
+    }
+    out
+}
+
+/// Where Foundry puts the artifact of a contract, next to that of `path`.
+priv fn artifact_path(path: str, file: str, name: str) -> Option<str> {
+    let folder = std.path.parent_view(path)?
+    let root: str = (std.path.parent_view(folder) ?? "").to_owned()
+    .Some(std.path.join(std.path.join(root, file[(file.rfind("/") ?? std.u64.MAX).wrapping_add(1)..].clone()), "$name.json"))
+}
+
+/// Deploys the libraries that `code` needs, as Foundry does before a test, and writes their addresses into it. `made` are
+/// those deployed so far.
+priv fn link(mut m: stiletto.evm.Machine, env: stiletto.evm.BlockEnv, path: str, mut code: Vec<u8>, links: Vec<Link>, mut made: Map<str, stiletto.codec.Address>, depth: u64)
+    needs { stiletto.evm.StateAccess, std.sys.Fs } fails { stiletto.evm.StateError, ToolError }
+{
+    if depth > 16 { fail no("libraries need each other in a circle") }
+    for x in links {
+        if made.get_cloned(x.name) is .None {
+            let missing = "library `${x.name}` is needed, and its artifact is not beside the contract's"
+            let .Some(file) = artifact_path(path, x.file, x.name) else { fail no(missing) }
+            let bytes = std.sys.Fs.read(file) catch { _ => fail no(missing) }
+            let l = artifact(std.text.from_utf8_lossy(bytes))?
+            let init = l.creation.clone()
+            link(mut m, env, path, mut init, l.links, mut made, depth + 1)?
+            let blind = stiletto.evm.Blind {}
+            let done = m.send(env, stiletto.evm.Call { from: DEPLOYER, to: .None, data: init, gas: stiletto.evm.TEST_GAS }, mut blind)?
+            let .Some(at) = done.created else { fail no("library `${x.name}` cannot be deployed") }
+            if !done.status.is_success() { fail no("library `${x.name}` cannot be deployed") }
+            made.insert(x.name.clone(), at)
+        }
+        let .Some(at) = made.get_cloned(x.name) else { continue }
+        write_address(mut code, x.places, at)
+    }
+}
+
+priv fn write_address(mut code: Vec<u8>, places: Vec<u64>, at: stiletto.codec.Address) {
+    for p in places { if p < code.len() && code.len() - p >= 20 { for i in 0..20 { code[p + i] = at.bytes[i] } } }
+}
+
+/// The artifact's code with the libraries deployed so far.
+priv fn linked(a: Artifact, made: Map<str, stiletto.codec.Address>) -> Vec<u8> {
+    let code = a.creation.clone()
+    for x in a.links { if made.get_cloned(x.name) is .Some(at) { write_address(mut code, x.places, at) } }
+    code
+}
+
+/// One of the lists that StdInvariant keeps; empty when the contract has none.
+priv fn listed(mut m: stiletto.evm.Machine, env: stiletto.evm.BlockEnv, suite: stiletto.codec.Address, signature: str) -> Vec<stiletto.codec.abi.Value>
+    needs { stiletto.evm.StateAccess } fails { stiletto.evm.StateError, ToolError }
+{
+    let f = parse_function(signature)?
+    let blind = stiletto.evm.Blind {}
+    let out = m.simulate(env, stiletto.evm.Call { to: .Some(suite), data: f.selector().to_vec(), gas: stiletto.evm.TEST_GAS }, mut blind)?
+    if !out.status.is_success() { return [] }
+    let got = stiletto.codec.abi.decode(f.outputs, out.output) catch { _ => return [] }
+    if got is .Tuple(one) && one.len() == 1 && one[0] is .List(items) { items.clone() } else { [] }
+}
+
+priv fn addresses(list: Vec<stiletto.codec.abi.Value>) -> Vec<stiletto.codec.Address> {
+    let out: Vec<stiletto.codec.Address> = []
+    for v in list { if v is .Address(a) { out.push(a) } }
+    out
+}
+
+/// Selectors by contract, from `(address,bytes4[])[]`.
+priv fn selectors(list: Vec<stiletto.codec.abi.Value>) -> Vec<(stiletto.codec.Address, Vec<Vec<u8>>)> {
+    let out: Vec<(stiletto.codec.Address, Vec<Vec<u8>>)> = []
+    for v in list {
+        if v is .Tuple(pair) && pair.len() == 2 && pair[0] is .Address(a) && pair[1] is .List(items) {
+            let some: Vec<Vec<u8>> = []
+            for s in items { if s is .Bytes(b) { some.push(b.clone()) } }
+            out.push((a, some))
+        }
+    }
+    out
+}
+
+priv fn names(list: Vec<(stiletto.codec.Address, Vec<Vec<u8>>)>, at: stiletto.codec.Address, selector: [u8; 4]) -> bool {
+    for x in list { if x.0 == at { for s in x.1 { if s == selector.to_vec() { return true } } } }
+    false
+}
+
+/// Gives the test's properties something to break. Foundry calls the contracts that the test targets, or else all that it
+/// made, and never the test itself unless it is a target.
+priv fn aim(mut m: stiletto.evm.Machine, env: stiletto.evm.BlockEnv, known: Vec<Artifact>, libraries: Map<str, stiletto.codec.Address>, l: Loaded, births: Births, mut target: stiletto.evm.FuzzTarget,
+    mut config: stiletto.evm.FuzzConfig) needs { stiletto.evm.StateAccess } fails { stiletto.evm.StateError, ToolError }
+{
+    let suite = target.address
+    target.methods.retain { x => x.alone }
+    if target.properties.is_empty() { return }
+    for other in ["targetArtifacts()(string[])", "targetArtifactSelectors()((string,bytes4[])[])", "targetInterfaces()((address,string[])[])", "excludeArtifacts()(string[])"] {
+        if !listed(mut m, env, suite, other)?.is_empty() { fail no("the test uses `${parse_function(other)?.name}`, which is not supported: name contracts with targetContract instead") }
+    }
+    let only = selectors(listed(mut m, env, suite, "targetSelectors()((address,bytes4[])[])")?)
+    let never = selectors(listed(mut m, env, suite, "excludeSelectors()((address,bytes4[])[])")?)
+    let spared = addresses(listed(mut m, env, suite, "excludeContracts()(address[])")?)
+    let wanted = addresses(listed(mut m, env, suite, "targetContracts()(address[])")?)
+    for x in only { if !wanted.contains(x.0) { wanted.push(x.0) } }
+    if wanted.is_empty() { for b in births.made { if b.0 != suite && !wanted.contains(b.0) { wanted.push(b.0) } } }
+    let senders = addresses(listed(mut m, env, suite, "targetSenders()(address[])")?)
+    if !senders.is_empty() { config.senders = senders }
+    for at in wanted {
+        if spared.contains(at) { continue }
+        let methods: Vec<stiletto.evm.FuzzMethod> = []
+        if at == suite { for x in stiletto.evm.target_of(at, l.methods).methods { if !x.alone && x.label != "setUp()" { methods.push(x.clone()) } } } else if abi_of(at, births, known, libraries) is .Some(abi) {
+            for x in abi { if !x.read_only { methods.push(stiletto.evm.FuzzMethod.of(x)) } }
+        } else {
+            for x in stiletto.bytecode.scan(m.world.code(at)?.bytes).functions {
+                if !x.is_view() { methods.push(stiletto.evm.FuzzMethod.unknown(stiletto.bytecode.Entry { selector: x.selector, pc: x.pc }.selector_bytes())) }
+            }
+        }
+        let limited = false
+        for x in only { if x.0 == at { limited = true } }
+        for x in methods {
+            if (limited && !names(only, at, x.selector)) || names(never, at, x.selector) { continue }
+            target.methods.push(stiletto.evm.FuzzMethod { at: .Some(at), ..x.clone() })
+        }
+    }
+}
+
+/// Constructor arguments follow the artifact's code, so that code is how the init code begins.
+priv fn abi_of(at: stiletto.codec.Address, births: Births, known: Vec<Artifact>, libraries: Map<str, stiletto.codec.Address>) -> Option<Vec<stiletto.codec.abi.Method>> {
+    for b in births.made {
+        if b.0 != at { continue }
+        for k in known {
+            let n = k.creation.len()
+            if b.1.len() >= n && b.1[0..n].to_vec() == linked(k, libraries) { return .Some(k.methods.clone()) }
+        }
+    }
+    .None
+}

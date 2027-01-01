@@ -1,0 +1,241 @@
+namespace stiletto.bytecode
+
+// Reentrancy locks. A path holds one when it read a word at a fixed slot, went on only because the word passed a test
+// that reverts otherwise, and then wrote there what fails that test. Coming back by the same path then reverts. Whatever
+// is less certain counts as no lock: a needless warning costs a look, a missed one costs the bug.
+
+/// Bits `lo` to `hi` of the word at `slot` as it was when the contract was entered, where the word moved right by
+/// `shift` has them. All else is zero.
+@derive(Copy, Eq)
+priv struct Field { slot: uint.U256, transient: bool, lo: u8, hi: u8, shift: u8 }
+
+/// Tells whether bits `lo` to `hi` of the word at `slot` are `want`, or the contract's own address if `own`: non-zero
+/// when so if `equal`, zero when so otherwise.
+@derive(Copy, Eq)
+priv struct Check { slot: uint.U256, transient: bool, lo: u8, hi: u8, want: u8, own: bool, equal: bool }
+
+/// A test this path passed.
+priv struct Lock {
+    /// Non-zero for those who are turned away.
+    check: Check
+    /// What this path wrote to the field, if that fails the test. Otherwise `Unknown`, and the lock is open.
+    value: Abs
+}
+
+/// Later ones are ignored, so that hostile code cannot pile them up on a path.
+priv const MAX_LOCKS: u64 = 4
+/// How many steps the failing side of a test may take to its REVERT. Encoding the reason takes most.
+priv const MAX_REVERT: u64 = 512
+
+/// What is left of a value for those who do not look for locks.
+priv fn plain(x: Abs) -> Abs {
+    match x {
+        .Word(_) | .Check(_) | .Part { .. } => .Stored
+        .Hash | .Apart | .This => .Unknown
+        _ => x
+    }
+}
+
+priv fn mask(lo: u8, hi: u8) -> uint.U256 { uint.U256.MAX.shr(255 - (hi - lo).to_u64()).shl(lo.to_u64()) }
+
+/// The first and last bit set, if all between them are.
+priv fn run(x: uint.U256) -> Option<(u8, u8)> {
+    if x.is_zero() { return .None }
+    let lo = x.trailing_zeros().to_u8()
+    let hi = (x.bit_len() - 1).to_u8()
+    if x == mask(lo, hi) { .Some((lo, hi)) } else { .None }
+}
+
+/// Values of locks are small numbers.
+priv fn small(x: uint.U256) -> Option<u8> { if x.bit_len() <= 8 { .Some(x.low_u64().to_u8()) } else { .None } }
+
+priv fn as_check(x: Abs) -> Option<Check> {
+    match x {
+        .Check(c) => .Some(c)
+        .Word(f) => .Some(check(f, 0, false, false))
+        _ => .None
+    }
+}
+
+priv fn check(f: Field, want: u8, own: bool, equal: bool) -> Check {
+    Check { slot: f.slot, transient: f.transient, lo: f.lo, hi: f.hi, want, own, equal }
+}
+
+priv fn inverse(c: Check) -> Check {
+    Check { slot: c.slot, transient: c.transient, lo: c.lo, hi: c.hi, want: c.want, own: c.own, equal: !c.equal }
+}
+
+/// Two-operand opcodes on what matters to locks; `None` leaves them to `plain_binary`.
+priv fn lock_binary(op: u8, a: Abs, b: Abs) -> Option<Abs> {
+    if op == 0x1c && b is .Word(f) && a is .Const(n) { return moved(f, n.to_u64_saturating()) }
+    if op == 0x04 && a is .Word(f) && b is .Const(d) && d.is_power_of_two() { return moved(f, d.bit_len() - 1) }
+    let (one, other) = if b is .Const(_) || a is .Part { .. } { (a, b) } else { (b, a) }
+    // A caller who chooses the distance from a key could reach any slot.
+    if op == 0x01 && (one is .Hash | .CallerKey || other is .Hash | .CallerKey) {
+        return if one is .Input | .Indexed | .Head | .Chance || other is .Input | .Indexed | .Head | .Chance { .None } else { .Some(.Hash) }
+    }
+    let tests = op == 0x14 || op == 0x03 || op == 0x18
+    if tests && one is .This { return own_check(other, op == 0x14) }
+    if tests && other is .This { return own_check(one, op == 0x14) }
+    if op == 0x17 && one is .Part { lo, value, .. } && value > 0 && plain(other) is .Stored | .Unknown {
+        return bit_set(lo + uint.U256.from_u64(value.to_u64()).trailing_zeros().to_u8())
+    }
+    let .Const(c) = other else { return .None }
+    match one {
+        .Word(f) => if tests { const_check(f, c, op == 0x14) } else { cut(op, f, c) }
+        .Part { lo, hi, value } => {
+            let here = c.bit_and(mask(lo, hi))
+            if op == 0x17 && small(here.shr(lo.to_u64())) is .Some(more) { return .Some(.Part { lo, hi, value: value | more }) }
+            if op == 0x16 && here.is_zero() { return .Some(.Part { lo, hi, value: 0 }) }
+            if op == 0x16 && here == mask(lo, hi) { .Some(one) } else { .None }
+        }
+        // The lock set in one write with its neighbours.
+        .Stored => if op == 0x17 && !c.is_zero() { bit_set(c.trailing_zeros().to_u8()) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn moved(f: Field, by: u64) -> Option<Abs> {
+    let to = f.shift.to_u64() + std.num.min(by, 256)
+    if to > f.hi.to_u64() { return .None }
+    .Some(.Word(Field { slot: f.slot, transient: f.transient, lo: std.num.max(f.lo, to.to_u8()), hi: f.hi, shift: to.to_u8() }))
+}
+
+/// A bit that is set stays so whatever is added to the word with OR.
+priv fn bit_set(at: u8) -> Option<Abs> { .Some(.Part { lo: at, hi: at, value: 1 }) }
+
+/// AND and OR of a word with a constant: they take a field out, clear one, or set it.
+priv fn cut(op: u8, f: Field, c: uint.U256) -> Option<Abs> {
+    let all = mask(f.lo, f.hi)
+    if op == 0x16 {
+        if run(all.bit_and(c.shl(f.shift.to_u64()))) is .Some(r) {
+            return .Some(.Word(Field { slot: f.slot, transient: f.transient, lo: r.0, hi: r.1, shift: f.shift }))
+        }
+        if f.shift == 0 && all == uint.U256.MAX && run(c.bit_not()) is .Some(r) { return .Some(.Part { lo: r.0, hi: r.1, value: 0 }) }
+    }
+    if op == 0x17 && f.shift == 0 && run(all.bit_not()) is .Some(r) && small(c.bit_and(all.bit_not()).shr(r.0.to_u64())) is .Some(value) {
+        return .Some(.Part { lo: r.0, hi: r.1, value })
+    }
+    .None
+}
+
+priv fn const_check(f: Field, c: uint.U256, equal: bool) -> Option<Abs> {
+    let high = c.shl(f.shift.to_u64())
+    let low = high.shr(f.lo.to_u64())
+    if high.shr(f.shift.to_u64()) != c || low.shl(f.lo.to_u64()) != high { return .None }
+    if small(low) is .Some(want) { .Some(.Check(check(f, want, false, equal))) } else { .None }
+}
+
+priv fn own_check(x: Abs, equal: bool) -> Option<Abs> {
+    if x is .Word(f) && f.lo == 0 && f.hi == 255 { .Some(.Check(check(f, 0, true, equal))) } else { .None }
+}
+
+/// What is known of the word at a slot when the path reads it.
+priv fn load(p: Path, transient: bool, slot: Abs) -> Abs {
+    if slot is .CallerKey { return .CallerEntry }
+    let .Const(s) = slot else { return .Stored }
+    for l in p.locks { if l.check.slot == s && l.check.transient == transient && l.value is .Part { .. } { return l.value } }
+    if may_lock(p) { .Word(Field { slot: s, transient, lo: 0, hi: 255, shift: 0 }) } else { .Stored }
+}
+
+/// Only what was read and tested before any write or call is sure to be met again by a caller coming back.
+priv fn may_lock(p: Path) -> bool { !p.stored && !p.called }
+
+/// Closes and opens the locks that a write reaches.
+priv fn store(mut p: Path, transient: bool, slot: Abs, v: Abs) {
+    if slot is .Hash | .CallerKey | .Apart { return }
+    p.stored = true
+    for i in 0..p.locks.len() {
+        let c = p.locks[i].check
+        if c.transient != transient || slot is .Const(s) && s != c.slot { continue }
+        p.locks[i] = Lock { check: c, value: if slot is .Const(_) { refused(c, v) } else { .Unknown } }
+    }
+}
+
+/// What `v` has in the field of `c`, if those who find it there are certainly turned away, and `Unknown` otherwise.
+priv fn refused(c: Check, v: Abs) -> Abs {
+    let all = mask(c.lo, c.hi)
+    if v is .This {
+        // No contract is at address zero.
+        let fails = if c.own { c.equal } else { c.want == 0 && all == uint.U256.MAX && !c.equal }
+        return if fails { .This } else { .Unknown }
+    }
+    if c.own { return .Unknown }
+    let (known, bits) = match v {
+        .Const(x) => (uint.U256.MAX, x)
+        .Part { lo, hi, value } => (mask(lo, hi), uint.U256.from_u64(value.to_u64()).shl(lo.to_u64()))
+        // Cut out of the word, so the rest is zero.
+        .Word(f) => (if f.shift == 0 { mask(f.lo, f.hi).bit_not() } else { uint.U256.ZERO }, uint.U256.ZERO)
+        _ => (uint.U256.ZERO, uint.U256.ZERO)
+    }
+    let want = uint.U256.from_u64(c.want.to_u64()).shl(c.lo.to_u64())
+    let seen = known.bit_and(all)
+    let differs = bits.bit_xor(want).bit_and(seen)
+    if c.equal { return if seen == all && differs.is_zero() { .Part { lo: c.lo, hi: c.hi, value: c.want } } else { .Unknown } }
+    // One bit is enough to tell that they differ.
+    if differs.is_zero() { return .Unknown }
+    let at = differs.trailing_zeros()
+    .Part { lo: at.to_u8(), hi: at.to_u8(), value: (bits.shr(at).low_u64() & 1).to_u8() }
+}
+
+priv fn locked(p: Path) -> bool {
+    for l in p.locks { if !(l.value is .Unknown) { return true } }
+    false
+}
+
+/// Notes a test of a word on the side of the JUMPI that goes on, if the other reverts.
+priv fn note_check(code: [u8], targets: Vec<bool>, c: Check, mut taken: Path, mut on: Path, mut left: u64) {
+    let stops = reverts(code, targets, taken.clone(), mut left)
+    if stops == reverts(code, targets, on.clone(), mut left) { return }
+    if stops { passed(mut on, c) } else { passed(mut taken, inverse(c)) }
+}
+
+priv fn passed(mut p: Path, check: Check) {
+    for l in p.locks { if l.check == check { return } }
+    if p.locks.len() < MAX_LOCKS { p.locks.push(Lock { check, value: .Unknown }) }
+}
+
+/// Whether this path goes straight to a REVERT.
+priv fn reverts(code: [u8], targets: Vec<bool>, move first: Path, mut left: u64) -> bool {
+    let p = first
+    for _ in 0..MAX_REVERT {
+        if p.pc >= code.len() || left == 0 || p.stack.len() > MAX_STACK { return false }
+        left -= 1
+        let op = code[p.pc]
+        if op == 0xfd || op == 0xfe { return true }
+        if ends(op) || op == 0x57 || (op >= 0xe6 && op <= 0xe8) { return false }
+        if op == 0x56 {
+            let .Const(to) = peek(p, 0) else { return false }
+            if !is_target(to, targets) { return false }
+            p.stack.truncate(p.stack.len() - 1)
+            p.pc = to.to_u64_saturating()
+        } else if push_size(op) > 0 {
+            push_constant(mut p, code, push_size(op))
+        } else {
+            apply(mut p, op)
+            p.pc += 1
+        }
+    }
+    false
+}
+
+// For `state_of`. Each writes as many bytes as its first ones tell.
+
+priv fn push_slot(mut b: Vec<u8>, slot: uint.U256, transient: bool) {
+    let n = slot.byte_len()
+    b.push_bytes([if transient { 1 } else { 0 }, n.to_u8()])
+    b.push_bytes(slot.to_be_bytes()[32 - n..])
+}
+
+priv fn push_check(mut b: Vec<u8>, c: Check) {
+    b.push_bytes([(if c.own { 1 } else { 0 }) | (if c.equal { 2 } else { 0 }), c.want, c.lo, c.hi])
+    push_slot(mut b, c.slot, c.transient)
+}
+
+priv fn push_lock(mut b: Vec<u8>, l: Lock) {
+    push_check(mut b, l.check)
+    match l.value {
+        .Part { lo, hi, value } => b.push_bytes([2, lo, hi, value])
+        x => b.push(if x is .This { 1 } else { 0 })
+    }
+}

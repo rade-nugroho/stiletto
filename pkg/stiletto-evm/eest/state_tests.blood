@@ -1,0 +1,55 @@
+namespace stiletto.eest
+
+// A fixture written by hand in the official format, not one of Ethereum's: 0x1000 sets slot 0, clears slot 1 and logs one topic
+// for 48871 gas less a refund of 4800. 0x2000 has storage but no code, and nothing reaches it.
+priv const BY_HAND: str = r#"{
+"config": {"chainid": "0x01"},
+"env": {"currentCoinbase": "0x00000000000000000000000000000000000000cc", "currentGasLimit": "0x1c9c380", "currentNumber": "0x01",
+  "currentTimestamp": "0x03e8", "currentRandom": "0x00", "currentBaseFee": "0x07"},
+"pre": {
+  "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266": {"nonce": "0x00", "balance": "0x989680", "code": "0x", "storage": {}},
+  "0x0000000000000000000000000000000000001000": {"nonce": "0x00", "balance": "0x00", "code": "0x60016000556000600155600060006000a100", "storage": {"0x01": "0x05"}},
+  "0x0000000000000000000000000000000000002000": {"nonce": "0x00", "balance": "0x01", "code": "0x", "storage": {"0x03": "0x04"}}},
+"post": {"Paris": [{
+  "txbytes": "TXBYTES", "logs": "LOGS", "receipt": {"cumulativeGasUsed": "0xac27", "status": true},
+  "state": {
+    "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266": {"nonce": "0x01", "balance": "0x928921", "code": "0x", "storage": {}},
+    "0x00000000000000000000000000000000000000cc": {"nonce": "0x00", "balance": "0x1584e", "code": "0x", "storage": {}},
+    "0x0000000000000000000000000000000000001000": {"nonce": "0x00", "balance": "0x00", "code": "0x60016000556000600155600060006000a100", "storage": {"0x00": "0x01"}},
+    "0x0000000000000000000000000000000000002000": {"nonce": "0x00", "balance": "0x01", "code": "0x", "storage": {"0x03": "0x04"}}}
+}]}}"#
+
+priv fn tally(text: str) -> Report fails { stiletto.codec.BadJson } {
+    let r = Report { tallies: [], failures: [] }
+    run_test("by hand", std.json.Cursor.new(text), mut r)?
+    r
+}
+
+test "a right fixture passes, and one wrong in any part fails" {
+    let tx = stiletto.codec.Transaction {
+        ty: 2, chain_id: .Some(1), nonce: 0, max_fee: uint.U256.from_u64(10), priority_fee: uint.U256.from_u64(2), gas_limit: 100_000
+        to: .Some(stiletto.codec.Address.from_low_u64(0x1000)), value: uint.U256.ZERO, data: [], access_list: [], max_blob_fee: uint.U256.ZERO
+        blob_hashes: [], authorizations: [], y_parity: 0, r: uint.U256.ZERO, s: uint.U256.ZERO
+    }
+    // The first key of Foundry's and Hardhat's development mnemonic.
+    stiletto.crypto.sign_transaction(mut tx, uint.U256.parse_hex("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80")?)?
+    let zeros = "00000000000000000000000000000000"
+    let logs = stiletto.codec.keccak(stiletto.codec.from_hex("f83af838940000000000000000000000000000000000001000e1a0$zeros${zeros}80")?)
+    let good = BY_HAND.replace("TXBYTES", stiletto.codec.to_hex(stiletto.codec.rlp.encode_tx(tx))).replace("LOGS", logs.hex())
+    let r = tally(good)?
+    assert r.failures.is_empty() && r.tallies.len() == 1 && r.tallies[0].passed == 1
+
+    for c in [
+        ("\"0xac27\"", "\"0xac28\"", "gas"), ("\"status\": true", "\"status\": false", "success to be false"), (logs.hex(), stiletto.codec.B256.ZERO.hex(), "logs")
+        ("\"nonce\": \"0x01\"", "\"nonce\": \"0x02\"", "nonce"), ("0x1584e", "0x1584f", "balance"), ("{\"0x00\": \"0x01\"}", "{}", "slot 0x0")
+        ("{\"0x00\": \"0x01\"}", "{\"0x00\": \"0x01\", \"0x01\": \"0x05\"}", "slot 0x1"), ("\"receipt\"", "\"expectException\": \"TransactionException.NONCE_IS_MAX\", \"receipt\"", "accepted")
+        ("\"0x989680\"", "\"0x01\"", "INSUFFICIENT_ACCOUNT_FUNDS"), ("\"state\"", "\"other\"", "bad fixture")
+    ] {
+        let bad = tally(good.replace(c.0, c.1))?
+        assert bad.tallies[0].passed == 0 && bad.failures.len() == 1 && bad.failures[0].contains(c.2)
+    }
+
+    // What cannot be judged is counted apart.
+    let old = tally(good.replace("\"Paris\"", "\"London\""))?
+    assert old.failures.is_empty() && old.tallies[0].name == "London" && old.tallies[0].passed == 0 && old.tallies[0].skipped == 1
+}

@@ -3,6 +3,8 @@ Package {
     name: "stiletto-evm"
     src: "."
     caps: []
+    // z3, which tests ask when it is installed.
+    test_caps: [.Process]
     deps: [
         Dep { name: "stiletto-codec" }
         Dep { name: "stiletto-crypto" }

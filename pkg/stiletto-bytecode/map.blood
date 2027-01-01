@@ -1,0 +1,224 @@
+namespace stiletto.bytecode
+
+// Where to read first: what each function moves and calls, what kind of protocol this looks like, and the questions that
+// its code gives reason to ask. It only says what was seen; what is not listed was not seen, which is not the same as
+// not there.
+
+pub struct Mapped {
+    pub partial: bool
+    pub kinds: Vec<Likeness>
+    pub functions: Vec<Mapping>
+    /// Questions with a place in the code, then those the kind alone suggests.
+    pub asks: Vec<Ask>
+}
+
+/// A kind, and the functions that made it look so.
+pub struct Likeness { pub kind: str, pub by: Vec<str> }
+
+pub struct Mapping {
+    pub selector: u32
+    pub name: Option<str>
+    pub pc: u64
+    pub view: bool
+    /// Every change found comes after a test of the caller.
+    pub guarded: bool
+    /// Known functions it prepares calls to. Which contract gets them is not known.
+    pub sends: Vec<str>
+    pub does: Vec<str>
+}
+
+pub struct Ask { pub code: str, pub text: str, pub at: Vec<(u32, u64)> }
+
+/// What one function does, each with the first place it was seen.
+priv struct Deeds {
+    selector: u32
+    known: Map<u32, str>
+    sends: Vec<(u32, u64)>
+    does: Vec<(str, u64)>
+    /// Writes after a call that `scan` reports.
+    late: Vec<u64>
+}
+
+priv fn note(mut d: Deeds, what: str, pc: u64) {
+    for x in d.does { if x.0 == what { return } }
+    d.does.push((what.clone(), pc))
+}
+
+/// The known selector in a word being stored, in the places where compilers and hand-written assembly put it.
+priv fn stored_selector(known: Map<u32, str>, x: uint.U256) -> Option<u32> {
+    for shift in [224u64, 96, 0] {
+        let s = x.shr(shift)
+        if s.bit_len() > 32 || s.bit_len() < 20 || s.shl(shift) != x { continue }
+        if known.contains(s.low_u64().to_u32()) { return .Some(s.low_u64().to_u32()) }
+    }
+    .None
+}
+
+impl Visitor for Deeds {
+    fn matched(mut v: Self, selector: u32, _entry: Path) -> bool { v.selector == selector }
+    fn visit(mut v: Self, p: Path, op: u8) {
+        // Just pushed. Code that is not optimised carries a selector through helpers in which it would be forgotten.
+        if peek(p, 0) is .Const(x) && x.bit_len() <= 32 && x.bit_len() > 24 { send(mut v, x, p.pc) }
+        match op {
+            // MSTORE; and SHL, whose result is masked and joined in ways that are not followed.
+            0x52 => if constant(peek(p, 1)) is .Some(x) { send(mut v, x, p.pc) }
+            0x1b => if constant(peek(p, 0)) is .Some(n) && constant(peek(p, 1)) is .Some(x) { send(mut v, x.shl(std.num.min(n.to_u64_saturating(), 256)), p.pc) }
+            0x32 => note(mut v, "origin", p.pc)
+            0x43 => note(mut v, "number", p.pc)
+            0x47 => note(mut v, "selfbalance", p.pc)
+            0xf5 => note(mut v, "create2", p.pc)
+            0x55 => if v.late.contains(p.pc) { note(mut v, "write-after-call", p.pc) }
+            0xf4 => if peek(p, 1) is .Input { note(mut v, "delegate-input", p.pc) }
+            0xf1 | 0xfa => {
+                if constant(peek(p, 1)) == .Some(uint.U256.ONE) { note(mut v, "ecrecover", p.pc) }
+                if peek(p, 1) is .Input { note(mut v, "call-input", p.pc) }
+                if op == 0xf1 && !(constant(peek(p, 2)) is .Some(x) && x.is_zero()) { note(mut v, "ether", p.pc) }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn send(mut d: Deeds, x: uint.U256, pc: u64) {
+    let .Some(s) = stored_selector(d.known, x) else { return }
+    // A receiver hook returns its own selector.
+    if s == d.selector { return }
+    if !(d.sends.any { y => y.0 == s }) { d.sends.push((s, pc)) }
+}
+
+priv fn number_of(signature: str) -> u32 {
+    let s = stiletto.codec.selector(signature)
+    s[0].to_u32() << 24 | s[1].to_u32() << 16 | s[2].to_u32() << 8 | s[3].to_u32()
+}
+
+priv fn learn_names(mut known: Map<u32, str>, list: str) { for s in list.split(" ") { if !s.is_empty() { known.insert(number_of(s), s.clone()) } } }
+
+priv fn has_any(here: Vec<u32>, list: str) -> bool {
+    for s in list.split(" ") { if !s.is_empty() && here.contains(number_of(s)) { return true } }
+    false
+}
+
+/// The names of the kinds `map` knows, for whoever wants to name one.
+pub fn kind_names() -> Vec<str> {
+    let out: Vec<str> = []
+    for k in KINDS { out.push(k.0.clone()) }
+    out
+}
+
+/// Maps deployed code. `names` are signatures from an ABI, if there is one; `as_kinds` are kinds to add to those recognised.
+pub fn map(code: [u8], names: Vec<str>, as_kinds: Vec<str>) -> Mapped {
+    let report = scan(code)
+    let late: Vec<u64> = []
+    for f in report.findings { if f.kind == "write-after-call" { late.push(f.pc) } }
+    let wanted: Map<u32, str> = Map.new()
+    learn_names(mut wanted, MOVES)
+    let titles: Map<u32, str> = Map.new()
+    learn_names(mut titles, MOVES)
+    learn_names(mut titles, EVERYONES)
+    for q in QUESTIONS {
+        if q.sign is .Sends(list) { learn_names(mut wanted, list) }
+        if q.sign is .Offers(list) { learn_names(mut titles, list) }
+    }
+    for k in KINDS { learn_names(mut titles, k.1) }
+    for n in names { titles.insert(number_of(n), n.clone()) }
+
+    let targets = jump_targets(code)
+    let budget = SCAN_STEPS
+    let found = find_functions(code, targets, mut budget)
+    let here: Vec<u32> = []
+    for e in found.found { if !here.contains(e.selector) { here.push(e.selector) } }
+    let out = Mapped { partial: report.partial || !found.whole, kinds: [], functions: [], asks: [] }
+    let all: Vec<Deeds> = []
+    for i in 0..found.found.len() {
+        let e = found.found[i]
+        let d = Deeds { selector: e.selector, known: wanted.clone(), sends: [], does: [], late: late.clone() }
+        if !walk(code, targets, found.paths[i].clone(), mut d, mut budget) { out.partial = true }
+        let t = fresh(e.selector, e.pc)
+        for x in report.functions { if x.selector == e.selector && x.pc == e.pc { t = x } }
+        if !t.guarded && !t.is_view() && !has_any([e.selector], EVERYONES) { note(mut d, "open", e.pc) }
+        let sends: Vec<str> = []
+        for s in d.sends { sends.push(wanted.get_cloned(s.0) ?? selector_hex(s.0)) }
+        let does: Vec<str> = []
+        for x in d.does { if x.0 != "open" { does.push(x.0.clone()) } }
+        out.functions.push(Mapping { selector: e.selector, name: titles.get_cloned(e.selector), pc: e.pc, view: t.is_view(), guarded: t.guarded, sends, does })
+        all.push(d)
+    }
+    for k in KINDS {
+        let by: Vec<str> = []
+        for s in k.1.split(" ") { if here.contains(number_of(s)) { by.push(s.clone()) } }
+        if by.len() >= 2 || as_kinds.contains(k.0) { out.kinds.push(Likeness { kind: k.0.clone(), by }) }
+    }
+    for q in QUESTIONS {
+        let at: Vec<(u32, u64)> = []
+        match q.sign {
+            .Sends(list) => for d in all { for s in d.sends { if has_any([s.0], list) && !(at.any { y => y.0 == d.selector }) { at.push((d.selector, s.1)) } } }
+            .Does(what) => for d in all { for x in d.does { if x.0 == what { at.push((d.selector, x.1)) } } }
+            .Offers(list) => for d in all { if has_any([d.selector], list) { at.push((d.selector, 0)) } }
+            .Kind(kind) => {
+                if kind.is_empty() || (out.kinds.any { k => k.kind == kind }) { out.asks.push(Ask { code: q.code.clone(), text: q.text.clone(), at: [] }) }
+                continue
+            }
+        }
+        if !at.is_empty() { out.asks.push(Ask { code: q.code.clone(), text: q.text.clone(), at }) }
+    }
+    // Those anyone may call and that move something come first.
+    out.functions.sort_by { a, b => rank_of(b).cmp(rank_of(a)) }
+    out
+}
+
+priv fn rank_of(f: Mapping) -> u64 {
+    if f.view { return 0 }
+    1 + (if f.guarded { 0 } else { 4 }) + (if f.does.contains("ether") || (f.sends.any { s => has_any([number_of(s)], MOVES) }) { 2 } else { 0 })
+}
+
+pub fn Mapped.title(m: Mapped, selector: u32) -> str {
+    for f in m.functions { if f.selector == selector { return f.name.clone() ?? selector_hex(selector) } }
+    selector_hex(selector)
+}
+
+pub fn Mapped.write(m: Mapped, mut w: std.json.Writer) {
+    w.begin_object()
+    if m.partial { w.field_bool("partial", true) }
+    w.key("kinds")
+    w.begin_array()
+    for k in m.kinds {
+        w.begin_object()
+        w.field_str("kind", k.kind)
+        w.field_array("by") { mut w => for s in k.by { w.str(s) } }
+        w.end_object()
+    }
+    w.end_array()
+    w.key("functions")
+    w.begin_array()
+    for f in m.functions {
+        w.begin_object()
+        w.field_str("selector", selector_hex(f.selector))
+        if f.name is .Some(n) { w.field_str("name", n) }
+        if f.view { w.field_bool("view", true) } else { w.field_bool("callerCheckSeen", f.guarded) }
+        if !f.sends.is_empty() { w.field_array("prepares") { mut w => for s in f.sends { w.str(s) } } }
+        if !f.does.is_empty() { w.field_array("does") { mut w => for s in f.does { w.str(s) } } }
+        w.end_object()
+    }
+    w.end_array()
+    w.key("ask")
+    w.begin_array()
+    for a in m.asks {
+        w.begin_object()
+        w.field_str("code", a.code)
+        w.field_str("question", a.text)
+        if !a.at.is_empty() {
+            w.key("at")
+            w.begin_array()
+            for x in a.at {
+                w.begin_object()
+                w.field_str("in", m.title(x.0))
+                if x.1 > 0 { w.field_u64("pc", x.1) }
+                w.end_object()
+            }
+            w.end_array()
+        }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}

@@ -63,6 +63,8 @@ priv struct Message {
     gas: u64
     is_static: bool
     creates: bool
+    /// Of CREATE2.
+    salt: uint.U256 = uint.U256.ZERO
     /// `code_from` was reached through a delegation designator.
     delegated: bool = false
     out_at: u64 = 0
@@ -621,7 +623,7 @@ priv fn begin_create(mut f: Frame, mut w: World, env: BlockEnv, salted: bool) ->
     let w32 = words(len.low_u64())
     let cost: u64 = if salted { 6 * w32 } else { 0 }
     if env.fork.at_least(.Shanghai) {
-        if len.low_u64() > MAX_INIT_CODE { return .Some(.Halt(.OutOfGas)) }
+        if len.low_u64() > MAX_INIT_CODE && !w.roomy { return .Some(.Halt(.OutOfGas)) }
         cost += 2 * w32
     }
     if !charge(mut f, cost) { return .Some(.Halt(.OutOfGas)) }
@@ -639,6 +641,6 @@ priv fn begin_create(mut f: Frame, mut w: World, env: BlockEnv, salted: bool) ->
     let address = if salted { stiletto.crypto.create2_address(f.address, salt, stiletto.codec.keccak(init)) } else { stiletto.crypto.create_address(f.address, nonce) }
     .Some(.Start(Message {
         kind: if salted { .Create2 } else { .Create }, caller: f.address, address, code_from: address, value, moves_value: true
-        input: init, gas, is_static: false, creates: true
+        input: init, gas, is_static: false, creates: true, salt
     }))
 }

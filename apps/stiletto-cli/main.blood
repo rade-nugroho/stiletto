@@ -35,7 +35,7 @@ priv fn function_line(f: stiletto.bytecode.Traits) -> str {
     if f.delegates { does.push("delegatecalls") }
     if f.destroys { does.push("selfdestructs") }
     let what = if does.is_empty() { "view" } else { std.text.join(does, ", ") }
-    "${stiletto.bytecode.selector_hex(f.selector)}  pc ${f.pc}  $what${if !f.is_view() && f.guarded { "  (caller checked)" } else { "" }}"
+    "${stiletto.bytecode.selector_hex(f.selector)}  pc ${f.pc}  $what${if !f.is_view() && f.guarded { "  (a caller check seen)" } else { "" }}${if f.calls && f.locked { "  (calls under a lock)" } else { "" }}"
 }
 
 priv fn finding_line(f: stiletto.bytecode.Finding) -> str {
@@ -43,17 +43,44 @@ priv fn finding_line(f: stiletto.bytecode.Finding) -> str {
     "${f.severity.name()}: ${f.kind} at pc ${f.pc}$where: ${f.note}"
 }
 
+priv fn print_map(c: stiletto.mcp.Charted) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m = c.map
+    if c.implementation is .Some(a) { out("proxy; what follows is its implementation, ${a.checksum()}")? }
+    if m.partial { out("not all of the code could be followed: what is missing here may still be there")? }
+    if m.kinds.is_empty() { out("kind: not recognised (name one with --as)")? }
+    for k in m.kinds { out("kind: ${k.kind}${if k.by.is_empty() { ", as you say" } else { ", by ${std.text.join(k.by, " ")}" }}")? }
+    out("\nfunctions that change something")?
+    for f in m.functions {
+        if f.view { continue }
+        out("  ${m.title(f.selector)}  ${if f.guarded { "caller check seen" } else { "anyone, as far as seen" }}")?
+        if !f.sends.is_empty() { out("      prepares ${std.text.join(f.sends, " ")}")? }
+        if !f.does.is_empty() { out("      does ${std.text.join(f.does, ", ")}")? }
+    }
+    out("\nask here")?
+    for a in m.asks {
+        if a.at.is_empty() { continue }
+        let places: Vec<str> = []
+        for x in a.at { places.push(if x.1 > 0 { "${m.title(x.0)} at ${x.1}" } else { m.title(x.0) }) }
+        out("  ${a.code}  ${a.text}\n         ${std.text.join(places, "; ")}")?
+    }
+    out("\nask of the whole; nothing in the code was looked for")?
+    for a in m.asks { if a.at.is_empty() { out("  ${a.code}  ${a.text}")? } }
+}
+
 priv fn print_hunt(h: stiletto.mcp.Hunted, ms: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let r = h.report
     out("${r.runs} sequences, ${r.calls} calls, ${r.edges} branches, ${ms} ms (${r.calls * 1000 / std.num.max(ms, 1)} calls/s)")?
     out("${h.target.methods.len()} functions, ${h.target.properties.len()} properties")?
-    if r.cheatcodes { out("warning: ${stiletto.mcp.CHEATCODE_WARNING}")? }
+    if r.solved is .Some(x) { out("solver: ${x.asked} questions, ${x.found} sequences to try, ${x.unsure} without an answer${if x.late { "; out of time, so there was more to ask" } else { "" }}")? }
+    for x in r.idle { out("never succeeded: $x")? }
+    for x in r.untested { out("not tested: $x")? }
     if r.failures.is_empty() { out("\nno failures")? }
     for f in r.failures {
-        out("\n${f.kind} in ${f.what}")?
+        out("\n${f.kind} in ${f.what}${if f.why is .Some(x) { ": $x" } else { "" }}")?
         if f.steps.is_empty() { out("  holds not even before the first call")? }
         for s in f.steps {
             let line = "  ${h.target.methods[s.method].label} ${s.args.json()} from ${h.senders[s.from].checksum()}"
+            if h.target.methods[s.method].at is .Some(a) { line.push(" to ${a.checksum()}") }
             if !s.value.is_zero() { line.push(" value ${stiletto.codec.to_decimal(s.value, 18)} ether") }
             if s.wait > 0 { line.push(" after ${s.wait} s") }
             out(line)?
@@ -61,19 +88,34 @@ priv fn print_hunt(h: stiletto.mcp.Hunted, ms: u64) needs { std.sys.Stdio } fail
     }
 }
 
+/// Writes a file that must not exist yet.
+priv fn write_new(path: str, text: str) needs { std.sys.Stdio, std.sys.Fs } fails { stiletto.mcp.ToolError } {
+    try {
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        let written = try std.sys.Fs.write_all(fd, text)
+        std.sys.Fs.close(move fd)?
+        written?
+    } catch { std.sys.IoError { kind, .. } => fail bad("cannot write $path: $kind") }
+    std.sys.Stdio.eprintln("wrote $path")
+}
+
 priv fn looks_like_data(s: str) -> bool { s.starts_with("0x") }
 
 /// Runs a command; the number is the exit status. Fuzzing that finds something ends with 1, for CI.
 priv fn run(c: Command) -> u8
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client, std.os.Libc, std.os.ExitCleanup, std.sys.Tty, terminal.HostSys, terminal.TermWakeCtlSys }
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, http.Client, std.os.Libc, std.os.ExitCleanup, std.sys.Tty, terminal.HostSys, terminal.TermWakeCtlSys }
     fails { stiletto.mcp.ToolError, stiletto.evm.StateError, std.sys.IoError }
 {
     match c {
         .Scan { target, rpc, block, json } => {
             let s = setup(rpc, .None)?
             if json { out(stiletto.mcp.scan(s, target, block)?)? } else {
-                print_scan(stiletto.bytecode.scan(stiletto.mcp.runtime_of(stiletto.mcp.load(s, target, block)?)?))?
+                print_scan(stiletto.bytecode.scan(stiletto.mcp.readable(stiletto.mcp.load(s, target, block)?)?))?
             }
+        }
+        .Map { target, kinds, rpc, block, json } => {
+            let c = stiletto.mcp.chart(setup(rpc, .None)?, target, kinds, block)?
+            if json { out(c.json())? } else { print_map(c)? }
         }
         .Disasm { target, rpc } => {
             let code = stiletto.mcp.runtime_of(stiletto.mcp.load(setup(rpc, .None)?, target, "latest")?)?
@@ -132,16 +174,23 @@ priv fn run(c: Command) -> u8
             }
             out(if returns is .Some(sig) { stiletto.mcp.decode(sig, t.applied.output, true)? } else { stiletto.codec.to_hex(t.applied.output) })?
         }
-        .Fuzz { target, sig, rpc, runs, depth, seed, sender, funds, no_profit, block, json, fork } => {
+        .Fuzz { target, sig, rpc, runs, depth, seed, sender, funds, no_profit, solver, poc, block, json, fork } => {
             if depth == 0 || depth > 1000 { fail bad("--depth goes from 1 to 1000") }
+            if poc is .Some(path) && std.sys.Fs.exists(path)? { fail bad("$path exists already, and --poc replaces no file") }
             let senders: Vec<stiletto.codec.Address> = []
             for a in sender { senders.push(stiletto.mcp.parse_address(a)?) }
             let start = std.sys.Clock.now()
             let h = stiletto.mcp.hunt(setup(rpc, fork)?, stiletto.mcp.Hunt {
-                target: target.clone(), signatures: sig.clone(), block: block.clone(), funds: funds.clone()
+                target: target.clone(), signatures: sig.clone(), block: block.clone(), funds: funds.clone(), solver: solver.clone()
                 config: stiletto.evm.FuzzConfig { runs, depth, seed, senders, profit: !no_profit }
             })?
+            if h.report.solved is .Some(x) {
+                if x.failed is .Some(why) { warn("the solver did not help, and the rest is plain fuzzing: $why") }
+                if x.mismatches > 0 { warn("${x.mismatches} sequences gave the solver nothing, because Stiletto misread the code they run: please report this") }
+            }
             if json { out(h.json())? } else { print_hunt(h, (std.sys.Clock.now() - start) / 1_000_000)? }
+            if poc is .Some(_) && stiletto.evm.is_foundry_test(h.loaded.methods) { fail bad("--poc is for the contracts themselves: $target is a Foundry test already") }
+            if poc is .Some(path) && !h.report.failures.is_empty() { write_new(path, h.poc())? }
             return if h.report.failures.is_empty() { 0 } else { 1 }
         }
         .Node { rpc, empty, block, port, chain_id, fork } => {
@@ -150,7 +199,7 @@ priv fn run(c: Command) -> u8
             node(s, block, port, chain_id)?
         }
         .View { target, rpc } => return view(setup(rpc, .None)?, target)?
-        .Mcp { rpc } => stiletto.mcp.serve(setup(rpc, .None)?)?
+        .Mcp { rpc, solver } => stiletto.mcp.serve(setup(rpc, .None)?, solver)?
         .Encode { signature, args } => out(stiletto.codec.to_hex(stiletto.mcp.encode_call(signature, args)?))?
         .Decode { data, signature, output } => {
             let b = stiletto.mcp.parse_hex(data)?

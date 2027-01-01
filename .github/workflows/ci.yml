@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Blood, Foundry and solc
+      - name: Install Blood, Foundry, solc and z3
         env:
           BLOOD: 0.0.28
           BLOOD_SHA256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
@@ -24,20 +24,26 @@ jobs:
           FOUNDRY_SHA256: 699e2207a6a9b27ca17c48c81e56f1677ed9c58b623b59128b4e15ec9da0625e
           SOLC: solc-linux-amd64-v0.8.30+commit.73712a01
           SOLC_SHA256: f3e987dc6ecebd4bd350c48edcbc320b46cf9e3109bd3fc3d88f1acaf4c428f7
+          Z3: 4.15.4
+          Z3_SHA256: a41b690e89c343931471506cdc6d957b6044a200fd2d240cc017432afdff7d3e
         run: |
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 3 -o blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz"
           curl -fsSL --retry 3 -o foundry.tar.gz "https://github.com/foundry-rs/foundry/releases/download/v$FOUNDRY/foundry_v${FOUNDRY}_linux_amd64.tar.gz"
           curl -fsSL --retry 3 -o solc "https://binaries.soliditylang.org/linux-amd64/$SOLC"
+          curl -fsSL --retry 3 -o z3.zip "https://github.com/Z3Prover/z3/releases/download/z3-$Z3/z3-$Z3-x64-glibc-2.39.zip"
           sha256sum -c <<END
           $BLOOD_SHA256  blood.tar.gz
           $FOUNDRY_SHA256  foundry.tar.gz
           $SOLC_SHA256  solc
+          $Z3_SHA256  z3.zip
           END
           mkdir blood tools
           tar xzf blood.tar.gz -C blood
-          tar xzf foundry.tar.gz -C tools anvil cast
+          tar xzf foundry.tar.gz -C tools anvil cast forge
           install solc tools/solc
+          unzip -q z3.zip
+          install "z3-$Z3-x64-glibc-2.39/bin/z3" tools/z3
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
       - run: blood test --timeout=120
@@ -45,5 +51,8 @@ jobs:
       # The end-to-end tests stay on this machine: anvil and the nodes they fake are all local.
       - run: python3 tests/e2e/mcp.py
       - run: python3 tests/e2e/hostile.py
+      - run: python3 tests/e2e/foundry.py
+      - run: python3 tests/e2e/poc.py
+      - run: python3 tests/e2e/solver.py
       - run: tests/e2e/run.sh osaka
       - run: tests/e2e/run.sh prague

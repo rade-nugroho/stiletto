@@ -1,0 +1,303 @@
+namespace stiletto.evm
+
+// Words as functions of a run's inputs. A term also holds the value it has in that run, so that whoever builds it can
+// tell at once when a rule below is wrong. Terms live for one run and refer to each other by position; each is made once.
+
+/// Ops of terms that are no opcode: an input, a fixed word, and a list of words to hash.
+priv const INPUT: u8 = 0xe0
+priv const FIXED: u8 = 0xe1
+priv const LINK: u8 = 0xe2
+
+priv const MAX_TERMS: u64 = 200_000
+
+@derive(Copy, Eq)
+priv struct TermKey { op: u8, a: u32, b: u32, c: u32 }
+
+impl std.SipHash for TermKey {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { key.hash13_le(x.a.to_u64() << 32 | x.b.to_u64(), 8) ^ key.hash13_le(x.op.to_u64() << 32 | x.c.to_u64(), 7) }
+}
+
+/// `a` is the opcode's top operand. An `INPUT` has its number there. A `LINK` adds the word `b` to the list `a`, and a
+/// KECCAK256 hashes the first `c` bytes of the list `a`.
+@derive(Copy)
+priv struct Term {
+    key: TermKey
+    value: uint.U256
+    /// Bits that are zero whatever the inputs.
+    zeros: uint.U256
+}
+
+priv struct Terms {
+    /// The first stands for "depends on no input".
+    list: Vec<Term>
+    index: std.SecureMap<TermKey, u32>
+    fixed: std.SecureMap<stiletto.codec.B256, u32>
+    /// The lists that gave the hashes seen so far, with their lengths, for comparing a hash with a word.
+    hashed: std.SecureMap<stiletto.codec.B256, (u32, u32)>
+}
+
+priv fn new_terms(key: std.crypto.SipKey) -> Terms {
+    let none = Term { key: TermKey { op: FIXED, a: 0, b: 0, c: 0 }, value: uint.U256.ZERO, zeros: uint.U256.ZERO }
+    Terms { list: [none], index: std.SecureMap.with_key(key), fixed: std.SecureMap.with_key(key), hashed: std.SecureMap.with_key(key) }
+}
+
+priv fn term_at(t: Terms, i: u32) -> Term { t.list[i.to_u64()] }
+priv fn is_fixed(t: Terms, i: u32) -> bool { term_at(t, i).key.op == FIXED }
+priv fn most(t: Terms, i: u32) -> uint.U256 { term_at(t, i).zeros.bit_not() }
+priv fn least(t: Terms, i: u32) -> uint.U256 { if is_fixed(t, i) { term_at(t, i).value } else { uint.U256.ZERO } }
+priv fn is_flag(t: Terms, i: u32) -> bool { most(t, i).bit_len() <= 1 }
+
+priv fn fixed(mut t: Terms, x: uint.U256) -> u32 {
+    let name = stiletto.codec.B256.from_word(x)
+    if t.fixed.get_cloned(name) is .Some(i) { return i }
+    let i = t.list.len().to_u32()
+    t.list.push(Term { key: TermKey { op: FIXED, a: 0, b: 0, c: 0 }, value: x, zeros: x.bit_not() })
+    t.fixed.insert(name, i)
+    i
+}
+
+/// Zeros above the lowest `n` bits.
+priv fn above(n: u64) -> uint.U256 { uint.U256.MAX.shl(std.num.min(n, 256)) }
+
+priv fn input_term(mut t: Terms, number: u32, bits: u64, value: uint.U256) -> u32 { node(mut t, INPUT, number, 0, 0, value, above(bits)) }
+
+priv fn node(mut t: Terms, op: u8, a: u32, b: u32, c: u32, value: uint.U256, zeros: uint.U256) -> u32 {
+    let key = TermKey { op, a, b, c }
+    if t.index.get_cloned(key) is .Some(i) { return i }
+    let i = t.list.len().to_u32()
+    t.list.push(Term { key, value, zeros })
+    t.index.insert(key, i)
+    i
+}
+
+/// The hash of the first `len` bytes of `words`. The length takes part in comparing two.
+priv fn hash_term(mut t: Terms, words: [u32], len: u64, value: uint.U256) -> u32 {
+    let list: u32 = 0
+    let all_fixed = true
+    for w in words {
+        if !is_fixed(t, w) { all_fixed = false }
+        list = node(mut t, LINK, list, w, 0, uint.U256.ZERO, uint.U256.ZERO)
+    }
+    t.hashed.insert(stiletto.codec.B256.from_word(value), (list, len.to_u32()))
+    if all_fixed { fixed(mut t, value) } else { node(mut t, 0x20, list, 0, len.to_u32(), value, uint.U256.ZERO) }
+}
+
+/// What the interpreter computes, for the opcodes that terms model.
+priv fn compute(op: u8, x: uint.U256, y: uint.U256, z: uint.U256) -> Option<uint.U256> {
+    .Some(match op {
+        0x01 => x.wrapping_add(y)
+        0x02 => x.wrapping_mul(y)
+        0x03 => x.wrapping_sub(y)
+        0x04 => div(x, y)
+        0x05 => sdiv(x, y)
+        0x06 => rem(x, y)
+        0x07 => srem(x, y)
+        0x08 => addmod(x, y, z)
+        0x09 => mulmod(x, y, z)
+        0x0b => signextend(x, y)
+        0x10 => bool_word(x.lt(y))
+        0x11 => bool_word(x.gt(y))
+        0x12 => bool_word(slt(x, y))
+        0x13 => bool_word(slt(y, x))
+        0x14 => bool_word(x == y)
+        0x15 => bool_word(x.is_zero())
+        0x16 => x.bit_and(y)
+        0x17 => x.bit_or(y)
+        0x18 => x.bit_xor(y)
+        0x19 => x.bit_not()
+        0x1a => byte_at(x, y)
+        0x1b => y.shl(shift(x))
+        0x1c => y.shr(shift(x))
+        0x1d => sar(x, y)
+        _ => return .None
+    })
+}
+
+priv fn zeros_of(t: Terms, op: u8, a: u32, b: u32) -> uint.U256 {
+    let x = term_at(t, a)
+    let y = term_at(t, b)
+    let wide = most(t, a).bit_len()
+    let high = most(t, b).bit_len()
+    match op {
+        0x01 => above(std.num.max(wide, high) + 1)
+        0x02 => above(wide + high)
+        0x04 => above(wide)
+        0x06 => above(std.num.min(wide, high))
+        0x10 | 0x12 | 0x14 | 0x15 => above(1)
+        0x16 => x.zeros.bit_or(y.zeros)
+        0x17 | 0x18 => x.zeros.bit_and(y.zeros)
+        0x1b if is_fixed(t, a) => y.zeros.shl(shift(x.value)).bit_or(above(shift(x.value)).bit_not())
+        0x1c if is_fixed(t, a) => y.zeros.shr(shift(x.value)).bit_or(above(256 - shift(x.value)))
+        _ => uint.U256.ZERO
+    }
+}
+
+/// The term for `op` on these operands, the top first; 0 for what is not modelled: EXP, and BYTE and SIGNEXTEND at a
+/// place that depends on the inputs.
+priv fn apply_op(mut t: Terms, op: u8, a: u32, b: u32, c: u32) -> u32 {
+    let x = term_at(t, a).value
+    let y = term_at(t, b).value
+    let .Some(value) = compute(op, x, y, term_at(t, c).value) else { return 0 }
+    let one = is_fixed(t, a)
+    let two = is_fixed(t, b)
+    if one && two && is_fixed(t, c) { return fixed(mut t, value) }
+    // Fixed operands go second where the order does not matter.
+    if one && (op == 0x01 || op == 0x02 || op == 0x14 || (op >= 0x16 && op <= 0x18)) { return apply_op(mut t, op, b, a, 0) }
+    let inner = term_at(t, a).key
+    let under = term_at(t, b).key
+    match op {
+        0x01 if two => {
+            if y.is_zero() { return a }
+            if inner.op == 0x01 && is_fixed(t, inner.b) {
+                let sum = fixed(mut t, term_at(t, inner.b).value.wrapping_add(y))
+                return apply_op(mut t, 0x01, inner.a, sum, 0)
+            }
+        }
+        0x02 if two => {
+            if y.is_zero() { return b }
+            if y.is_one() { return a }
+        }
+        0x03 => {
+            if a == b { return fixed(mut t, uint.U256.ZERO) }
+            if two {
+                let less = fixed(mut t, y.wrapping_neg())
+                return apply_op(mut t, 0x01, a, less, 0)
+            }
+        }
+        0x04 | 0x05 if two && y.is_one() => return a
+        0x0b => {
+            if !one { return 0 }
+            if x.ge(uint.U256.from_u64(31)) || most(t, b).bit_len() < x.low_u64() * 8 + 8 || (under.op == 0x0b && under.a == a) { return b }
+        }
+        0x10 => {
+            if most(t, a).lt(least(t, b)) { return fixed(mut t, uint.U256.ONE) }
+            if a == b || least(t, a).ge(most(t, b)) { return fixed(mut t, uint.U256.ZERO) }
+        }
+        0x11 => return apply_op(mut t, 0x10, b, a, 0)
+        0x13 => return apply_op(mut t, 0x12, b, a, 0)
+        0x12 if a == b => return fixed(mut t, uint.U256.ZERO)
+        0x14 => return equal(mut t, a, b)
+        0x15 => {
+            if inner.op == 0x15 && is_flag(t, inner.a) { return inner.a }
+            if inner.op == 0x03 || inner.op == 0x18 { return equal(mut t, inner.a, inner.b) }
+            if inner.op == 0x01 && is_fixed(t, inner.b) { return equal(mut t, a, 0) }
+        }
+        0x16 => {
+            if a == b { return a }
+            let may = most(t, a)
+            if two && may.bit_and(y).is_zero() { return fixed(mut t, uint.U256.ZERO) }
+            if two && may.bit_and(y) == may { return a }
+            if two && inner.op == 0x16 && is_fixed(t, inner.b) {
+                let both = fixed(mut t, term_at(t, inner.b).value.bit_and(y))
+                return apply_op(mut t, 0x16, inner.a, both, 0)
+            }
+        }
+        0x17 if a == b || (two && y.is_zero()) => return a
+        0x18 => {
+            if a == b { return fixed(mut t, uint.U256.ZERO) }
+            if two && y.is_zero() { return a }
+        }
+        0x19 if inner.op == 0x19 => return inner.a
+        0x1a => {
+            if !one { return 0 }
+            if x.ge(uint.U256.from_u64(32)) { return fixed(mut t, uint.U256.ZERO) }
+            return bytes_of(mut t, b, x.low_u64(), x.low_u64() + 1)
+        }
+        0x1b | 0x1c if one => return shifted(mut t, op, shift(x), b)
+        0x1d if most(t, b).bit_len() < 256 => return apply_op(mut t, 0x1c, a, b, 0)
+        _ => ()
+    }
+    let zeros = zeros_of(t, op, a, b)
+    node(mut t, op, a, b, c, value, zeros)
+}
+
+/// SHL or SHR by a fixed amount.
+priv fn shifted(mut t: Terms, op: u8, n: u64, b: u32) -> u32 {
+    if n == 0 { return b }
+    let left = op == 0x1b
+    if is_fixed(t, b) { return fixed(mut t, if left { term_at(t, b).value.shl(n) } else { term_at(t, b).value.shr(n) }) }
+    let may = most(t, b)
+    if (if left { may.shl(n) } else { may.shr(n) }).is_zero() { return fixed(mut t, uint.U256.ZERO) }
+    let under = term_at(t, b).key
+    if (under.op == 0x1b || under.op == 0x1c) && is_fixed(t, under.a) {
+        let m = shift(term_at(t, under.a).value)
+        if under.op == op { return shifted(mut t, op, std.num.min(n + m, 256), under.b) }
+        if left && m == n {
+            let mask = fixed(mut t, above(n))
+            return apply_op(mut t, 0x16, under.b, mask, 0)
+        }
+        // Shifting left lost nothing, so shifting back takes only the difference.
+        if !left && most(t, under.b).bit_len() + m <= 256 { return if m >= n { shifted(mut t, 0x1b, m - n, under.b) } else { shifted(mut t, 0x1c, n - m, under.b) } }
+    }
+    if !left && under.op == 0x17 {
+        let high = shifted(mut t, op, n, under.a)
+        let low = shifted(mut t, op, n, under.b)
+        return apply_op(mut t, 0x17, high, low, 0)
+    }
+    if !left && under.op == 0x16 && is_fixed(t, under.b) {
+        let mask = fixed(mut t, term_at(t, under.b).value.shr(n))
+        let rest = shifted(mut t, op, n, under.a)
+        return apply_op(mut t, 0x16, rest, mask, 0)
+    }
+    let amount = fixed(mut t, uint.U256.from_u64(n))
+    let y = term_at(t, b).value
+    let zeros = zeros_of(t, op, amount, b)
+    node(mut t, op, amount, b, 0, if left { y.shl(n) } else { y.shr(n) }, zeros)
+}
+
+/// Bytes `from` to `to` of a word, counted from the front, as a number.
+priv fn bytes_of(mut t: Terms, a: u32, from: u64, to: u64) -> u32 requires from <= to && to <= 32 {
+    let low = shifted(mut t, 0x1c, 8 * (32 - to), a)
+    let mask = fixed(mut t, above(8 * (to - from)).bit_not())
+    apply_op(mut t, 0x16, low, mask, 0)
+}
+
+/// Whether two words are equal. Hashes are taken to differ when what they hash does, and to differ from every word that
+/// is not known to be a hash: no solver finds what gives a wanted one.
+priv fn equal(mut t: Terms, a: u32, b: u32) -> u32 {
+    if a == b { return fixed(mut t, uint.U256.ONE) }
+    let x = term_at(t, a)
+    let y = term_at(t, b)
+    let same = bool_word(x.value == y.value)
+    if is_fixed(t, a) { return if is_fixed(t, b) { fixed(mut t, same) } else { equal(mut t, b, a) } }
+    if is_fixed(t, b) {
+        if !y.value.bit_and(x.zeros).is_zero() { return fixed(mut t, uint.U256.ZERO) }
+        if y.value.is_one() && is_flag(t, a) { return a }
+        if x.key.op == 0x01 && is_fixed(t, x.key.b) {
+            let rest = fixed(mut t, y.value.wrapping_sub(term_at(t, x.key.b).value))
+            return equal(mut t, x.key.a, rest)
+        }
+    }
+    let (left, near) = split_hash(t, a)
+    let (right, far) = split_hash(t, b)
+    if left.is_some() || right.is_some() {
+        // Members of a struct or an array lie close behind a hash, and no two hashes lie close to each other.
+        let guess = if left is .Some(p) && right is .Some(q) && near == far && p.1 == q.1 { same_list(mut t, p.0, q.0) } else { fixed(mut t, uint.U256.ZERO) }
+        if term_at(t, guess).value == same { return guess }
+    }
+    if is_fixed(t, b) && y.value.is_zero() { return apply_op(mut t, 0x15, a, 0, 0) }
+    node(mut t, 0x14, std.num.min(a, b), std.num.max(a, b), 0, same, above(1))
+}
+
+/// The list and length that a word is the hash of, and what was added to the hash.
+priv fn split_hash(t: Terms, a: u32) -> (Option<(u32, u32)>, uint.U256) {
+    let k = term_at(t, a).key
+    if k.op == 0x20 { return (.Some((k.a, k.c)), uint.U256.ZERO) }
+    if k.op == 0x01 && term_at(t, k.a).key.op == 0x20 && is_fixed(t, k.b) { return (.Some((term_at(t, k.a).key.a, term_at(t, k.a).key.c)), term_at(t, k.b).value) }
+    if k.op == FIXED { return (t.hashed.get_cloned(stiletto.codec.B256.from_word(term_at(t, a).value)), uint.U256.ZERO) }
+    (.None, uint.U256.ZERO)
+}
+
+/// Whether two lists of the same length hold the same words.
+priv fn same_list(mut t: Terms, a: u32, b: u32) -> u32 {
+    let all = fixed(mut t, uint.U256.ONE)
+    let p = a
+    let q = b
+    while p != q && p != 0 && q != 0 {
+        let e = equal(mut t, term_at(t, p).key.b, term_at(t, q).key.b)
+        all = apply_op(mut t, 0x16, all, e, 0)
+        p = term_at(t, p).key.a
+        q = term_at(t, q).key.a
+    }
+    all
+}

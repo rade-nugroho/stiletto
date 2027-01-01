@@ -18,17 +18,37 @@ contract Vault {
 }"""
 
 
-def main():
-    work = tempfile.mkdtemp()
+OWNED = """// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.0;
+contract Owned {
+    address immutable owner = msg.sender;
+    uint256[9] fixedList; uint256[] list;
+    function kill() external { require(msg.sender == owner); selfdestruct(payable(msg.sender)); }
+    function put(uint256 i, uint256 v) external { fixedList[i] = v; }
+    function set(uint256 i, uint256 v) external { list[i] = v; }
+    function raw(uint256 at, uint256 v) external { assembly { sstore(at, v) } }
+}"""
+
+
+def compiled(folder, name, source):
+    """The path of an artifact as Foundry writes it."""
     built = json.loads(subprocess.run(
         ["solc", "--standard-json"], text=True, capture_output=True, check=True,
-        input=json.dumps({"language": "Solidity", "sources": {"V.sol": {"content": SOURCE}},
-                          "settings": {"outputSelection": {"*": {"*": ["abi", "evm.bytecode.object", "evm.deployedBytecode.object"]}}}})).stdout)
-    vault = built["contracts"]["V.sol"]["Vault"]
-    artifact = os.path.join(work, "Vault.json")
-    with open(artifact, "w") as f:
-        json.dump({"abi": vault["abi"], "bytecode": {"object": "0x" + vault["evm"]["bytecode"]["object"]},
-                   "deployedBytecode": {"object": "0x" + vault["evm"]["deployedBytecode"]["object"]}}, f)
+        input=json.dumps({"language": "Solidity", "sources": {"V.sol": {"content": source}},
+                          "settings": {"outputSelection": {"*": {"*": ["abi", "evm.bytecode.object", "evm.deployedBytecode"]}}}})).stdout)
+    c = built["contracts"]["V.sol"][name]
+    path = os.path.join(folder, name + ".json")
+    deployed = c["evm"]["deployedBytecode"]
+    with open(path, "w") as f:
+        json.dump({"abi": c["abi"], "bytecode": {"object": "0x" + c["evm"]["bytecode"]["object"]},
+                   "deployedBytecode": {"object": "0x" + deployed["object"], "immutableReferences": deployed.get("immutableReferences", {})}}, f)
+    return path
+
+
+def main():
+    work = tempfile.mkdtemp()
+    artifact = compiled(work, "Vault", SOURCE)
+    owned = compiled(work, "Owned", OWNED)
 
     env = {k: v for k, v in os.environ.items() if k != "ETH_RPC_URL"}
     server = subprocess.Popen([os.path.join(ROOT, "stiletto"), "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
@@ -55,7 +75,7 @@ def main():
     send({"method": "notifications/initialized"})
 
     tools = {t["name"]: t for t in ask("tools/list", {})["result"]["tools"]}
-    assert set(tools) == {"scan", "disassemble", "encode", "decode", "hash", "trace", "call", "fuzz"}
+    assert set(tools) == {"map", "scan", "disassemble", "encode", "decode", "hash", "trace", "call", "fuzz"}
     assert all(t["annotations"]["readOnlyHint"] for t in tools.values())
 
     assert call("hash", kind="selector", value="transfer(address,uint256)") == (False, "0xa9059cbb")
@@ -63,6 +83,17 @@ def main():
     assert not bad
     assert json.loads(call("decode", data=data, signature="f(uint256[],bool)")[1]) == [["1", "2"], True]
 
+    # An immutable owner is zero in an artifact, and an index is no free choice of slot.
+    bad, text = call("scan", target=owned)
+    kinds = {(f["kind"], f.get("selector")) for f in json.loads(text)["findings"]}
+    raw = call("hash", kind="selector", value="raw(uint256,uint256)")[1]
+    assert not bad and kinds == {("controlled-storage-slot", raw)}, text
+    bad, text = call("map", target=artifact, **{"as": ["bridge"]})
+    drawn = json.loads(text)["map"]
+    assert not bad and [k["kind"] for k in drawn["kinds"]] == ["bridge"] and drawn["functions"][0]["callerCheckSeen"] is False, text
+    asked = {(q["code"], a["in"]) for q in drawn["ask"] for a in q.get("at", [])}
+    assert ("DS-03", "take(uint256)") in asked and any(q["code"] == "BR-01" and "at" not in q for q in drawn["ask"]), text
+    assert call("map", target=artifact, **{"as": ["no such kind"]})[0]
     bad, text = call("scan", target=artifact)
     kinds = {f["kind"] for f in json.loads(text)["findings"]}
     assert not bad and "unprotected-selfdestruct" in kinds, text

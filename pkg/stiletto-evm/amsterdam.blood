@@ -251,7 +251,7 @@ priv fn begin_create_now(mut f: Frame, mut w: World, salted: bool, depth: u64) -
     let salt = if salted { top(f, 3) } else { uint.U256.ZERO }
     let .Some((size, more)) = growth(f, at, len, uint.U256.ZERO, uint.U256.ZERO) else { return .Some(.Halt(.OutOfGas)) }
     let per_word: u64 = if salted { 8 } else { 2 }
-    if !charge(mut f, more + per_word * words(len.low_u64())) || len.low_u64() > MAX_INIT_CODE_NOW { return .Some(.Halt(.OutOfGas)) }
+    if !charge(mut f, more + per_word * words(len.low_u64())) || (len.low_u64() > MAX_INIT_CODE_NOW && !w.roomy) { return .Some(.Halt(.OutOfGas)) }
     f.memory.resize_u8(size, 0)
     f.returned = []
     let init = take_memory(f, at, len)
@@ -275,7 +275,7 @@ priv fn begin_create_now(mut f: Frame, mut w: World, salted: bool, depth: u64) -
     }
     .Some(.Start(Message {
         kind: if salted { .Create2 } else { .Create }, caller: f.address, address, code_from: address, value, moves_value: true
-        input: init, gas, is_static: false, creates: true
+        input: init, gas, is_static: false, creates: true, salt
         state: lend_state(mut f), makes_account: makes
     }))
 }
@@ -287,7 +287,7 @@ priv fn deploy_now(mut m: Machine, f: Frame, move code: Vec<u8>) -> Outcome need
     let hashing = 6 * words(code.len())
     let bad: Option<Halt> = .None
     if code.len() > 0 && code[0] == 0xef { bad = .Some(.InvalidCode) }
-    if bad is .None && (code.len() > MAX_CODE_NOW || gas < hashing) { bad = .Some(.OutOfGas) }
+    if bad is .None && ((code.len() > MAX_CODE_NOW && !m.world.roomy) || gas < hashing) { bad = .Some(.OutOfGas) }
     if bad is .None {
         gas -= hashing
         if !charge_state(mut gas, mut state, STATE_BYTE * code.len()) { bad = .Some(.OutOfGas) }

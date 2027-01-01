@@ -1,0 +1,286 @@
+namespace stiletto.evm
+
+// Takes the fuzzer where chance does not get: it runs a kept sequence again with the shadow beside it, and asks the
+// solver for inputs that turn one branch the other way. What comes back is one more sequence to try. The concrete run
+// judges it like every other, so a wrong answer costs time and never makes a fault.
+
+/// What asking the solver came to.
+pub struct Solved {
+    /// Questions put, and how many gave a sequence to try.
+    pub asked: u64 = 0
+    pub found: u64 = 0
+    /// Questions without an answer in the time given.
+    pub unsure: u64 = 0
+    /// Sequences that gave no questions because a term differed from what the interpreter computed: a defect here.
+    pub mismatches: u64 = 0
+    /// The time for the solver ran out with questions left.
+    pub late: bool = false
+    /// Why the solver was not asked, or not any more.
+    pub failed: Option<str> = .None
+}
+
+priv struct Guide {
+    report: Solved = Solved {}
+    /// Kept sequences already run with the shadow.
+    done: Vec<bool> = []
+    /// How many turns before one tell it from the same turn elsewhere. Grows when there is nothing left to ask.
+    depth: u64 = 0
+    /// Ways a turn went, and how often the solver was asked for one.
+    ways: Map<u64, ()> = Map.new()
+    asked: Map<u64, u64> = Map.new()
+    /// Questions already put: a kept sequence and the turn in it.
+    put: Map<u64, ()> = Map.new()
+    /// Nanoseconds spent on earlier sequences, and when this one's began.
+    spent: u64 = 0
+    since: u64 = 0
+}
+
+/// Fruitless sequences before the solver is asked.
+priv const STALE: u64 = 1000
+/// Milliseconds for one question, put in up to two ways.
+priv const ONE_QUESTION: u64 = 1000
+/// Nanoseconds for all questions of a run, with the sequences they come from and lead to.
+priv const ALL_QUESTIONS: u64 = 60_000_000_000
+/// The same turn may be possible in another sequence. That it is not in this one is soon said, so such answers count least.
+priv const MAX_TRIES: u64 = 24
+
+priv const MAX_DEPTH_BEFORE: u64 = 2
+
+/// Finds out at once whether there is a solver that answers.
+priv fn greet(mut g: Guide) needs { Solver } {
+    let said = Solver.ask("(check-sat)\n", 10_000) catch { e => {
+        g.report.failed = .Some(e.what.clone())
+        return
+    } }
+    if said.trim_view() != "sat" { g.report.failed = .Some("it does not answer as z3 does") }
+}
+
+/// Asks about every kept sequence not asked about yet, newest first, and tries what it is given.
+priv fn consult(mut f: Fuzzer, mut m: Machine, mut g: Guide, mut corpus: Vec<Vec<FuzzStep>>, mut failures: Vec<FuzzFailure>) needs { StateAccess, Solver } fails { StateError } {
+    while g.report.failed is .None && !g.report.late {
+        while g.done.len() < corpus.len() { g.done.push(false) }
+        let i = g.done.len()
+        while i > 0 && g.done[i - 1] { i -= 1 }
+        if i == 0 {
+            if g.depth == MAX_DEPTH_BEFORE { return }
+            g.depth += 1
+            g.done.clear()
+            continue
+        }
+        g.done[i - 1] = true
+        g.since = std.perf.now_ns()
+        let steps = corpus[i - 1].clone()
+        let p = shadow_run(mut f, mut m, steps)?
+        if p.wrong { g.report.mismatches += 1 }
+        let ideas = (if p.wrong { [] } else { ideas_for(f, mut g, p, steps, i)? }) catch { e => {
+            g.report.failed = .Some(e.what.clone())
+            return
+        } }
+        for x in ideas {
+            let _ = try_sequence(mut f, mut m, x, mut failures)?
+            corpus.push(x.clone())
+        }
+        g.spent += std.perf.now_ns() - g.since
+    }
+}
+
+/// Runs a sequence as `run_sequence` does, with the shadow for a watcher and without judging.
+priv fn shadow_run(mut f: Fuzzer, mut m: Machine, steps: Vec<FuzzStep>) -> Shadow needs { StateAccess } fails { StateError } {
+    m.world.restore(f.start)
+    m.cheats.meddled = false
+    m.cheats.mocks = f.mocks.clone()
+    let p = new_shadow(m.key, f.env.fork, m.cheats.names)
+    let env = f.env
+    p.clock = fixed(mut p.terms, uint.U256.from_u64(env.timestamp))
+    for i in 0..steps.len() {
+        if p.over || p.wrong { break }
+        let s = steps[i]
+        let alone = f.target.methods[s.method].alone
+        if alone && (i > 0 || f.known.contains("test ${f.target.methods[s.method].label}")) { continue }
+        if !alone {
+            env.number += 1
+            env.timestamp += 1 + s.wait
+            let wait = source(mut p, Source { step: i, place: .Wait }, 32, uint.U256.from_u64(s.wait))
+            let one = fixed(mut p.terms, uint.U256.ONE)
+            let later = apply_op(mut p.terms, 0x01, wait, one, 0)
+            p.clock = apply_op(mut p.terms, 0x01, p.clock, later, 0)
+        }
+        let c = call_of(f, mut m, s)?
+        let value: u32 = if f.target.methods[s.method].payable && !alone { source(mut p, Source { step: i, place: .Payment }, 90, c.value) } else { 0 }
+        let cells: Vec<u64> = Vec.filled(c.data.len(), 0)
+        mark(mut p, mut cells, f.target.methods[s.method].inputs, c.data, 4, i)
+        begin_shadow(mut p, s.method, cells, c.data.clone(), value)
+        let clock = p.clock
+        let out = m.send(env, c, mut p)?
+        let passed = out.status.is_success()
+        if alone { break }
+        if !passed {
+            p.clock = clock
+            continue
+        }
+        if m.cheats.on { env = m.cheats.env }
+        for k in 0..f.target.properties.len() {
+            let q = f.target.properties[k]
+            if p.over || f.known.contains("property ${q.label}") { continue }
+            clock = p.clock
+            begin_shadow(mut p, f.target.methods.len() + k, [], [], 0)
+            let gas: u64 = if m.cheats.on { TEST_GAS } else { 30_000_000 }
+            let said = m.simulate(env, Call { from: f.config.senders[0], to: .Some(f.target.address), data: q.selector.to_vec(), gas }, mut p)?
+            p.clock = clock
+            // The verdict is what it returns, and no branch need show it.
+            let last = std.mem.take(mut p.last)
+            let verdict = if q.judges { word_term(mut p, last, said.output, 0) } else { 0 }
+            turn(mut p, verdict, k, true, .None)
+        }
+    }
+    p
+}
+
+/// A new input with the value it has in this run.
+priv fn source(mut p: Shadow, s: Source, bits: u64, value: uint.U256) -> u32 {
+    p.sources.push(s)
+    input_term(mut p.terms, (p.sources.len() - 1).to_u32(), bits, value)
+}
+
+/// Gives every number in the encoded arguments at `at` a term. Lengths, and how many items a list has, stay as they are,
+/// and so does text: changing it freely would not leave it text.
+priv fn mark(mut p: Shadow, mut cells: Vec<u64>, t: stiletto.codec.abi.Type, data: [u8], at: u64, step: u64) {
+    if at + 32 > data.len() || p.sources.len() > 2000 { return }
+    match t {
+        .Uint(n) => mark_number(mut p, mut cells, data, step, at, 32, n, false)
+        .Int(n) => mark_number(mut p, mut cells, data, step, at, 32, n, true)
+        .Address => mark_number(mut p, mut cells, data, step, at, 32, 160, false)
+        .Bool => mark_number(mut p, mut cells, data, step, at, 32, 1, false)
+        .FixedBytes(n) => mark_number(mut p, mut cells, data, step, at, n, 8 * n, false)
+        .Function => mark_number(mut p, mut cells, data, step, at, 24, 192, false)
+        .Bytes => {
+            let len = word_at(data, at).to_u64_saturating()
+            let i: u64 = 0
+            while i < len && at + 32 + len <= data.len() {
+                let n = std.num.min(32, len - i)
+                mark_number(mut p, mut cells, data, step, at + 32 + i, n, 8 * n, false)
+                i += n
+            }
+        }
+        .Text => ()
+        .List(of) => mark_items(mut p, mut cells, data, at + 32, word_at(data, at).to_u64_saturating(), step) { _ => of.view() }
+        .Array { of, len } => mark_items(mut p, mut cells, data, at, len, step) { _ => of.view() }
+        .Tuple(types) => mark_items(mut p, mut cells, data, at, types.len(), step) { i => types[i] }
+    }
+}
+
+priv fn mark_items(mut p: Shadow, mut cells: Vec<u64>, data: [u8], at: u64, n: u64, step: u64, type_at: u64 -> view stiletto.codec.abi.Type) {
+    let head = at
+    for i in 0..n {
+        if head + 32 > data.len() { return }
+        let t = type_at(i)
+        mark(mut p, mut cells, t, data, if t.is_dynamic() { at + place_of(word_at(data, head)) } else { head }, step)
+        head += if t.is_dynamic() { 32 } else { t.size() ?? 32 }
+    }
+}
+
+priv fn mark_number(mut p: Shadow, mut cells: Vec<u64>, data: [u8], step: u64, at: u64, len: u64, bits: u64, signed: bool) requires len <= 32 {
+    let value = word_at(data, at).shr(256 - 8 * len)
+    let low = value.bit_and(above(bits).bit_not())
+    let term = source(mut p, Source { step, place: .Argument { at, len, bits, signed } }, bits, low)
+    if signed && bits < 256 {
+        let last = fixed(mut p.terms, uint.U256.from_u64(bits / 8 - 1))
+        term = apply_op(mut p.terms, 0x0b, last, term, 0)
+    }
+    let whole = cells_of(term)
+    for i in 0..len { cells[at + i] = whole[32 - len + i] }
+}
+
+/// Names the way that turn `i` goes when its claim holds or not, and the `depth` turns before it.
+priv fn way_of(turns: [Turn], i: u64, holds: bool, depth: u64) -> u64 {
+    let out = mix(turns[i].site, if holds { 1 } else { 0 })
+    for k in i - std.num.min(i, depth)..i { out = mix(out, mix(turns[k].site, if turns[k].claim.holds { 3 } else { 2 })) }
+    out
+}
+
+/// Sequences that should take a turn the other way, of those that nothing took yet.
+priv fn ideas_for(f: Fuzzer, mut g: Guide, p: Shadow, steps: Vec<FuzzStep>, number: u64) -> Vec<Vec<FuzzStep>> needs { Solver } fails { SolverError } {
+    let out: Vec<Vec<FuzzStep>> = []
+    for i in 0..p.turns.len() { g.ways.insert(way_of(p.turns, i, p.turns[i].claim.holds, g.depth), ()) }
+    // The inputs that each turn depends on. Turns that share none do not matter to each other.
+    let links: Vec<Vec<u32>> = []
+    for t in p.turns { links.push(inputs_in(p.terms, needed(p.terms, [t.claim]))) }
+    // First what no sequence reached at all, then what this function did not do yet.
+    for new in [true, false] {
+        for i in 0..p.turns.len() {
+            let t = p.turns[i]
+            let way = way_of(p.turns, i, !t.claim.holds, g.depth)
+            if !t.open || g.ways.contains(way) || (t.edge is .Some(e) && f.w.seen[e] == 0) != new { continue }
+            let tries = g.asked.get_cloned(way) ?? 0
+            if tries >= MAX_TRIES || g.put.contains(mix(number, i)) { continue }
+            if g.spent + (std.perf.now_ns() - g.since) >= ALL_QUESTIONS {
+                g.report.late = true
+                return out
+            }
+            g.put.insert(mix(number, i), ())
+            let claims = related(p.turns[0..i], links[0..i], links[i])
+            claims.push(Claim { term: t.claim.term, holds: !t.claim.holds })
+            let inputs = inputs_in(p.terms, needed(p.terms, claims))
+            let answer = solve(p.terms, claims, inputs.len(), ONE_QUESTION)?
+            g.report.asked += 1
+            g.asked.insert(way, tries + if answer is .Impossible { 2 } else { 8 })
+            match answer {
+                .Unsure => g.report.unsure += 1
+                .Impossible => ()
+                .Inputs(values) => if changed(f, p, steps, inputs, values) is .Some(x) {
+                    g.report.found += 1
+                    out.push(x)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The claims of earlier turns that share inputs with `wanted`, directly or through each other.
+priv fn related(turns: [Turn], links: [Vec<u32>], wanted: Vec<u32>) -> Vec<Claim> {
+    let inputs: Map<u32, ()> = Map.new()
+    for x in wanted { inputs.insert(x, ()) }
+    let taken: Vec<bool> = Vec.filled(turns.len(), false)
+    let again = true
+    while again {
+        again = false
+        for i in 0..turns.len() {
+            if taken[i] { continue }
+            let shares = false
+            for x in links[i] { if inputs.contains(x) { shares = true } }
+            if !shares { continue }
+            taken[i] = true
+            again = true
+            for x in links[i] { inputs.insert(x, ()) }
+        }
+    }
+    let out: Vec<Claim> = []
+    for i in 0..turns.len() { if taken[i] { out.push(turns[i].claim) } }
+    out
+}
+
+/// The sequence with new inputs, or `None` when they are no arguments of its functions.
+priv fn changed(f: Fuzzer, p: Shadow, steps: Vec<FuzzStep>, inputs: [u32], values: [uint.U256]) -> Option<Vec<FuzzStep>> {
+    let out = steps.clone()
+    for i in 0..steps.len() {
+        let data = f.target.calldata(steps[i])
+        let touched = false
+        for k in 0..inputs.len() {
+            let s = p.sources[inputs[k].to_u64()]
+            if s.step != i { continue }
+            match s.place {
+                .Payment => out[i].value = values[k]
+                .Wait => out[i].wait = values[k].low_u64()
+                .Argument { at, len, bits, signed } => {
+                    let x = if signed && values[k].bit(bits - 1) { values[k].bit_or(above(bits)) } else { values[k] }
+                    let word = x.to_be_bytes()
+                    for j in 0..len { data[at + j] = word[32 - len + j] }
+                    touched = true
+                }
+            }
+        }
+        if touched { out[i].args = stiletto.codec.abi.decode(f.target.methods[steps[i].method].inputs, data[4..]) catch { _ => return .None } }
+    }
+    .Some(out)
+}

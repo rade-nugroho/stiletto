@@ -5,13 +5,15 @@ pub struct Machine {
     pub world: World
     /// Accept transactions from accounts with code, for impersonation (EIP-3607 refuses them).
     pub any_sender: bool = false
+    priv cheats: Cheats = Cheats {}
     /// Code ready to run, at the same positions as `World.codes`.
     priv programs: Vec<Code>
     /// Init code of the creations now running, innermost last.
     priv init: Vec<Code>
+    priv key: std.crypto.SipKey
 }
 
-pub fn Machine.new(key: std.crypto.SipKey) -> Machine { Machine { world: World.new(key), programs: [], init: [] } }
+pub fn Machine.new(key: std.crypto.SipKey) -> Machine { Machine { world: World.new(key), programs: [], init: [], key } }
 
 /// How a call or creation ended.
 @derive(Copy, Eq, Show)
@@ -79,7 +81,7 @@ priv fn deploy(mut m: Machine, f: Frame, gas: u64, move code: Vec<u8>) -> Outcom
     let cost = 200 * code.len()
     let bad: Option<Halt> = .None
     if code.len() > 0 && code[0] == 0xef { bad = .Some(.InvalidCode) }
-    if code.len() > MAX_CODE || gas < cost { bad = .Some(.OutOfGas) }
+    if (code.len() > MAX_CODE && !m.world.roomy) || gas < cost { bad = .Some(.OutOfGas) }
     if bad is .Some(why) {
         revert(mut m.world, f.checkpoint)
         return failed(why, f.state)
@@ -114,12 +116,23 @@ priv fn announce<P: Probe>(mut p: P, msg: Message, input: [u8], depth: u64) {
 }
 
 /// Runs a message and everything it calls.
-priv fn execute<P: Probe>(mut m: Machine, env: BlockEnv, tx: TxEnv, move msg: Message, mut p: P) -> Outcome
+priv fn execute<P: Probe>(mut m: Machine, block: BlockEnv, outer: TxEnv, move msg: Message, mut p: P) -> Outcome
+    needs { StateAccess } fails { StateError }
+{
+    // Cheatcodes change both.
+    let env = block
+    let tx = outer.clone()
+    if m.cheats.on { begin_cheats(mut m.cheats, env) }
+    m.init.clear()
+    run_from(mut m, mut env, mut tx, move msg, 0, mut p)?
+}
+
+/// Runs a message at depth `base`, and everything it calls.
+priv fn run_from<P: Probe>(mut m: Machine, mut env: BlockEnv, mut tx: TxEnv, move msg: Message, base: u64, mut p: P) -> Outcome
     needs { StateAccess } fails { StateError }
 {
     let parents: Vec<Frame> = []
-    m.init.clear()
-    announce(mut p, msg, msg.input, 0)
+    announce(mut p, msg, msg.input, base)
     // The outermost call's data; every other call reads its own from the caller's memory.
     let data = if msg.creates { [] } else { std.mem.take(mut msg.input) }
     let f = match move start(mut m, env, move msg, data, mut p)? {
@@ -133,21 +146,44 @@ priv fn execute<P: Probe>(mut m: Machine, env: BlockEnv, tx: TxEnv, move msg: Me
         let input: [u8] = if parents.is_empty() { data.view_of() } else {
             parents[parents.len() - 1].memory.view_of()[f.input_at..f.input_at + f.input_len]
         }
-        let step = if f.code is .Some(id) {
-            run(mut f, parents.len(), input, m.programs[id], mut m.world, env, tx, mut p)?
+        let step = if m.cheats.stop.take() is .Some(why) { Step.Revert(why) } else if f.code is .Some(id) {
+            run(mut f, base + parents.len(), input, m.programs[id], mut m.world, env, tx, mut p)?
         } else {
-            run(mut f, parents.len(), input, m.init[m.init.len() - 1], mut m.world, env, tx, mut p)?
+            run(mut f, base + parents.len(), input, m.init[m.init.len() - 1], mut m.world, env, tx, mut p)?
         }
+        if m.cheats.on && step is .Return(_) && unmet(mut m.cheats, base + parents.len()) { continue }
         let done = match move step {
-            .Start(next) => {
+            .Start(asked) => {
+                let next = asked
+                if m.cheats.on && next.creates || m.cheats.on && next.code_from != CHEATS { before_call(mut m, mut next, mut tx, base + parents.len())? }
                 let made: Option<stiletto.codec.Address> = if next.creates { .Some(next.address) } else { .None }
                 let makes = next.makes_account
                 let at = next.out_at
                 let len = next.out_len
                 let from = next.input_at
                 let to = from + next.input_len
-                let depth = parents.len() + 1
+                let depth = base + parents.len() + 1
                 if next.creates { announce(mut p, next, next.input, depth) } else { announce(mut p, next, f.memory.view_of()[from..to], depth) }
+                if m.cheats.on && !next.creates && next.code_from == CHEATS {
+                    let o = if code_asked(m.cheats, f.memory.view_of()[from..to]) is .Some(made) {
+                        deploy_asked(mut m, mut env, mut tx, f.address, made, next.gas, depth - 1, mut p)?
+                    } else { match cheat(mut m, mut env, f.address, depth - 1, f.memory.view_of()[from..to])? {
+                        .Ok(output) => Outcome { status: .Success, gas_left: next.gas, output, state: next.state }
+                        .Err(output) => Outcome { status: .Reverted, gas_left: next.gas, output, state: next.state }
+                    } }
+                    Probe.leave(mut p, o)
+                    resume(mut f, o, .None, false, at, len)
+                    continue
+                }
+                if m.cheats.on && !next.creates && mocked(m.cheats, next.code_from, f.memory.view_of()[from..to]) is .Some(i) {
+                    let o = Outcome {
+                        status: if m.cheats.mocks[i].reverts { .Reverted } else { .Success }, gas_left: next.gas, output: m.cheats.mocks[i].answer.clone(), state: next.state
+                    }
+                    Probe.leave(mut p, o)
+                    after_call(mut m, mut o, mut tx, depth - 1)
+                    resume(mut f, o, .None, makes, at, len)
+                    continue
+                }
                 let why: Option<Halt> = .None
                 if depth > MAX_DEPTH { why = .Some(.CallTooDeep) }
                 if next.moves_value && !next.value.is_zero() && m.world.balance(next.caller)?.lt(next.value) { why = .Some(.InsufficientBalance) }
@@ -155,13 +191,16 @@ priv fn execute<P: Probe>(mut m: Machine, env: BlockEnv, tx: TxEnv, move msg: Me
                     // Nothing ran, so all of its gas comes back.
                     let o = Outcome { status: .Halted(halt), gas_left: next.gas, output: [], state: next.state }
                     Probe.leave(mut p, o)
+                    if m.cheats.on { after_call(mut m, mut o, mut tx, depth - 1) }
                     resume(mut f, o, made, makes, at, len)
                     continue
                 }
                 if made is .Some(_) { m.world.set_nonce(next.caller, m.world.nonce(next.caller)? + 1)? }
                 match move start(mut m, env, move next, f.memory.view_of()[from..to], mut p)? {
-                    .Ended(o) => {
+                    .Ended(ended) => {
+                        let o = ended
                         Probe.leave(mut p, o)
+                        if m.cheats.on { after_call(mut m, mut o, mut tx, depth - 1) }
                         resume(mut f, o, made, makes, at, len)
                     }
                     .Running(child) => parents.push(std.mem.replace(mut f, child))
@@ -189,6 +228,7 @@ priv fn execute<P: Probe>(mut m: Machine, env: BlockEnv, tx: TxEnv, move msg: Me
         let at = f.out_at
         let len = f.out_len
         f = parent
+        if m.cheats.on { after_call(mut m, mut done, mut tx, base + parents.len()) }
         resume(mut f, done, made, makes, at, len)
     }
     failed(.OutOfGas, StateGas {})

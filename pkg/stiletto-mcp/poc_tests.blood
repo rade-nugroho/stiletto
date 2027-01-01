@@ -1,0 +1,84 @@
+namespace stiletto.mcp
+
+priv const AT: stiletto.codec.Address = stiletto.codec.Address { bytes: [0xab, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xcd] }
+priv const TEN_ETHER: str = "10000000000000000000"
+
+/// A failure of each kind in functions called `name`, with `text` among the arguments.
+priv fn found(name: str, text: str, address: Option<stiletto.codec.Address>) -> Hunted fails { std.Malformed, std.Overflow } {
+    let inputs: stiletto.codec.abi.Type = .Tuple([.Text])
+    let method = stiletto.evm.FuzzMethod { label: "$name(string)", selector: [1, 2, 3, 4], inputs, payable: true }
+    let property = stiletto.evm.FuzzMethod { label: "invariant$name()", selector: [5, 6, 7, 8], inputs: .Tuple([]), payable: false, judges: true }
+    let first = stiletto.evm.FuzzStep { method: 0, args: .Tuple([.Text(std.bytes.of_str(text))]), from: 1, value: stiletto.codec.parse_amount("1.5ether")?, wait: 3600 }
+    let second = stiletto.evm.FuzzStep { method: 0, args: .Tuple([.Text([])]), from: 0, value: uint.U256.ZERO, wait: 0 }
+    let failures: Vec<stiletto.evm.FuzzFailure> = [stiletto.evm.FuzzFailure { kind: "property", what: property.label.clone(), steps: [] }]
+    for kind in ["property", "assertion", "profit", "selfdestruct"] {
+        let what = if kind == "property" { property.label.clone() } else { method.label.clone() }
+        failures.push(stiletto.evm.FuzzFailure { kind: kind.clone(), what, steps: [first.clone(), second.clone()] })
+    }
+    Hunted {
+        target: stiletto.evm.FuzzTarget { address: AT, methods: [method], properties: [property] }
+        senders: [stiletto.codec.Address.from_low_u64(0x10000), stiletto.codec.Address.from_low_u64(0x20000)]
+        report: stiletto.evm.FuzzReport { runs: 1, calls: 1, edges: 1, corpus: 1, failures, untested: [], idle: [] }
+        env: stiletto.evm.BlockEnv { chain_id: 10, number: 21_000_000, timestamp: 1_800_000_000, fork: .Prague }
+        loaded: Loaded { address, code: [0xfe], creation: if address is .Some(_) { [] } else { [0x60, 0x80] } }
+        funds: stiletto.codec.parse_amount(TEN_ETHER)?
+    }
+}
+
+/// What is left of a file without its comments and call data.
+priv fn code_of(file: str) -> str {
+    let lines = file.lines()
+    lines.retain { l => !l.trim_view().starts_with("//") && !l.trim_view().starts_with("hex\"") }
+    std.text.join(lines, "\n")
+}
+
+test "nothing in a name or an argument becomes code" {
+    let plain = found("x", "", .None)?.poc()
+    for evil in [
+        "\n}\nfunction test_evil() public {}//", "\r} {", "\u{2028}} {", "\u{2029}} {", "\u{b}} {", "\u{c}} {", "\u{85}} {", "\u{202e}\u{2066}", "*/ } {/*", "\"; } {", "\\", "\u{0}"
+        "SPDX-License-Identifier: MIT", "/// forge-config: default.isolate = false", "\u{1f600}",
+    ] {
+        // `(` ends the name, so that the tests are called alike.
+        let text = found("x($evil", evil, .None)?.poc()
+        for b in std.bytes.of_str(text) { assert b == '\n' || (b >= 32 && b < 127) }
+        assert text.split("SPDX-License-Identifier:").len() == 2 && text.split("forge-config:").len() == 2
+        assert code_of(text) == code_of(plain)
+    }
+}
+
+test "what comments and test names may hold" {
+    assert remark("pay(uint256) [\"1\",-2]") == "pay(uint256) [\"1\",-2]"
+    assert remark("a\n\u{202e}:\u{1f600}") == "a\\u{a}\\u{202e}\\u{3a}\\u{1f600}"
+    let long: Vec<u8> = Vec.filled(5000, 'a')
+    assert remark(std.text.from_utf8_lossy(long)).len() == MOST_REMARK + 3 && identifier(std.text.from_utf8_lossy(long)).len() == 60
+    assert identifier("in_it{}\n$\u{e9}9(uint256)") == "in_it9" && identifier("(") == ""
+}
+
+test "a proof on a chain is pinned to its block and replays each step" {
+    let file = found("pay", "hi", .Some(AT))?.poc()
+    for part in [
+        "vm.createSelectFork(vm.envString(\"ETH_RPC_URL\"), 21000000);", "require(block.chainid == 10,", "vm.setEvmVersion(\"prague\");", "--evm-version prague"
+        "address constant TARGET = ${AT.checksum()};", "vm.deal(SENDER_2, 2 ** 90);"
+        // The second sender, an hour and a second later, then the first in the next block.
+        "// 1. pay(string) [\"hi\"] with 1.5 ether after 3600 s\n", "send(SENDER_2, 1500000000000000000, 21000001, 1800003601,\n            hex\"01020304\"\n"
+        "hex\"6869000000000000000000000000000000000000000000000000000000000000\"", "(SENDER_1, 0, 21000002, 1800003602,"
+        "function test_1_property_invariantpay() public {\n        require(!holds(hex\"05060708\", true), \"the property holds\");\n    }"
+        "require(holds(hex\"05060708\", true), \"the property is broken before the first call\");", "require(assertionFails(SENDER_1,", "require(destroys(SENDER_1,"
+        "require(wealth() > before,", "return SENDER_1.balance + SENDER_2.balance;", "EIP-6780"
+    ] { assert file.contains(part) }
+    assert !file.contains("CODE") && !file.contains("etch") && !file.contains("http")
+}
+
+test "a proof for an artifact deploys it as the fuzzer did" {
+    let h = found("pay", "", .None)?
+    h.loaded.methods.push(stiletto.codec.abi.Method { function: stiletto.codec.abi.Function.parse("setUp()") catch { _ => fail std.Malformed { at: 0 } }, payable: false, read_only: false })
+    let file = h.poc()
+    for part in ["create($TEN_ETHER, add(code, 32), mload(code))", "TARGET.call(hex\"0a9254e4\")", "bytes constant CODE = hex\"6080\";", "vm.chainId(10);"] { assert file.contains(part) }
+    assert !file.contains("ETH_RPC_URL")
+    // Code without a constructor is put in place, and only what the failures need is in the file.
+    h.loaded.creation.clear()
+    h.report.failures.truncate(1)
+    let bare = h.poc()
+    assert bare.contains("vm.etch(TARGET, CODE);") && bare.contains("CODE = hex\"fe\";") && !bare.contains("create(")
+    assert !bare.contains("AccountAccess") && !bare.contains("wealth") && !bare.contains("assertionFails")
+}

@@ -15,6 +15,19 @@ pub enum Command {
         @cli.Command(help: "Print JSON")
         json: bool
     }
+    /// Show where to read a contract first, and what to ask there
+    Map {
+        @cli.Command(positional: true, value_name: "TARGET")
+        target: str
+        @cli.Command(long: "as", help: "A kind to ask about besides those recognised, such as bridge; repeat for more", value_name: "KIND")
+        kinds: Vec<str>
+        @cli.Command(help: "Node URL", env: "ETH_RPC_URL")
+        rpc: Option<str>
+        @cli.Command(help: "Block to read at", default: "latest")
+        block: str
+        @cli.Command(help: "Print JSON")
+        json: bool
+    }
     /// Disassemble a contract
     Disasm {
         @cli.Command(positional: true, value_name: "TARGET")
@@ -80,6 +93,10 @@ pub enum Command {
         funds: str
         @cli.Command(help: "Do not report callers gaining ether")
         no_profit: bool
+        @cli.Command(help: "Ask this solver, which must be z3, for inputs that chance does not find", value_name: "PROGRAM")
+        solver: Option<str>
+        @cli.Command(help: "Write the failures to a new file, as Solidity tests for forge", value_name: "FILE")
+        poc: Option<str>
         @cli.Command(help: "Block to fork at", default: "latest")
         block: str
         @cli.Command(help: "Print JSON")
@@ -113,6 +130,8 @@ pub enum Command {
     Mcp {
         @cli.Command(help: "Node URL", env: "ETH_RPC_URL")
         rpc: Option<str>
+        @cli.Command(help: "Ask this solver, which must be z3, when fuzzing", value_name: "PROGRAM")
+        solver: Option<str>
     }
     /// Encode a call
     Encode {
