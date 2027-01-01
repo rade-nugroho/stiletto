@@ -1,0 +1,497 @@
+namespace stiletto.evm
+
+// Runs beside the interpreter and keeps, for every word that depends on a call's inputs, the term that gives it. What is
+// not modelled is pinned: the run goes on with the value it has, and inputs for another way must keep it. The
+// interpreter stays the only one to say what the code does, and each term is compared with what it computed.
+
+// Memory and data are followed by the byte. A cell is the term the byte belongs to, shifted left by 8, and its place in that
+// word, or 0 when it depends on no input.
+
+/// What the shadow knows of a running frame.
+priv struct Ghost {
+    /// A term for each stack item; 0 when it depends on no input.
+    stack: Vec<u32> = []
+    memory: Vec<u64> = []
+    /// The call data, or the init code of a creation, and its bytes when some depend on inputs.
+    input: Vec<u64> = []
+    data: Vec<u8> = []
+    creates: bool = false
+    returned: Vec<u64> = []
+    /// What it returns.
+    output: Vec<u64> = []
+    value: u32 = 0
+    /// Where the caller wants the output.
+    out_at: u64 = 0
+    out_len: u64 = 0
+    /// How much of `Shadow.undo` is older.
+    undo: u64 = 0
+}
+
+/// A storage slot, or with a transaction's number a transient one.
+@derive(Copy, Eq)
+priv struct Spot { address: stiletto.codec.Address, slot: uint.U256, era: u64 }
+
+impl std.SipHash for Spot {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { key.hash13(x.slot.to_be_bytes()) ^ key.hash13(x.address.bytes) ^ key.hash13_le(x.era, 8) }
+}
+
+/// A slot used before, by the term of its key.
+@derive(Copy)
+priv struct Used { address: stiletto.codec.Address, era: u64, key: u32, pc: u64 }
+
+/// Something about the inputs that made the run go the way it went.
+@derive(Copy)
+priv struct Turn {
+    claim: Claim
+    /// Names the place in the code, and the function that was called.
+    site: u64
+    /// The other way is worth a try; a pinned value's is not.
+    open: bool
+    /// The other side's number among the watcher's branches, if it is a branch.
+    edge: Option<u64>
+}
+
+/// Where an input stands in a sequence.
+@derive(Copy)
+priv enum Place {
+    /// `len` bytes of the call data, a number of `bits` bits that is negative when `signed` and the highest is set.
+    Argument { at: u64, len: u64, bits: u64, signed: bool }
+    Payment
+    Wait
+}
+
+@derive(Copy)
+priv struct Source { step: u64, place: Place }
+
+priv struct Shadow {
+    terms: Terms
+    sources: Vec<Source> = []
+    turns: Vec<Turn> = []
+    ghosts: Vec<Ghost> = []
+    /// The frame about to be entered.
+    next: Option<Ghost> = .None
+    store: std.SecureMap<Spot, u32>
+    undo: Vec<(Spot, u32)> = []
+    used: Vec<Used> = []
+    /// The block's time.
+    clock: u32 = 0
+    /// What the last transaction returned.
+    last: Vec<u64> = []
+    /// Number of the current transaction, and of the function it calls.
+    era: u64 = 0
+    method: u64 = 0
+    steps: u64 = 0
+    fork: stiletto.codec.Fork
+    /// The cheatcodes, when there are any.
+    names: Map<u32, stiletto.codec.abi.Function>
+    /// Nothing more is followed: too long, or something that cannot be.
+    over: bool = false
+    /// A term differs from what the interpreter computed, so none of them is to be trusted.
+    wrong: bool = false
+}
+
+priv const MAX_SHADOW_STEPS: u64 = 3_000_000
+priv const MAX_TURNS: u64 = 4096
+priv const MAX_USED: u64 = 64
+/// What is written beyond this is not followed. It costs 34 million gas to get there.
+priv const MAX_SHADOW_MEMORY: u64 = 4 * 1024 * 1024
+
+priv fn new_shadow(key: std.crypto.SipKey, fork: stiletto.codec.Fork, names: Map<u32, stiletto.codec.abi.Function>) -> Shadow {
+    Shadow { terms: new_terms(key), store: std.SecureMap.with_key(key), fork, names: names.clone() }
+}
+
+priv fn mix(a: u64, b: u64) -> u64 { (a ^ b.wrapping_mul(0x9e3779b97f4a7c15)).wrapping_mul(0xbf58476d1ce4e5b9) ^ a >> 29 }
+
+// ---- bytes ----
+
+/// Cells that hold the word `term`.
+priv fn cells_of(term: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..32 { out.push(if term == 0 { 0 } else { term.to_u64() << 8 | i }) }
+    out
+}
+
+/// Writes `len` cells at `at`, from `from` on in `src` and nothing beyond its end.
+priv fn put_cells(mut to: Vec<u64>, at: u64, src: [u64], from: u64, len: u64) {
+    let has = false
+    let n = std.num.min(len, src.len().saturating_sub(from))
+    for i in 0..n { if src[from + i] != 0 { has = true } }
+    if !has || at + len > MAX_SHADOW_MEMORY {
+        for i in at..std.num.max(at, std.num.min(at + len, to.len())) { to[i] = 0 }
+        return
+    }
+    if to.len() < at + len { to.reserve(at + len - to.len()) }
+    while to.len() < at + len { to.push(0) }
+    for i in 0..n { to[at + i] = src[from + i] }
+    for i in n..len { to[at + i] = 0 }
+}
+
+priv fn take_cells(src: [u64], at: u64, len: u64) -> Vec<u64> {
+    let end = std.num.min(at.saturating_add(len), src.len())
+    if at >= end { return [] }
+    let out = src[at..end].to_vec()
+    for c in out { if c != 0 { return out } }
+    []
+}
+
+/// The term of the 32 bytes at `at`, or 0 when none depends on an input. `bytes` are the values; beyond their end are zeros.
+priv fn word_term(mut p: Shadow, cells: [u64], bytes: [u8], at: u64) -> u32 {
+    if at >= cells.len() { return 0 }
+    let n = std.num.min(32, cells.len() - at)
+    let has = false
+    for i in 0..n { if cells[at + i] != 0 { has = true } }
+    if !has { return 0 }
+    let value = word_at(bytes, at)
+    // What depends on no input, and then every run of bytes from one word.
+    let rest = value.to_be_bytes()
+    let parts: Vec<(u32, u64, u64, u64)> = []
+    let i: u64 = 0
+    while i < n {
+        let c = cells[at + i]
+        if c == 0 {
+            i += 1
+            continue
+        }
+        let k: u64 = 0
+        while i + k < n && cells[at + i + k] == c + k {
+            rest[i + k] = 0
+            k += 1
+        }
+        parts.push(((c >> 8).to_u32(), c & 255, k, i))
+        i += k
+    }
+    let out = fixed(mut p.terms, uint.U256.from_be_bytes(rest))
+    for (term, from, len, to) in parts {
+        let part = bytes_of(mut p.terms, term, from, from + len)
+        let moved = shifted(mut p.terms, 0x1b, 8 * (32 - to - len), part)
+        out = apply_op(mut p.terms, 0x17, moved, out, 0)
+    }
+    if term_at(p.terms, out).value != value { p.wrong = true }
+    out
+}
+
+// ---- what the run depends on ----
+
+priv fn turn(mut p: Shadow, term: u32, site: u64, open: bool, edge: Option<u64>) {
+    if term == 0 || is_fixed(p.terms, term) { return }
+    // A difference that is zero says that two words are equal, which is easier to work with.
+    let none = apply_op(mut p.terms, 0x15, term, 0, 0)
+    if is_fixed(p.terms, none) { return }
+    let plain = term_at(p.terms, none).key.op == 0x15
+    let zero = term_at(p.terms, term).value.is_zero()
+    let claim = Claim { term: if plain { term_at(p.terms, none).key.a } else { none }, holds: plain != zero }
+    for t in p.turns { if t.claim == claim && (t.open || !open) { return } }
+    if p.turns.len() >= MAX_TURNS {
+        p.over = true
+        return
+    }
+    p.turns.push(Turn { claim, site: mix(site, p.method), open, edge })
+}
+
+/// Other inputs must give `term` the value it has.
+priv fn pin(mut p: Shadow, term: u32) {
+    if term == 0 || is_fixed(p.terms, term) { return }
+    let now = fixed(mut p.terms, term_at(p.terms, term).value)
+    let same = equal(mut p.terms, term, now)
+    turn(mut p, same, 0, false, .None)
+}
+
+priv fn pin_cells(mut p: Shadow, cells: [u64]) {
+    let last: u32 = 0
+    for c in cells {
+        let term = (c >> 8).to_u32()
+        if term != last { pin(mut p, term) }
+        last = term
+    }
+}
+
+/// Whether a slot is one used before is a turn of its own: that is how sending to oneself shows.
+priv fn use_slot(mut p: Shadow, address: stiletto.codec.Address, era: u64, key: u32, site: u64, pc: u64) {
+    let fresh = true
+    for i in 0..p.used.len() {
+        let u = p.used[i]
+        if u.address != address || u.era != era { continue }
+        if u.key == key {
+            fresh = false
+            continue
+        }
+        if is_fixed(p.terms, u.key) && is_fixed(p.terms, key) { continue }
+        let same = equal(mut p.terms, key, u.key)
+        turn(mut p, same, mix(site, u.pc + 1), true, .None)
+    }
+    if fresh && p.used.len() < MAX_USED { p.used.push(Used { address, era, key, pc }) }
+}
+
+priv fn set_slot(mut p: Shadow, at: Spot, term: u32) {
+    let old = p.store.get_cloned(at) ?? 0
+    if old == term { return }
+    p.undo.push((at, old))
+    p.store.insert(at, term)
+}
+
+/// Makes the next frame the outermost one of a transaction.
+priv fn begin_shadow(mut p: Shadow, method: u64, move cells: Vec<u64>, move data: Vec<u8>, value: u32) {
+    p.era += 1
+    p.method = method
+    p.last = []
+    p.next = .Some(Ghost { input: cells, data, value })
+}
+
+// ---- cheatcodes ----
+
+/// What a call of a cheatcode means to the terms. Gives the cells it returns.
+priv fn shadow_cheat(mut p: Shadow, f: Frame, site: u64, cells: [u64], data: [u8]) -> Vec<u64> {
+    if data.len() < 4 { return [] }
+    let id = data[0].to_u32() << 24 | data[1].to_u32() << 16 | data[2].to_u32() << 8 | data[3].to_u32()
+    let .Some(called) = p.names.get_cloned(id) else { return [] }
+    let name = called.name.strip_suffix("Decimal") ?? called.name.clone()
+    // Storage goes back without a frame failing.
+    if name == "revertToState" || name == "revertTo" { p.over = true }
+    if cells.is_empty() && name != "warp" && name != "store" { return [] }
+    let args: Vec<u32> = []
+    for i in 0..3 {
+        let w = word_term(mut p, cells, data, 4 + 32 * i)
+        args.push(if w == 0 { fixed(mut p.terms, word_at(data, 4 + 32 * i)) } else { w })
+    }
+    let (a, b) = (args[0], args[1])
+    let inputs = called.inputs.name()
+    let of_words = inputs.starts_with("(uint256,uint256") || inputs.starts_with("(int256,int256") || inputs.starts_with("(address,address") || inputs.starts_with("(bytes32,bytes32") || inputs.starts_with("(bool,bool")
+    let less: u8 = if inputs.starts_with("(int256") { 0x12 } else { 0x10 }
+    match name {
+        "assume" | "assertTrue" | "assertFalse" => turn(mut p, a, site, true, .None)
+        "assertEq" | "assertNotEq" if of_words => {
+            let same = equal(mut p.terms, a, b)
+            turn(mut p, same, site, true, .None)
+        }
+        "assertLt" | "assertGe" => {
+            let below = apply_op(mut p.terms, less, a, b, 0)
+            turn(mut p, below, site, true, .None)
+        }
+        "assertGt" | "assertLe" => {
+            let below = apply_op(mut p.terms, less, b, a, 0)
+            turn(mut p, below, site, true, .None)
+        }
+        "assertApproxEqAbs" => {
+            // |a - b| <= most, by the smaller side.
+            let below = apply_op(mut p.terms, less, a, b, 0)
+            turn(mut p, below, mix(site, 1), true, .None)
+            let apart = if term_at(p.terms, below).value.is_zero() { apply_op(mut p.terms, 0x03, a, b, 0) } else { apply_op(mut p.terms, 0x03, b, a, 0) }
+            let far = apply_op(mut p.terms, 0x10, args[2], apart, 0)
+            turn(mut p, far, site, true, .None)
+        }
+        "warp" => p.clock = a
+        "store" => {
+            pin(mut p, a)
+            pin(mut p, b)
+            set_slot(mut p, Spot { address: stiletto.codec.Address.from_word(term_at(p.terms, a).value), slot: term_at(p.terms, b).value, era: 0 }, if is_fixed(p.terms, args[2]) { 0 } else { args[2] })
+        }
+        "load" => {
+            pin(mut p, a)
+            pin(mut p, b)
+            return cells_of(p.store.get_cloned(Spot { address: stiletto.codec.Address.from_word(term_at(p.terms, a).value), slot: term_at(p.terms, b).value, era: 0 }) ?? 0)
+        }
+        "label" => ()
+        // The other assertions compare text, lists or ratios, and the other cheatcodes change what terms do not follow.
+        _ => pin_cells(mut p, cells)
+    }
+    []
+}
+
+// ---- opcodes ----
+
+priv fn place_of(x: uint.U256) -> u64 { std.num.min(x.to_u64_saturating(), 1 << 40) }
+
+/// Follows `op`. The stack still holds its operands.
+priv fn follow(mut p: Shadow, mut g: Ghost, f: Frame, pc: u64, op: u8) {
+    let n = g.stack.len()
+    if op >= 0x5f && op < 0x80 {
+        g.stack.push(0)
+        return
+    }
+    if op >= 0x80 && op < 0xa0 {
+        let deep = op.to_u64() & 15
+        if op < 0x90 { if n > deep { g.stack.push(g.stack[n - 1 - deep]) } } else if n > deep + 1 { g.stack.swap(n - 1, n - 2 - deep) }
+        return
+    }
+    // DUPN and its kin name their places in the code, which is not seen here. No compiler emits them yet.
+    if op >= 0xe6 && op <= 0xe8 {
+        p.over = true
+        return
+    }
+    let pops = OPS[op.to_u64()].pops.to_u64()
+    let pushes = OPS[op.to_u64()].pushes.to_u64()
+    if n < pops { return }
+    let terms: [u32; 7] = [0; 7]
+    let any = false
+    for i in 0..pops {
+        terms[i] = g.stack[n - 1 - i]
+        if terms[i] != 0 { any = true }
+    }
+    let out: u32 = 0
+    let who = f.code_from.bytes[18].to_u64() << 8 | f.code_from.bytes[19].to_u64()
+    let site = mix(who, pc)
+    match op {
+        0x01 | 0x02 | 0x03 | 0x04 | 0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0a | 0x0b | 0x10 | 0x11 | 0x12 | 0x13 | 0x14 | 0x15 | 0x16 | 0x17 | 0x18 | 0x19 | 0x1a | 0x1b | 0x1c | 0x1d | 0x1e => if any {
+            for i in 0..pops { if terms[i] == 0 { terms[i] = fixed(mut p.terms, top(f, i)) } }
+            out = apply_op(mut p.terms, op, terms[0], terms[1], terms[2])
+            if out == 0 { for i in 0..pops { pin(mut p, terms[i]) } }
+        }
+        0x20 => {
+            pin(mut p, terms[0])
+            pin(mut p, terms[1])
+            let at = place_of(top(f, 0))
+            let len = place_of(top(f, 1))
+            let end = std.num.min(at + len, f.memory.len())
+            // Short ones are remembered too: a mapping's key may have to match.
+            let cells = take_cells(g.memory, at, len)
+            if (len <= 128 || !cells.is_empty()) && len > 0 && len <= 4096 && at < end {
+                let bytes: [u8] = f.memory.view_of()[at..end]
+                let words: Vec<u32> = []
+                for i in 0..(len + 31) / 32 {
+                    let w = word_term(mut p, cells, bytes, 32 * i)
+                    words.push(if w == 0 { fixed(mut p.terms, word_at(bytes, 32 * i)) } else { w })
+                }
+                out = hash_term(mut p.terms, words, len, stiletto.codec.keccak_word(padded(bytes, 0, len)))
+            } else { pin_cells(mut p, cells) }
+        }
+        0x34 => out = g.value
+        0x42 => out = p.clock
+        0x35 => {
+            pin(mut p, terms[0])
+            if !g.creates { out = word_term(mut p, g.input, g.data, place_of(top(f, 0))) }
+        }
+        0x37 | 0x39 | 0x3e => {
+            for i in 0..3 { pin(mut p, terms[i]) }
+            let src: [u64] = if op == 0x3e { g.returned.view_of() } else if (op == 0x39) == g.creates { g.input.view_of() } else { [] }
+            put_cells(mut g.memory, place_of(top(f, 0)), src, place_of(top(f, 1)), place_of(top(f, 2)))
+        }
+        0x3c => {
+            for i in 0..4 { pin(mut p, terms[i]) }
+            put_cells(mut g.memory, place_of(top(f, 1)), [], 0, place_of(top(f, 3)))
+        }
+        0x51 => {
+            pin(mut p, terms[0])
+            out = word_term(mut p, g.memory, f.memory, place_of(top(f, 0)))
+        }
+        0x52 => {
+            pin(mut p, terms[0])
+            let cells: Vec<u64> = if terms[1] == 0 { [] } else { cells_of(terms[1]) }
+            put_cells(mut g.memory, place_of(top(f, 0)), cells, 0, 32)
+        }
+        0x53 => {
+            pin(mut p, terms[0])
+            put_cells(mut g.memory, place_of(top(f, 0)), [if terms[1] == 0 { 0 } else { terms[1].to_u64() << 8 | 31 }], 0, 1)
+        }
+        0x5e => {
+            p.steps += std.num.min(place_of(top(f, 2)), g.memory.len()) / 32
+            for i in 0..3 { pin(mut p, terms[i]) }
+            let moved = take_cells(g.memory, place_of(top(f, 1)), place_of(top(f, 2)))
+            put_cells(mut g.memory, place_of(top(f, 0)), moved, 0, place_of(top(f, 2)))
+        }
+        0x54 | 0x55 | 0x5c | 0x5d => {
+            let era: u64 = if op < 0x5c { 0 } else { p.era }
+            let key = if terms[0] == 0 { fixed(mut p.terms, top(f, 0)) } else { terms[0] }
+            use_slot(mut p, f.address, era, key, site, pc)
+            let at = Spot { address: f.address, slot: top(f, 0), era }
+            // What the chain or setUp() keeps under other keys is not known to the terms.
+            if pushes == 1 { out = p.store.get_cloned(at) ?? 0 } else { set_slot(mut p, at, terms[1]) }
+        }
+        0x56 => pin(mut p, terms[0])
+        0x57 => {
+            pin(mut p, terms[0])
+            let taken: u64 = if top(f, 1).is_zero() { 0 } else { 1 }
+            turn(mut p, terms[1], site, true, .Some(edge_of(f, pc, 1 - taken)))
+        }
+        0xf0 | 0xf5 => {
+            for i in 1..pops { pin(mut p, terms[i]) }
+            let at = place_of(top(f, 1))
+            p.steps += std.num.min(place_of(top(f, 2)), g.memory.len()) / 32
+            let cells = take_cells(g.memory, at, place_of(top(f, 2)))
+            p.next = .Some(Ghost { data: bytes_at(f, cells, at, place_of(top(f, 2))), input: cells, creates: true, value: terms[0] })
+        }
+        0xf1 | 0xf2 | 0xf4 | 0xfa => {
+            let k: u64 = if op == 0xf1 || op == 0xf2 { 3 } else { 2 }
+            pin(mut p, terms[1])
+            for i in k..k + 4 { pin(mut p, terms[i]) }
+            let at = place_of(top(f, k))
+            let len = place_of(top(f, k + 1))
+            // Handing memory to a call costs no gas, and copying its cells takes time.
+            p.steps += std.num.min(len, g.memory.len()) / 32
+            let cells = take_cells(g.memory, at, len)
+            let to = stiletto.codec.Address.from_word(top(f, 1))
+            let next = Ghost { value: if op == 0xf4 { g.value } else if k == 3 { terms[2] } else { 0 }, out_at: place_of(top(f, k + 2)), out_len: place_of(top(f, k + 3)) }
+            if to == CHEATS && !p.names.is_empty() {
+                next.output = shadow_cheat(mut p, f, site, cells, padded(f.memory, at, std.num.min(len, 4096)))
+            } else if precompile_at(to, p.fork) is .Some(number) {
+                if number == 4 { next.output = cells } else { pin_cells(mut p, cells) }
+            } else {
+                next.data = bytes_at(f, cells, at, len)
+                next.input = cells
+            }
+            p.next = .Some(next)
+        }
+        0xf3 | 0xfd => {
+            p.steps += std.num.min(place_of(top(f, 1)), g.memory.len()) / 32
+            pin(mut p, terms[0])
+            pin(mut p, terms[1])
+            g.output = take_cells(g.memory, place_of(top(f, 0)), place_of(top(f, 1)))
+        }
+        0x50 => ()
+        // Balances, code and logs have no terms. Nothing follows from the data of a log.
+        _ => if op < 0xa0 || op > 0xa4 { for i in 0..pops { pin(mut p, terms[i]) } }
+    }
+    g.stack.truncate(n - pops)
+    if pushes == 1 { g.stack.push(out) }
+}
+
+/// The bytes that go with `cells`; none are needed when there are none of those.
+priv fn bytes_at(f: Frame, cells: [u64], at: u64, len: u64) -> Vec<u8> {
+    // Up to the end of the last word with a cell; the length is not paid for yet.
+    if cells.is_empty() { [] } else { padded(f.memory, at, std.num.min(len, cells.len() + 32)) }
+}
+
+impl Probe for Shadow {
+    fn wants_steps() -> bool { true }
+    fn step(mut p: Self, f: Frame, pc: u64, op: u8, _gas: u64, _depth: u64) {
+        if p.over || p.wrong { return }
+        let .Some(g) = p.ghosts.try_pop() else { return }
+        let n = g.stack.len()
+        p.steps += 1
+        // The newest item is what the last opcode gave; those below were compared before.
+        if n != f.stack.len() || (n > 0 && g.stack[n - 1] != 0 && term_at(p.terms, g.stack[n - 1]).value != f.stack[n - 1]) { p.wrong = true } else if p.steps > MAX_SHADOW_STEPS || p.terms.list.len() > MAX_TERMS { p.over = true } else {
+            // Kept until here only to be compared.
+            if n > 0 && is_fixed(p.terms, g.stack[n - 1]) { g.stack[n - 1] = 0 }
+            follow(mut p, mut g, f, pc, op)
+        }
+        p.ghosts.push(g)
+    }
+    fn enter(mut p: Self, _e: Entering) {
+        let g = p.next.take() ?? Ghost {}
+        g.undo = p.undo.len()
+        p.ghosts.push(g)
+    }
+    fn leave(mut p: Self, o: Outcome) {
+        let .Some(g) = p.ghosts.try_pop() else { return }
+        let ok = o.status is .Success
+        if !ok {
+            while p.undo.len() > g.undo {
+                let .Some((at, old)) = p.undo.try_pop() else { break }
+                p.store.insert(at, old)
+            }
+        }
+        let depth = p.ghosts.len()
+        if depth == 0 {
+            p.last = if ok { g.output } else { [] }
+            return
+        }
+        // Cheatcodes may replace what a failed call gives, so nothing of that is followed.
+        let cells: Vec<u64> = if ok && !g.creates { g.output } else { [] }
+        let len = if ok { std.num.min(g.out_len, o.output.len()) } else { g.out_len }
+        let .Some(parent) = p.ghosts.try_pop() else { return }
+        put_cells(mut parent.memory, g.out_at, cells, 0, len)
+        parent.returned = cells
+        p.ghosts.push(parent)
+    }
+    fn log(mut _p: Self, _l: stiletto.codec.Log) {}
+    fn write(mut _p: Self, _account: stiletto.codec.Address, _slot: uint.U256, _old: uint.U256, _new: uint.U256) {}
+}

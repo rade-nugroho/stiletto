@@ -69,6 +69,8 @@ pub struct FuzzConfig {
     pub senders: Vec<stiletto.codec.Address> = []
     /// Report it when the senders end up with more ether than they had.
     pub profit: bool = true
+    /// Ask the `Solver` for inputs when chance finds nothing new.
+    pub solve: bool = false
 }
 
 /// One call of a sequence.
@@ -102,6 +104,8 @@ pub struct FuzzReport {
     pub untested: Vec<str>
     /// Functions of which no call succeeded, so that little of them was tried.
     pub idle: Vec<str>
+    /// What asking the solver came to, if it was to be asked.
+    pub solved: Option<Solved> = .None
 }
 
 // ---- random choices ----
@@ -155,14 +159,20 @@ priv fn learn(mut w: Watcher, x: uint.U256) {
     w.at += 1
 }
 
+/// The number of a branch's side.
+@inline
+priv fn edge_of(f: Frame, pc: u64, taken: u64) -> u64 {
+    let who = f.code_from.bytes[18].to_u64() << 8 | f.code_from.bytes[19].to_u64()
+    (pc * 2 + taken + who * 40503) % EDGES
+}
+
 impl Probe for Watcher {
     fn wants_steps() -> bool { true }
     fn step(mut p: Self, f: Frame, pc: u64, op: u8, _gas: u64, _depth: u64) {
         let n = f.stack.len()
         if op == 0x57 && n >= 2 {
             let taken: u64 = if f.stack[n - 2].is_zero() { 0 } else { 1 }
-            let who = f.code_from.bytes[18].to_u64() << 8 | f.code_from.bytes[19].to_u64()
-            let edge = (pc * 2 + taken + who * 40503) % EDGES
+            let edge = edge_of(f, pc, taken)
             if p.seen[edge] == 0 {
                 p.seen[edge] = 1
                 p.edges += 1
@@ -404,6 +414,12 @@ priv fn wealth_of(f: Fuzzer, mut m: Machine) -> uint.U256 needs { StateAccess } 
     sum
 }
 
+priv fn call_of(f: Fuzzer, mut m: Machine, s: FuzzStep) -> Call needs { StateAccess } fails { StateError } {
+    let from = f.config.senders[s.from]
+    let method = f.target.methods[s.method]
+    Call { from, to: .Some(method.at ?? f.target.address), value: s.value.min(m.world.balance(from)?), data: f.target.calldata(s), gas: if method.alone { TEST_GAS } else { 10_000_000 } }
+}
+
 /// Runs a sequence from the start and stops at the first fault not known yet.
 priv fn run_sequence(mut f: Fuzzer, mut m: Machine, steps: Vec<FuzzStep>) -> Option<Broken> needs { StateAccess } fails { StateError } {
     m.world.restore(f.start)
@@ -424,10 +440,8 @@ priv fn run_sequence(mut f: Fuzzer, mut m: Machine, steps: Vec<FuzzStep>) -> Opt
         f.w.wrote = false
         f.w.destroyed = false
         f.w.invalid = false
-        let from = f.config.senders[s.from]
-        let value = s.value.min(m.world.balance(from)?)
-        let data = f.target.calldata(s)
-        let out = m.send(env, Call { from, to: .Some(f.target.methods[s.method].at ?? f.target.address), value, data, gas: if alone { TEST_GAS } else { 10_000_000 } }, mut f.w)?
+        let c = call_of(f, mut m, s)?
+        let out = m.send(env, c, mut f.w)?
         f.calls += 1
         let label = f.target.methods[s.method].label.clone()
         let passed = out.status.is_success()
@@ -526,8 +540,24 @@ priv fn shrink(mut f: Fuzzer, mut m: Machine, fault: Broken, steps: Vec<FuzzStep
     best
 }
 
+/// Runs a sequence and keeps the fault it shows, if any. Says whether it reached a new branch.
+priv fn try_sequence(mut f: Fuzzer, mut m: Machine, steps: Vec<FuzzStep>, mut failures: Vec<FuzzFailure>) -> bool needs { StateAccess } fails { StateError } {
+    let fault = run_sequence(mut f, mut m, steps)?
+    let fresh = f.w.fresh
+    while f.w.read < f.w.lent.len() {
+        f.words.append_move(stiletto.bytecode.constants(m.world.code(f.w.lent[f.w.read])?.bytes))
+        f.w.read += 1
+    }
+    if fault is .Some(b) {
+        let short = shrink(mut f, mut m, b, steps)?
+        f.known.push("${b.kind} ${b.what}")
+        failures.push(FuzzFailure { kind: b.kind.clone(), what: b.what.clone(), steps: short, why: b.why.clone() })
+    }
+    fresh
+}
+
 /// Fuzzes `target` in the state `m` is in now, and leaves it in that state.
-pub fn Machine.fuzz(mut m: Machine, env: BlockEnv, move target: FuzzTarget, move config: FuzzConfig) -> FuzzReport needs { StateAccess } fails { StateError } {
+pub fn Machine.fuzz(mut m: Machine, env: BlockEnv, move target: FuzzTarget, move config: FuzzConfig) -> FuzzReport needs { StateAccess, Solver } fails { StateError } {
     if config.senders.is_empty() { for i in 1..4 { config.senders.push(stiletto.codec.Address.from_low_u64(i * 0x10000)) } }
     let before = m.world.snapshot()
     let words = stiletto.bytecode.constants(m.world.code(target.address)?.bytes)
@@ -551,25 +581,25 @@ pub fn Machine.fuzz(mut m: Machine, env: BlockEnv, move target: FuzzTarget, move
         failures.push(FuzzFailure { kind: "property", what: name, steps: [] })
     }
     let runs: u64 = 0
+    // Sequences since the last new branch.
+    let stale: u64 = 0
+    let guide = Guide {}
+    if f.config.solve { greet(mut guide) }
     while runs < f.config.runs && !f.target.methods.is_empty() {
         runs += 1
         // Every test runs once before chance decides.
         let steps: Vec<FuzzStep> = if runs <= f.target.methods.len() && f.target.methods[runs - 1].alone { [step_of(mut f, runs - 1)] } else { next_sequence(mut f, corpus) }
-        let fault = run_sequence(mut f, mut m, steps)?
-        let fresh = f.w.fresh
-        while f.w.read < f.w.lent.len() {
-            f.words.append_move(stiletto.bytecode.constants(m.world.code(f.w.lent[f.w.read])?.bytes))
-            f.w.read += 1
+        if try_sequence(mut f, mut m, steps, mut failures)? {
+            corpus.push(steps)
+            stale = 0
+        } else { stale += 1 }
+        if f.config.solve && (stale == STALE || runs == f.config.runs) {
+            consult(mut f, mut m, mut guide, mut corpus, mut failures)?
+            stale = 0
         }
-        if fault is .Some(b) {
-            let short = shrink(mut f, mut m, b, steps)?
-            f.known.push("${b.kind} ${b.what}")
-            failures.push(FuzzFailure { kind: b.kind.clone(), what: b.what.clone(), steps: short, why: b.why.clone() })
-        }
-        if fresh { corpus.push(steps) }
     }
     m.world.restore(before)
     let idle: Vec<str> = []
     for i in 0..f.passes.len() { if f.passes[i] == 0 && !f.target.methods[i].alone { idle.push(f.target.methods[i].label.clone()) } }
-    FuzzReport { runs, calls: f.calls, edges: f.w.edges, corpus: corpus.len(), failures, untested: f.untested, idle }
+    FuzzReport { runs, calls: f.calls, edges: f.w.edges, corpus: corpus.len(), failures, untested: f.untested, idle, solved: if f.config.solve { .Some(guide.report) } else { .None } }
 }

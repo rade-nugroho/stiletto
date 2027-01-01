@@ -71,6 +71,7 @@ priv fn print_hunt(h: stiletto.mcp.Hunted, ms: u64) needs { std.sys.Stdio } fail
     let r = h.report
     out("${r.runs} sequences, ${r.calls} calls, ${r.edges} branches, ${ms} ms (${r.calls * 1000 / std.num.max(ms, 1)} calls/s)")?
     out("${h.target.methods.len()} functions, ${h.target.properties.len()} properties")?
+    if r.solved is .Some(x) { out("solver: ${x.asked} questions, ${x.found} sequences to try, ${x.unsure} without an answer${if x.late { "; out of time, so there was more to ask" } else { "" }}")? }
     for x in r.idle { out("never succeeded: $x")? }
     for x in r.untested { out("not tested: $x")? }
     if r.failures.is_empty() { out("\nno failures")? }
@@ -102,7 +103,7 @@ priv fn looks_like_data(s: str) -> bool { s.starts_with("0x") }
 
 /// Runs a command; the number is the exit status. Fuzzing that finds something ends with 1, for CI.
 priv fn run(c: Command) -> u8
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client, std.os.Libc, std.os.ExitCleanup, std.sys.Tty, terminal.HostSys, terminal.TermWakeCtlSys }
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, http.Client, std.os.Libc, std.os.ExitCleanup, std.sys.Tty, terminal.HostSys, terminal.TermWakeCtlSys }
     fails { stiletto.mcp.ToolError, stiletto.evm.StateError, std.sys.IoError }
 {
     match c {
@@ -173,16 +174,20 @@ priv fn run(c: Command) -> u8
             }
             out(if returns is .Some(sig) { stiletto.mcp.decode(sig, t.applied.output, true)? } else { stiletto.codec.to_hex(t.applied.output) })?
         }
-        .Fuzz { target, sig, rpc, runs, depth, seed, sender, funds, no_profit, poc, block, json, fork } => {
+        .Fuzz { target, sig, rpc, runs, depth, seed, sender, funds, no_profit, solver, poc, block, json, fork } => {
             if depth == 0 || depth > 1000 { fail bad("--depth goes from 1 to 1000") }
             if poc is .Some(path) && std.sys.Fs.exists(path)? { fail bad("$path exists already, and --poc replaces no file") }
             let senders: Vec<stiletto.codec.Address> = []
             for a in sender { senders.push(stiletto.mcp.parse_address(a)?) }
             let start = std.sys.Clock.now()
             let h = stiletto.mcp.hunt(setup(rpc, fork)?, stiletto.mcp.Hunt {
-                target: target.clone(), signatures: sig.clone(), block: block.clone(), funds: funds.clone()
+                target: target.clone(), signatures: sig.clone(), block: block.clone(), funds: funds.clone(), solver: solver.clone()
                 config: stiletto.evm.FuzzConfig { runs, depth, seed, senders, profit: !no_profit }
             })?
+            if h.report.solved is .Some(x) {
+                if x.failed is .Some(why) { warn("the solver did not help, and the rest is plain fuzzing: $why") }
+                if x.mismatches > 0 { warn("${x.mismatches} sequences gave the solver nothing, because Stiletto misread the code they run: please report this") }
+            }
             if json { out(h.json())? } else { print_hunt(h, (std.sys.Clock.now() - start) / 1_000_000)? }
             if poc is .Some(_) && stiletto.evm.is_foundry_test(h.loaded.methods) { fail bad("--poc is for the contracts themselves: $target is a Foundry test already") }
             if poc is .Some(path) && !h.report.failures.is_empty() { write_new(path, h.poc())? }
@@ -194,7 +199,7 @@ priv fn run(c: Command) -> u8
             node(s, block, port, chain_id)?
         }
         .View { target, rpc } => return view(setup(rpc, .None)?, target)?
-        .Mcp { rpc } => stiletto.mcp.serve(setup(rpc, .None)?)?
+        .Mcp { rpc, solver } => stiletto.mcp.serve(setup(rpc, .None)?, solver)?
         .Encode { signature, args } => out(stiletto.codec.to_hex(stiletto.mcp.encode_call(signature, args)?))?
         .Decode { data, signature, output } => {
             let b = stiletto.mcp.parse_hex(data)?

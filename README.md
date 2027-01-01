@@ -2,7 +2,7 @@
 
 Fast, zero-GC Ethereum security auditing and EVM Swissknife toolkit written in [Blood](https://github.com/anomalyco/blood). Built for transaction tracing, local RPC forking, bytecode analysis, and stateful fuzzing.
 
-One binary, for the command line and for AI agents over MCP. The interpreter, the curves and pairings, the fuzzer and the local node are all Blood; the only foreign code is AWS-LC, which secures the connection to your node.
+One binary, for the command line and for AI agents over MCP. The interpreter, the curves and pairings, the fuzzer and the local node are all Blood; the only foreign code linked in is AWS-LC, which secures the connection to your node. An optional solver, z3, is a program of its own that you install and name.
 
 > **Blood is pre-alpha, and neither Stiletto's cryptography nor Blood's own has been audited.** Use Stiletto to study contracts, not to hold keys. Scan findings are leads, and a fuzzer that finds nothing proves nothing.
 
@@ -39,6 +39,7 @@ stiletto call 0xVAULT 'withdraw(uint256)' 1e18 --from 0xATTACKER --trace
 stiletto fuzz out/VaultTest.sol/VaultTest.json --runs 50000
 stiletto fuzz 0xVAULT --sig 'deposit()' --sig 'withdraw(uint256)'
 stiletto fuzz 0xVAULT --sig 'withdraw(uint256)' --poc test/Vault.t.sol    # the failures as Foundry tests
+stiletto fuzz out/VaultTest.sol/VaultTest.json --solver z3    # with z3, for values that chance does not find
 
 # A local chain on top of a real one, for cast, forge scripts and ethers
 stiletto node --rpc URL --block 21000000
@@ -76,6 +77,14 @@ Each comes with the shortest sequence of calls it could find. The fuzzer learns 
 - That `INVALID` was reached, beyond doubt: Foundry shows a contract's caller only that a call burned all its gas, 10 million and then 20 million.
 - Anything that depends on `block.basefee`, which Foundry sets to 0 in isolated calls, or on the hashes of blocks that exist only in the test.
 
+`--solver z3` helps where chance does not get, as with `x * 3 + 7 == 0xdeadbeefcafe`. When 1,000 sequences in a row reach nothing new, and again at the end, Stiletto runs the kept sequences with a symbolic shadow beside the interpreter and asks [z3](https://github.com/Z3Prover/z3) for arguments, payments and waiting times that turn a branch or an assertion the other way. What z3 answers is only one more sequence to try: a failure is reported when the concrete run shows it, never on z3's word. Know its limits:
+
+- It proves nothing. Questions without an answer, and no failures, say nothing about safety.
+- It spends up to 60 seconds more, and since z3 is stopped by the clock, the same seed may not give the same run.
+- It changes numbers, addresses and bytes. The length of `bytes` and lists, text, the caller and the order of calls stay with chance.
+- It does not know balances, gas, what a fork stores under other keys, or what to hash for a wanted hash. Where a run depends on those, on `EXP`, on a precompile or on a place in memory, it keeps the value the run had.
+- `stiletto mcp --solver z3` gives it to an agent's `fuzz` too. An agent cannot name the program.
+
 An artifact that inherits from forge-std's `Test` runs as Foundry runs it: each `test*` function alone after `setUp()`, and for `invariant*` the contracts it targets, or all it made, in sequences. Libraries are deployed and linked from the artifacts beside it. About 50 common cheatcodes and every `vm.assert*` work: blocks, balances, storage, pranks, expected reverts and events, mocks, snapshots, signatures, recorded logs and `getCode`. Forks, files, the environment and `ffi` are not there. A test that needs a missing one is listed as not tested, never as passed. On one real project all 343 verdicts are Foundry's.
 
 ## Layout
@@ -84,15 +93,16 @@ An artifact that inherits from forge-std's `Test` runs as Foundry runs it: each 
 | --- | --- |
 | [`stiletto-codec`](pkg/stiletto-codec) | ABI with a strict decoder, RLP transactions, Keccak, EIP-191 and EIP-712 |
 | [`stiletto-crypto`](pkg/stiletto-crypto) | secp256k1, P-256, BN254, BLS12-381, KZG proofs, modexp, OpenZeppelin Merkle proofs |
-| [`stiletto-evm`](pkg/stiletto-evm) | Interpreter from Paris to Amsterdam, tracers, snapshots, fuzzer |
+| [`stiletto-evm`](pkg/stiletto-evm) | Interpreter from Paris to Amsterdam, tracers, snapshots, fuzzer, symbolic shadow |
 | [`stiletto-fork`](pkg/stiletto-fork) | Lazy state over JSON-RPC, SQLite cache, replay of mined transactions, local node |
 | [`stiletto-bytecode`](pkg/stiletto-bytecode) | Disassembler, function finder, risk scanner |
 | [`stiletto-mcp`](pkg/stiletto-mcp) | The tools, their JSON, and the MCP server |
 | [`stiletto-cli`](apps/stiletto-cli) | The `stiletto` program |
 
-Two choices shape the interpreter:
+Three choices shape the interpreter:
 
 - **State is an effect.** Running code `needs { StateAccess }`, a service with three reads: an account, a storage slot and a block hash. An empty chain and a remote one are two layers of it, and the code between is the same. What execution changes stays in a journal, so a layer never writes. The codec, crypto, bytecode and EVM packages declare `caps: []`, and the compiler refuses them files, sockets and clocks.
+- **The solver is an effect too.** The fuzzer `needs { Solver }`, a service that takes a question as text and gives text back. The package that starts z3 is not the one that writes the questions, which hold only numbers and names made by Stiletto.
 - **Watching is a type parameter.** Tracers and the fuzzer's coverage implement `Probe`, and the interpreter is compiled once for each. A run that watches nothing pays nothing for it.
 
 A fork rehearses a transaction on what it knows, notes every account and slot it had to guess, asks for all of them in batches, and repeats until nothing is missing; blocks from Amsterdam on list what they touched, so there one request is enough. Then it runs the transaction for real. Reads are kept by block hash in `~/.cache/stiletto/reads.db`, except those of development nodes, which change state without making a block.
@@ -105,6 +115,7 @@ tests/e2e/run.sh            # against Foundry's anvil, transaction by transactio
 python3 tests/e2e/mcp.py    # the MCP server, as a client sees it
 python3 tests/e2e/hostile.py    # nodes that reorganise, limit and lie
 python3 tests/e2e/foundry.py    # Foundry-style tests, with the verdicts of forge
+python3 tests/e2e/solver.py    # --solver, on contracts whose faults chance misses; needs z3
 python3 tests/e2e/poc.py    # the tests that --poc writes, under forge, on contracts with the faults and without
 ```
 

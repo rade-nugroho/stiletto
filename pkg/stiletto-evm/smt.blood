@@ -1,0 +1,231 @@
+namespace stiletto.evm
+
+// Conditions on a run's inputs as SMT-LIB text, in two ways. Bit-vectors say everything that terms can. Whole numbers
+// modulo 2^256 cannot say every bit operation, and settle multiplication and division in milliseconds where bit-vectors
+// run out of time. The text holds numbers and names made here, and nothing that a contract chose.
+
+/// A program that decides such questions. It gives ideas for inputs and no verdicts.
+pub shareable service Solver {
+    /// What the program prints for `query`, which it gets `millis` to answer.
+    fn ask(query: str, millis: u64) -> str fails { SolverError };
+}
+
+/// The program could not be run; `what` says why.
+@derive(Show)
+pub struct SolverError { pub what: str }
+
+/// No program at all.
+pub layer Solver.Absent: Solver {
+    fn ask(_query: str, _millis: u64) -> str fails { SolverError } { fail SolverError { what: "no solver was given" } }
+}
+
+priv enum Answer { Inputs(Vec<uint.U256>), Impossible, Unsure }
+
+/// A term that should be zero, or should not.
+@derive(Copy, Eq)
+priv struct Claim { term: u32, holds: bool }
+
+/// A query this large takes longer to read than it is worth.
+priv const MAX_QUERY_TERMS: u64 = 20_000
+
+/// The terms that `claims` are made of, each after those it needs.
+priv fn needed(t: Terms, claims: [Claim]) -> Vec<u32> {
+    let seen: Map<u32, ()> = Map.new()
+    let open: Vec<u32> = []
+    for c in claims { open.push(c.term) }
+    while open.try_pop() is .Some(i) {
+        if i == 0 || seen.contains(i) { continue }
+        seen.insert(i, ())
+        let k = term_at(t, i).key
+        if k.op == INPUT || k.op == FIXED { continue }
+        open.push(k.a)
+        open.push(k.b)
+        if k.op != 0x20 { open.push(k.c) }
+    }
+    let out = seen.keys_view().to_vec()
+    out.sort()
+    out
+}
+
+/// The numbers of the inputs among `terms`.
+priv fn inputs_in(t: Terms, terms: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in terms { if term_at(t, i).key.op == INPUT { out.push(term_at(t, i).key.a) } }
+    out
+}
+
+/// The query for inputs that make every claim true, or `None` when whole numbers cannot say it.
+priv fn query_of(t: Terms, claims: [Claim], whole: bool, millis: u64) -> Option<str> {
+    let terms = needed(t, claims)
+    if terms.len() > MAX_QUERY_TERMS { return .None }
+    let sort = if whole { "Int" } else { "(_ BitVec 256)" }
+    let le = if whole { "<=" } else { "bvule" }
+    let text = "(set-option :timeout $millis)\n"
+    let hashes: Vec<u32> = []
+    for i in terms {
+        let k = term_at(t, i).key
+        if k.op == FIXED || k.op == LINK { continue }
+        if k.op == INPUT || k.op == 0x20 {
+            text.push("(declare-const t$i $sort)\n")
+            if whole { text.push("(assert (<= 0 t$i))\n") }
+            text.push("(assert ($le t$i ${number(most(t, i), whole)}))\n")
+            if k.op == 0x20 { hashes.push(i) }
+            continue
+        }
+        let .Some(body) = (if whole { whole_body(t, k) } else { Option.Some(bits_body(t, k)) }) else { return .None }
+        text.push("(define-fun t$i () $sort $body)\n")
+    }
+    for n in 0..hashes.len() {
+        let i = hashes[n]
+        // A hash is what it is now as long as what it hashes is, and no two lists share one.
+        text.push("(assert (=> ${lists_agree(t, term_at(t, i).key.a, 0, whole)} (= t$i ${number(term_at(t, i).value, whole)})))\n")
+        for j in hashes[0..n] {
+            if term_at(t, i).key.c == term_at(t, j).key.c { text.push("(assert (= (= t$i t$j) ${lists_agree(t, term_at(t, i).key.a, term_at(t, j).key.a, whole)}))\n") }
+        }
+    }
+    let zero = number(uint.U256.ZERO, whole)
+    for c in claims { text.push(if c.holds { "(assert (distinct ${name_of(t, c.term, whole)} $zero))\n" } else { "(assert (= ${name_of(t, c.term, whole)} $zero))\n" }) }
+    text.push("(check-sat)\n")
+    for i in terms { if term_at(t, i).key.op == INPUT { text.push("(get-value (t$i))\n") } }
+    .Some(text)
+}
+
+priv fn number(x: uint.U256, whole: bool) -> str { if whole { "$x" } else { "#x${stiletto.codec.to_hex(x.to_be_bytes())[2..]}" } }
+priv fn name_of(t: Terms, i: u32, whole: bool) -> str { if is_fixed(t, i) { number(term_at(t, i).value, whole) } else { "t$i" } }
+
+/// That a list holds the words of `other`, or for 0 the words it holds in this run.
+priv fn lists_agree(t: Terms, list: u32, other: u32, whole: bool) -> str {
+    let out = "(and true"
+    let p = list
+    let q = other
+    while p != 0 {
+        let w = term_at(t, p).key.b
+        out.push(" (= ${name_of(t, w, whole)} ${if other == 0 { number(term_at(t, w).value, whole) } else { name_of(t, term_at(t, q).key.b, whole) }})")
+        p = term_at(t, p).key.a
+        q = term_at(t, q).key.a
+    }
+    out.push(")")
+    out
+}
+
+priv fn bits_body(t: Terms, k: TermKey) -> str {
+    let a = name_of(t, k.a, false)
+    let b = name_of(t, k.b, false)
+    let one = number(uint.U256.ONE, false)
+    let zero = number(uint.U256.ZERO, false)
+    match k.op {
+        0x01 => "(bvadd $a $b)"
+        0x02 => "(bvmul $a $b)"
+        0x03 => "(bvsub $a $b)"
+        0x04 => "(ite (= $b $zero) $zero (bvudiv $a $b))"
+        0x05 => "(ite (= $b $zero) $zero (bvsdiv $a $b))"
+        0x06 => "(ite (= $b $zero) $zero (bvurem $a $b))"
+        0x07 => "(ite (= $b $zero) $zero (bvsrem $a $b))"
+        0x08 | 0x09 => {
+            let c = name_of(t, k.c, false)
+            let wide = "(_ zero_extend 256)"
+            "(ite (= $c $zero) $zero ((_ extract 255 0) (bvurem (${if k.op == 0x08 { "bvadd" } else { "bvmul" }} ($wide $a) ($wide $b)) ($wide $c))))"
+        }
+        0x0b => {
+            let bits = term_at(t, k.a).value.low_u64() * 8 + 8
+            "((_ sign_extend ${256 - bits}) ((_ extract ${bits - 1} 0) $b))"
+        }
+        0x10 => "(ite (bvult $a $b) $one $zero)"
+        0x12 => "(ite (bvslt $a $b) $one $zero)"
+        0x14 => "(ite (= $a $b) $one $zero)"
+        0x15 => "(ite (= $a $zero) $one $zero)"
+        0x16 => "(bvand $a $b)"
+        0x17 => "(bvor $a $b)"
+        0x18 => "(bvxor $a $b)"
+        0x19 => "(bvnot $a)"
+        0x1b => "(bvshl $b $a)"
+        0x1c => "(bvlshr $b $a)"
+        _ => "(bvashr $b $a)"
+    }
+}
+
+/// The same with whole numbers below 2^256.
+priv fn whole_body(t: Terms, k: TermKey) -> Option<str> {
+    let a = name_of(t, k.a, true)
+    let b = name_of(t, k.b, true)
+    let all = power(256)
+    let wide = most(t, k.a).bit_len()
+    let high = most(t, k.b).bit_len()
+    .Some(match k.op {
+        0x01 => if std.num.max(wide, high) < 256 { "(+ $a $b)" } else { "(mod (+ $a $b) $all)" }
+        0x02 => if wide + high <= 256 { "(* $a $b)" } else { "(mod (* $a $b) $all)" }
+        0x03 => "(mod (- $a $b) $all)"
+        0x04 => "(ite (= $b 0) 0 (div $a $b))"
+        0x05 => "(ite (= $b 0) 0 (mod (* ${sign_of(a)} ${sign_of(b)} (div (abs ${as_signed(a)}) (abs ${as_signed(b)}))) $all))"
+        0x06 => "(ite (= $b 0) 0 (mod $a $b))"
+        0x07 => "(ite (= $b 0) 0 (mod (* ${sign_of(a)} (mod (abs ${as_signed(a)}) (abs ${as_signed(b)}))) $all))"
+        0x08 | 0x09 => {
+            let c = name_of(t, k.c, true)
+            "(ite (= $c 0) 0 (mod (${if k.op == 0x08 { "+" } else { "*" }} $a $b) $c))"
+        }
+        0x0b => {
+            let bits = term_at(t, k.a).value.low_u64() * 8 + 8
+            let low = "(mod $b ${power(bits)})"
+            "(ite (< $low ${power(bits - 1)}) $low (+ $low (- $all ${power(bits)})))"
+        }
+        0x10 => "(ite (< $a $b) 1 0)"
+        0x12 => "(ite (< ${as_signed(a)} ${as_signed(b)}) 1 0)"
+        0x14 => "(ite (= $a $b) 1 0)"
+        0x15 => "(ite (= $a 0) 1 0)"
+        0x19 => "(- ${uint.U256.MAX} $a)"
+        0x16 if wide <= 1 && high <= 1 => "(* $a $b)"
+        0x16 if is_fixed(t, k.b) => {
+            // One run of ones is a remainder and a quotient.
+            let mask = term_at(t, k.b).value
+            let from = mask.trailing_zeros()
+            let to = mask.bit_len()
+            if mask.popcount() != to - from { return .None }
+            let low = if to == 256 { a } else { "(mod $a ${power(to)})" }
+            if from == 0 { low } else { "(* (div $low ${power(from)}) ${power(from)})" }
+        }
+        0x17 if wide <= 1 && high <= 1 => "(ite (= (+ $a $b) 0) 0 1)"
+        0x17 | 0x18 if most(t, k.a).bit_and(most(t, k.b)).is_zero() => "(+ $a $b)"
+        0x18 if wide <= 1 && high <= 1 => "(ite (= $a $b) 0 1)"
+        0x1b if is_fixed(t, k.a) => "(mod (* $b ${power(shift(term_at(t, k.a).value))}) $all)"
+        0x1c if is_fixed(t, k.a) => "(div $b ${power(shift(term_at(t, k.a).value))})"
+        0x1d if is_fixed(t, k.a) => "(mod (div ${as_signed(b)} ${power(shift(term_at(t, k.a).value))}) $all)"
+        _ => return .None
+    })
+}
+
+priv fn sign_of(x: str) -> str { "(ite (< $x ${power(255)}) 1 (- 1))" }
+priv fn as_signed(x: str) -> str { "(ite (< $x ${power(255)}) $x (- $x ${power(256)}))" }
+
+/// 2^n in decimal, for n up to 256.
+priv fn power(n: u64) -> str { "${uint.U512.ONE.shl(n)}" }
+
+/// Reads what came back. Anything unexpected counts as not knowing.
+priv fn answer_of(text: str, inputs: u64) -> Answer {
+    let lines = text.lines()
+    if lines.is_empty() { return .Unsure }
+    if lines[0] == "unsat" { return .Impossible }
+    if lines[0] != "sat" { return .Unsure }
+    let out: Vec<uint.U256> = []
+    // Each is `((t7 #x00..2a))`, or `((t7 42))` with whole numbers.
+    for l in lines[1..] {
+        let at = l.find(" ") catch { _ => return .Unsure }
+        let end = l.find(")") catch { _ => return .Unsure }
+        if end <= at { return .Unsure }
+        let word: str = l[at + 1..end]
+        out.push(try { if word.starts_with("#x") { uint.U256.parse_radix(word[2..], 16)? } else { uint.U256.parse_dec(word)? } } catch { _ => return .Unsure })
+    }
+    if out.len() == inputs { .Inputs(out) } else { .Unsure }
+}
+
+/// Inputs that make every claim true, in the order of `inputs_in`.
+priv fn solve(t: Terms, claims: [Claim], inputs: u64, millis: u64) -> Answer needs { Solver } fails { SolverError } {
+    // Products are what bit-vectors are slow at, so there whole numbers go first.
+    let product = false
+    for i in needed(t, claims) { if (term_at(t, i).key.op >= 0x02 && term_at(t, i).key.op <= 0x09) && term_at(t, i).key.op != 0x03 { product = true } }
+    for whole in [product, !product] {
+        let .Some(q) = query_of(t, claims, whole, millis) else { continue }
+        let a = answer_of(Solver.ask(q, millis)?, inputs)
+        if !(a is .Unsure) { return a }
+    }
+    .Unsure
+}

@@ -10,9 +10,10 @@ pub struct Machine {
     priv programs: Vec<Code>
     /// Init code of the creations now running, innermost last.
     priv init: Vec<Code>
+    priv key: std.crypto.SipKey
 }
 
-pub fn Machine.new(key: std.crypto.SipKey) -> Machine { Machine { world: World.new(key), programs: [], init: [] } }
+pub fn Machine.new(key: std.crypto.SipKey) -> Machine { Machine { world: World.new(key), programs: [], init: [], key } }
 
 /// How a call or creation ended.
 @derive(Copy, Eq, Show)

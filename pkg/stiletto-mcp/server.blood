@@ -30,7 +30,7 @@ priv fn catalog() -> mcp.Catalog fails { mcp.Error } {
         r#"{"type":"object","properties":{"tx":{"type":"string"},"alone":{"type":"boolean"}},"required":["tx"],"additionalProperties":false}"#, true)?)
     tools.push(tool("call", "Simulate a call from any account on the chain's state, without sending it, and return the result with its call tree. A caller short of the ether it sends is given it, and fundedCaller says so.",
         r#"{"type":"object","properties":{"to":{"type":"string"},"signature":{"type":"string","description":"with outputs to decode them: balanceOf(address)(uint256)"},"args":{"type":"array","items":{"type":"string"}},"data":{"type":"string","description":"raw call data, in place of a signature"},"from":{"type":"string"},"value":{"type":"string"},"block":{"type":"string"}},"required":["to"],"additionalProperties":false}"#, true)?)
-    tools.push(tool("fuzz", "Fuzz a contract with sequences of calls. Finds broken properties (functions named invariant*, echidna_*, property_*), failed assertions, callers gaining ether and reachable selfdestruct, each with a minimal sequence.",
+    tools.push(tool("fuzz", "Fuzz a contract with sequences of calls. Finds broken properties (functions named invariant*, echidna_*, property_*), failed assertions, callers gaining ether and reachable selfdestruct, each with a minimal sequence. When the result has `solver`, z3 helped to find inputs; its counts say nothing about safety.",
         r#"{"type":"object","properties":{"target":{"type":"string"},"signatures":{"type":"array","items":{"type":"string"},"description":"functions to call when there is no ABI"},"runs":{"type":"integer","minimum":1,"maximum":1000000,"description":"sequences, default 10000"},"depth":{"type":"integer","minimum":1,"maximum":200},"seed":{"type":"integer","minimum":0},"funds":{"type":"string","description":"ether to deploy an artifact with"},"block":{"type":"string"}},"required":["target"],"additionalProperties":false}"#, true)?)
     mcp.Catalog.new(tools: tools)?
 }
@@ -91,7 +91,7 @@ priv fn fitting(t: Traced, returns: Option<str>) -> str fails { ToolError } {
     "$head; only the first $end of ${text.len()} bytes are shown. `stiletto trace --json` gives all.\n${text[0..end]}"
 }
 
-priv fn dispatch(s: Setup, c: mcp.Tool.Call) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ToolError, std.json.Bad } {
+priv fn dispatch(s: Setup, solver: Option<str>, c: mcp.Tool.Call) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ToolError, std.json.Bad } {
     match c.name {
         "scan" => {
             let a = c.decode<ScanArgs>()?
@@ -135,28 +135,28 @@ priv fn dispatch(s: Setup, c: mcp.Tool.Call) -> str needs { http.Client, std.sys
         "fuzz" => {
             let a = c.decode<FuzzArgs>()?
             let config = stiletto.evm.FuzzConfig { runs: std.num.clamp(a.runs, 1, 1_000_000), depth: std.num.clamp(a.depth, 1, 200), seed: a.seed }
-            hunt(s, Hunt { target: a.target.clone(), signatures: a.signatures.clone(), block: a.block.clone(), config, funds: a.funds.clone() })?.json()
+            hunt(s, Hunt { target: a.target.clone(), signatures: a.signatures.clone(), block: a.block.clone(), config, funds: a.funds.clone(), solver: solver.clone() })?.json()
         }
         _ => fail no("no tool `${c.name}`")
     }
 }
 
 /// Answers on standard input and output until the client closes them.
-pub fn serve(s: Setup) needs { std.sys.Stdio, http.Client, std.sys.Clock, std.sys.Fs } fails { ToolError } {
-    try { answer_all(s)? } catch {
+pub fn serve(s: Setup, solver: Option<str>) needs { std.sys.Stdio, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ToolError } {
+    try { answer_all(s, solver)? } catch {
         mcp.Error { message, .. } => fail no(message)
         mcp.stdio.Error { message, .. } => fail no(message)
     }
 }
 
-priv fn answer_all(s: Setup) needs { std.sys.Stdio, http.Client, std.sys.Clock, std.sys.Fs } fails { mcp.Error, mcp.stdio.Error } {
+priv fn answer_all(s: Setup, solver: Option<str>) needs { std.sys.Stdio, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { mcp.Error, mcp.stdio.Error } {
     let config = mcp.Session.Config.new("stiletto", VERSION.clone())
     config.instructions = .Some(INSTRUCTIONS.clone())
     let session = mcp.Session.new(config, catalog()?)?
     let runner = mcp.stdio.Runner.new()
     while runner.next(mut session)? is .Some(event) {
         if event is .CallTool(c) {
-            let out = try { mcp.Tool.Result.text(dispatch(s, c)?) } catch {
+            let out = try { mcp.Tool.Result.text(dispatch(s, solver, c)?) } catch {
                 ToolError { what } => mcp.Tool.Result.error(what.clone())
                 std.json.Bad { .. } => mcp.Tool.Result.error("the arguments do not fit the tool's schema")
             }

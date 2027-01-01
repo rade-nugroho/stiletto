@@ -253,6 +253,8 @@ pub struct Hunt {
     pub config: stiletto.evm.FuzzConfig
     /// Ether to deploy an artifact with, when its constructor takes any.
     pub funds: str = "0"
+    /// z3, to find inputs with that chance does not. Only whoever starts the program sets it.
+    pub solver: Option<str> = .None
 }
 
 pub struct Hunted {
@@ -273,9 +275,14 @@ priv const DEPLOYER: stiletto.codec.Address = stiletto.codec.Address { bytes: [
     0xde, 0xb1, 0x0e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
 ] }
 
-pub fn hunt(s: Setup, h: Hunt) -> Hunted needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ToolError } {
+pub fn hunt(s: Setup, h: Hunt) -> Hunted needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ToolError } {
+    if h.solver is .Some(program) { provide { Z3(program) } { hunt_with(s, h)? } } else { provide { stiletto.evm.Solver.Absent } { hunt_with(s, h)? } }
+}
+
+priv fn hunt_with(s: Setup, h: Hunt) -> Hunted needs { http.Client, std.sys.Clock, std.sys.Fs, stiletto.evm.Solver } fails { ToolError } {
     let l = load(s, h.target, h.block)?
     let config = h.config.clone()
+    config.solve = h.solver is .Some(_)
     if config.senders.is_empty() { for i in 1..4 { config.senders.push(stiletto.codec.Address.from_low_u64(i * 0x10000)) } }
     try {
         if l.address is .Some(_) {
@@ -316,7 +323,7 @@ priv fn implementation(mut m: stiletto.evm.Machine, a: stiletto.codec.Address) -
 }
 
 priv fn hunt_in(s: Setup, h: Hunt, l: Loaded, env: stiletto.evm.BlockEnv, move config: stiletto.evm.FuzzConfig) -> Hunted
-    needs { stiletto.evm.StateAccess, std.sys.Fs } fails { stiletto.evm.StateError, ToolError }
+    needs { stiletto.evm.StateAccess, stiletto.evm.Solver, std.sys.Fs } fails { stiletto.evm.StateError, ToolError }
 {
     let m = stiletto.evm.Machine.new(s.key)
     let births = Births { open: [], places: [], made: [] }
@@ -404,6 +411,17 @@ pub fn Hunted.json(h: Hunted) -> str {
             w.begin_array()
             for x in h.report.untested { w.str(x) }
             w.end_array()
+        }
+        if h.report.solved is .Some(x) {
+            w.key("solver")
+            w.begin_object()
+            w.field_u64("questions", x.asked)
+            w.field_u64("sequences", x.found)
+            w.field_u64("unanswered", x.unsure)
+            if x.mismatches > 0 { w.field_u64("mismatches", x.mismatches) }
+            if x.late { w.field_bool("outOfTime", true) }
+            if x.failed is .Some(why) { w.field_str("failed", why) }
+            w.end_object()
         }
         w.key("failures")
         w.begin_array()

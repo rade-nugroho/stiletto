@@ -93,6 +93,8 @@ pub enum Command {
         funds: str
         @cli.Command(help: "Do not report callers gaining ether")
         no_profit: bool
+        @cli.Command(help: "Ask this solver, which must be z3, for inputs that chance does not find", value_name: "PROGRAM")
+        solver: Option<str>
         @cli.Command(help: "Write the failures to a new file, as Solidity tests for forge", value_name: "FILE")
         poc: Option<str>
         @cli.Command(help: "Block to fork at", default: "latest")
@@ -128,6 +130,8 @@ pub enum Command {
     Mcp {
         @cli.Command(help: "Node URL", env: "ETH_RPC_URL")
         rpc: Option<str>
+        @cli.Command(help: "Ask this solver, which must be z3, when fuzzing", value_name: "PROGRAM")
+        solver: Option<str>
     }
     /// Encode a call
     Encode {
