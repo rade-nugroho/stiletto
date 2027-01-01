@@ -12,6 +12,10 @@ pub struct FuzzMethod {
     pub payable: bool
     /// Returns one `bool`, which for a property is the verdict.
     pub judges: bool = false
+    /// A Foundry test: it runs alone from the start, and fails when it reverts.
+    pub alone: bool = false
+    /// The contract that has it, when it is not the target itself.
+    pub at: Option<stiletto.codec.Address> = .None
 }
 
 pub fn FuzzMethod.of(m: stiletto.codec.abi.Method) -> FuzzMethod {
@@ -35,14 +39,24 @@ pub struct FuzzTarget {
     pub properties: Vec<FuzzMethod>
 }
 
-/// Everything in an ABI that can change something, and its properties.
+/// Everything in an ABI that can change something, and its properties. In a Foundry test contract, functions whose names
+/// begin with `test` are tests.
 pub fn target_of(address: stiletto.codec.Address, methods: Vec<stiletto.codec.abi.Method>) -> FuzzTarget {
     let t = FuzzTarget { address, methods: [], properties: [] }
+    let tests = is_foundry_test(methods)
     for m in methods {
         let plain = m.function.inputs.name() == "()"
-        if plain && is_property(m.function.name) { t.properties.push(FuzzMethod.of(m)) } else if !m.read_only || !plain { t.methods.push(FuzzMethod.of(m)) }
+        if plain && is_property(m.function.name) { t.properties.push(FuzzMethod.of(m)) } else if tests && m.function.name.starts_with("test") {
+            t.methods.push(FuzzMethod { alone: true, ..FuzzMethod.of(m) })
+        } else if !m.read_only || !plain { t.methods.push(FuzzMethod.of(m)) }
     }
     t
+}
+
+/// Whether the contract inherits from forge-std's or ds-test's `Test`.
+pub fn is_foundry_test(methods: Vec<stiletto.codec.abi.Method>) -> bool {
+    for m in methods { if m.function.signature() == "IS_TEST()" { return true } }
+    false
 }
 
 pub struct FuzzConfig {
@@ -68,7 +82,13 @@ pub struct FuzzStep {
 }
 
 /// A sequence, as short as the fuzzer could make it, that shows a fault.
-pub struct FuzzFailure { pub kind: str, pub what: str, pub steps: Vec<FuzzStep> }
+pub struct FuzzFailure {
+    pub kind: str
+    pub what: str
+    pub steps: Vec<FuzzStep>
+    /// What the failing call reverted with, if it did.
+    pub why: Option<str> = .None
+}
 
 pub struct FuzzReport {
     pub runs: u64
@@ -78,8 +98,10 @@ pub struct FuzzReport {
     /// Sequences kept because they reached something new.
     pub corpus: u64
     pub failures: Vec<FuzzFailure>
-    /// The code calls Foundry's cheatcode address, which does nothing here: checks made that way always pass.
-    pub cheatcodes: bool
+    /// Functions that called a cheatcode there is none of here. What they did after it was not tested.
+    pub untested: Vec<str>
+    /// Functions of which no call succeeded, so that little of them was tried.
+    pub idle: Vec<str>
 }
 
 // ---- random choices ----
@@ -102,13 +124,16 @@ priv fn pick(mut r: Rng, n: u64) -> u64 requires n > 0 { next(mut r) % n }
 priv const EDGES: u64 = 65536
 priv const LEARNED: u64 = 512
 
-/// `vm` of forge-std.
-priv const CHEATS: stiletto.codec.Address = stiletto.codec.Address { bytes: [
-    0x71, 0x09, 0x70, 0x9e, 0xcf, 0xa9, 0x1a, 0x80, 0x62, 0x6f, 0xf3, 0x98, 0x9d, 0x68, 0xf6, 0x7f, 0x5b, 0x1d, 0xd1, 0x2d,
-] }
+/// What Foundry gives a test.
+pub const TEST_GAS: u64 = 1_073_741_824
 
 priv struct Watcher {
     target: stiletto.codec.Address
+    /// Learn from all code and not from the target's alone: a test only calls what it tests.
+    wide: bool
+    /// Code the target ran as its own, as proxies do, and how much of it has given its constants.
+    lent: Vec<stiletto.codec.Address>
+    read: u64
     seen: Vec<u8>
     edges: u64
     /// Set when this sequence took a branch for the first time.
@@ -121,7 +146,6 @@ priv struct Watcher {
     /// What `destroyed` was when each open frame began, to go back to if the frame fails.
     frames: Vec<bool>
     invalid: bool
-    cheats: bool
 }
 
 priv fn learn(mut w: Watcher, x: uint.U256) {
@@ -146,7 +170,7 @@ impl Probe for Watcher {
             }
             return
         }
-        if op >= 0x10 && op <= 0x14 && n >= 2 && f.code_from == p.target {
+        if op >= 0x10 && op <= 0x14 && n >= 2 && (p.wide || f.address == p.target) {
             let a = f.stack[n - 1]
             let b = f.stack[n - 2]
             if a != b {
@@ -155,13 +179,13 @@ impl Probe for Watcher {
             }
             return
         }
-        if op == 0xfe && f.code_from == p.target { p.invalid = true }
+        if op == 0xfe && (p.wide || f.address == p.target) { p.invalid = true }
     }
     fn enter(mut p: Self, e: Entering) {
         p.frames.push(p.destroyed)
+        if e.to == p.target && e.code_from != p.target && p.lent.len() < 64 && !p.lent.contains(e.code_from) { p.lent.push(e.code_from) }
         if e.kind is .Create | .Create2 { p.wrote = true }
         if e.kind is .SelfDestruct && e.from == p.target { p.destroyed = true }
-        if e.to == CHEATS { p.cheats = true }
         if !e.value.is_zero() { p.wrote = true }
     }
     fn leave(mut p: Self, o: Outcome) {
@@ -187,6 +211,26 @@ priv struct Fuzzer {
     calls: u64
     /// Faults already reported, as `kind what`. They are passed over, so that they hide no others.
     known: Vec<str>
+    untested: Vec<str>
+    mocks: Vec<Mock>
+    /// Successful calls of each method.
+    passes: Vec<u64>
+}
+
+/// Tests get the same sender and time each time, as in Foundry.
+priv fn steady(f: Fuzzer, mut s: FuzzStep) {
+    if !f.target.methods[s.method].alone { return }
+    s.from = 0
+    s.wait = 0
+    s.value = uint.U256.ZERO
+}
+
+/// Notes a function that needs a missing cheatcode.
+priv fn lacks(mut f: Fuzzer, m: Machine, label: str) -> bool {
+    let .Some(what) = m.cheats.missing else { return false }
+    let line = "$label needs vm.$what"
+    if !f.untested.contains(line) { f.untested.push(line) }
+    true
 }
 
 priv const LENGTHS: [u64; 6] = [0, 1, 4, 32, 68, 100]
@@ -263,13 +307,19 @@ priv fn random_values(mut f: Fuzzer, n: u64, depth: u64, type_at: u64 -> view st
 
 priv fn random_step(mut f: Fuzzer) -> FuzzStep {
     let method = pick(mut f.rng, f.target.methods.len())
+    step_of(mut f, method)
+}
+
+priv fn step_of(mut f: Fuzzer, method: u64) -> FuzzStep {
     let value = uint.U256.ZERO
     if f.target.methods[method].payable && pick(mut f.rng, 2) == 0 { value = random_word(mut f, 70) }
     let inputs = f.target.methods[method].inputs.clone()
-    FuzzStep {
+    let s = FuzzStep {
         method, args: random_value(mut f, inputs, 0), from: pick(mut f.rng, f.config.senders.len()), value
         wait: WAITS[pick(mut f.rng, 8)]
     }
+    steady(f, mut s)
+    s
 }
 
 /// Gives one argument of a step a new value, or changes who sends it, what it pays or when.
@@ -286,6 +336,7 @@ priv fn change_step(mut f: Fuzzer, mut s: FuzzStep) {
     s.from = fresh.from
     s.wait = fresh.wait
     if f.target.methods[s.method].payable { s.value = random_word(mut f, 70) }
+    steady(f, mut s)
 }
 
 priv fn next_sequence(mut f: Fuzzer, corpus: Vec<Vec<FuzzStep>>) -> Vec<FuzzStep> {
@@ -324,7 +375,7 @@ priv fn next_sequence(mut f: Fuzzer, corpus: Vec<Vec<FuzzStep>>) -> Vec<FuzzStep
 
 // ---- running ----
 
-priv struct Broken { kind: str, what: str, at: u64 }
+priv struct Broken { kind: str, what: str, at: u64, why: Option<str> = .None }
 
 pub fn FuzzTarget.calldata(t: FuzzTarget, s: FuzzStep) -> Vec<u8> {
     let m = t.methods[s.method]
@@ -337,10 +388,12 @@ pub fn FuzzTarget.calldata(t: FuzzTarget, s: FuzzStep) -> Vec<u8> {
 priv fn broken_property(mut f: Fuzzer, mut m: Machine, env: BlockEnv) -> Option<str> needs { StateAccess } fails { StateError } {
     for p in f.target.properties {
         if f.known.contains("property ${p.label}") { continue }
-        let out = m.simulate(env, Call { from: f.config.senders[0], to: .Some(f.target.address), data: p.selector.to_vec() }, mut f.w)?
+        let gas: u64 = if m.cheats.on { TEST_GAS } else { 30_000_000 }
+        let out = m.simulate(env, Call { from: f.config.senders[0], to: .Some(f.target.address), data: p.selector.to_vec(), gas }, mut f.w)?
         f.calls += 1
+        if lacks(mut f, m, p.label) || (m.cheats.assumed && !out.status.is_success()) { continue }
         let says_no = out.output.len() == 32 && p.judges && (uint.U256.from_be_slice(out.output) ?? uint.U256.ONE).is_zero()
-        if !out.status.is_success() || says_no { return .Some(p.label.clone()) }
+        if !out.status.is_success() || says_no || m.cheats.marked { return .Some(p.label.clone()) }
     }
     .None
 }
@@ -358,22 +411,41 @@ priv fn run_sequence(mut f: Fuzzer, mut m: Machine, steps: Vec<FuzzStep>) -> Opt
     let env = f.env
     // What a known theft took shows in every call after it.
     let robbed = false
+    m.cheats.meddled = false
+    m.cheats.mocks = f.mocks.clone()
     for i in 0..steps.len() {
         let s = steps[i]
-        env.number += 1
-        env.timestamp += 1 + s.wait
+        let alone = f.target.methods[s.method].alone
+        if alone && (i > 0 || f.known.contains("test ${f.target.methods[s.method].label}")) { continue }
+        if !alone {
+            env.number += 1
+            env.timestamp += 1 + s.wait
+        }
         f.w.wrote = false
         f.w.destroyed = false
         f.w.invalid = false
         let from = f.config.senders[s.from]
         let value = s.value.min(m.world.balance(from)?)
         let data = f.target.calldata(s)
-        let out = m.send(env, Call { from, to: .Some(f.target.address), value, data, gas: 10_000_000 }, mut f.w)?
+        let out = m.send(env, Call { from, to: .Some(f.target.methods[s.method].at ?? f.target.address), value, data, gas: if alone { TEST_GAS } else { 10_000_000 } }, mut f.w)?
         f.calls += 1
         let label = f.target.methods[s.method].label.clone()
-        if stiletto.codec.panic_code(out.output) == .Some(1) || (out.status == Status.Halted(.InvalidOpcode) && f.w.invalid) {
+        let passed = out.status.is_success()
+        if passed { f.passes[s.method] += 1 }
+        if lacks(mut f, m, label) || (m.cheats.assumed && !passed) {
+            if alone { return .None }
+            continue
+        }
+        if alone {
+            // `testFail` is the old way to say that reverting is right.
+            if (passed && !m.cheats.marked) == label.starts_with("testFail") { return .Some(Broken { kind: "test", what: label, at: i, why: reason_of(out) }) }
+            return .None
+        }
+        // vm.warp and the like last, unless the call was undone.
+        if m.cheats.on && passed { env = m.cheats.env }
+        if stiletto.codec.panic_code(out.output) == .Some(1) || m.cheats.marked || (m.cheats.asserted && !passed) || (f.w.invalid && !passed && out.output.is_empty()) {
             if f.known.contains("assertion $label") { continue }
-            return .Some(Broken { kind: "assertion", what: label, at: i })
+            return .Some(Broken { kind: "assertion", what: label, at: i, why: reason_of(out) })
         }
         if !out.status.is_success() { continue }
         if f.w.destroyed && !f.known.contains("selfdestruct $label") { return .Some(Broken { kind: "selfdestruct", what: label, at: i }) }
@@ -381,10 +453,12 @@ priv fn run_sequence(mut f: Fuzzer, mut m: Machine, steps: Vec<FuzzStep>) -> Opt
         if !f.w.wrote && s.wait == 0 { continue }
         if broken_property(mut f, mut m, env)? is .Some(name) { return .Some(Broken { kind: "property", what: name, at: i }) }
         if f.known.contains("profit $label") { robbed = true }
-        if f.config.profit && !robbed && wealth_of(f, mut m)?.gt(f.wealth) { return .Some(Broken { kind: "profit", what: label, at: i }) }
+        if f.config.profit && !robbed && !m.cheats.meddled && wealth_of(f, mut m)?.gt(f.wealth) { return .Some(Broken { kind: "profit", what: label, at: i }) }
     }
     .None
 }
+
+priv fn reason_of(a: Applied) -> Option<str> { if a.status is .Reverted { .Some(stiletto.codec.revert_reason(a.output)) } else { .None } }
 
 priv fn same_fault(a: Broken, b: Option<Broken>) -> bool { if b is .Some(x) { x.kind == a.kind && x.what == a.what } else { false } }
 
@@ -422,11 +496,10 @@ priv fn shrink(mut f: Fuzzer, mut m: Machine, fault: Broken, steps: Vec<FuzzStep
             }
         }
         for i in 0..best.len() {
-            let plain = best[i].clone()
-            plain.value = uint.U256.ZERO
-            plain.wait = 0
-            plain.from = 0
-            if plain.value != best[i].value || plain.wait != best[i].wait || plain.from != best[i].from {
+            for part in 0u64..3 {
+                let plain = best[i].clone()
+                if part == 0 { plain.value = uint.U256.ZERO } else if part == 1 { plain.wait = 0 } else { plain.from = 0 }
+                if plain.value == best[i].value && plain.wait == best[i].wait && plain.from == best[i].from { continue }
                 let trial = best.clone()
                 trial[i] = plain
                 tries += 1
@@ -458,14 +531,18 @@ pub fn Machine.fuzz(mut m: Machine, env: BlockEnv, move target: FuzzTarget, move
     if config.senders.is_empty() { for i in 1..4 { config.senders.push(stiletto.codec.Address.from_low_u64(i * 0x10000)) } }
     let before = m.world.snapshot()
     let words = stiletto.bytecode.constants(m.world.code(target.address)?.bytes)
+    let others: Vec<stiletto.codec.Address> = []
+    for x in target.methods { if x.at is .Some(a) && !others.contains(a) { others.push(a) } }
+    for a in others { words.append_move(stiletto.bytecode.constants(m.world.code(a)?.bytes)) }
     // Enough to pay with, little enough that sums stay far from overflowing.
     for a in config.senders { m.world.set_balance(a, uint.U256.ONE.shl(90))? }
     let _ = m.world.finish_tx()
     let w = Watcher {
-        target: target.address, seen: Vec.filled(EDGES, 0), edges: 0, fresh: false, learned: [], at: 0, wrote: false, destroyed: false, frames: [], invalid: false, cheats: false
+        target: target.address, wide: m.cheats.on, lent: [], read: 0, seen: Vec.filled(EDGES, 0), edges: 0, fresh: false, learned: [], at: 0, wrote: false, destroyed: false, frames: [], invalid: false
     }
     let rng = Rng { state: config.seed }
-    let f = Fuzzer { target, config, env, rng, w, words, start: m.world.snapshot(), wealth: uint.U256.ZERO, calls: 0, known: [] }
+    let f = Fuzzer { target, config, env, rng, w, words, start: m.world.snapshot(), wealth: uint.U256.ZERO, calls: 0, known: [], untested: [], mocks: m.cheats.mocks.clone(), passes: [] }
+    f.passes = Vec.filled(f.target.methods.len(), 0)
     f.wealth = wealth_of(f, mut m)?
     let corpus: Vec<Vec<FuzzStep>> = []
     let failures: Vec<FuzzFailure> = []
@@ -476,16 +553,23 @@ pub fn Machine.fuzz(mut m: Machine, env: BlockEnv, move target: FuzzTarget, move
     let runs: u64 = 0
     while runs < f.config.runs && !f.target.methods.is_empty() {
         runs += 1
-        let steps = next_sequence(mut f, corpus)
+        // Every test runs once before chance decides.
+        let steps: Vec<FuzzStep> = if runs <= f.target.methods.len() && f.target.methods[runs - 1].alone { [step_of(mut f, runs - 1)] } else { next_sequence(mut f, corpus) }
         let fault = run_sequence(mut f, mut m, steps)?
         let fresh = f.w.fresh
+        while f.w.read < f.w.lent.len() {
+            f.words.append_move(stiletto.bytecode.constants(m.world.code(f.w.lent[f.w.read])?.bytes))
+            f.w.read += 1
+        }
         if fault is .Some(b) {
             let short = shrink(mut f, mut m, b, steps)?
             f.known.push("${b.kind} ${b.what}")
-            failures.push(FuzzFailure { kind: b.kind.clone(), what: b.what.clone(), steps: short })
+            failures.push(FuzzFailure { kind: b.kind.clone(), what: b.what.clone(), steps: short, why: b.why.clone() })
         }
         if fresh { corpus.push(steps) }
     }
     m.world.restore(before)
-    FuzzReport { runs, calls: f.calls, edges: f.w.edges, corpus: corpus.len(), failures, cheatcodes: f.w.cheats }
+    let idle: Vec<str> = []
+    for i in 0..f.passes.len() { if f.passes[i] == 0 && !f.target.methods[i].alone { idle.push(f.target.methods[i].label.clone()) } }
+    FuzzReport { runs, calls: f.calls, edges: f.w.edges, corpus: corpus.len(), failures, untested: f.untested, idle }
 }

@@ -12,7 +12,7 @@ priv fn written(body: (mut std.json.Writer) -> ()) -> str {
 
 pub fn scan(s: Setup, target: str, block: str) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ToolError } {
     let l = load(s, target, block)?
-    let code = runtime_of(l)?
+    let code = readable(l)?
     let r = stiletto.bytecode.scan(code)
     written() { mut w => r.write(mut w) }
 }
@@ -213,7 +213,16 @@ pub struct Hunt {
     pub funds: str = "0"
 }
 
-pub struct Hunted { pub target: stiletto.evm.FuzzTarget, pub senders: Vec<stiletto.codec.Address>, pub report: stiletto.evm.FuzzReport }
+pub struct Hunted {
+    pub target: stiletto.evm.FuzzTarget
+    pub senders: Vec<stiletto.codec.Address>
+    pub report: stiletto.evm.FuzzReport
+    /// The block the state was taken from; the first call runs in the next.
+    pub env: stiletto.evm.BlockEnv
+    pub loaded: Loaded
+    /// Wei the constructor was paid.
+    pub funds: uint.U256
+}
 
 /// The most call data nodes accept in a transaction.
 priv const MOST_CALL_DATA: u64 = 128 * 1024
@@ -233,6 +242,11 @@ pub fn hunt(s: Setup, h: Hunt) -> Hunted needs { http.Client, std.sys.Clock, std
             provide { stiletto.fork.Remote(url, b.pin, s.cache.clone(), .Unknown) } { hunt_in(s, h, l, b.env, config)? }
         } else {
             let env = stiletto.evm.BlockEnv { fork: s.fork ?? .Osaka, chain_id: 31337, number: 1, timestamp: 1_700_000_000 }
+            // What Foundry's tests find, and some count on.
+            if stiletto.evm.is_foundry_test(l.methods) {
+                env.timestamp = 1
+                env.gas_limit = stiletto.evm.TEST_GAS
+            }
             provide { stiletto.evm.StateAccess.Empty } { hunt_in(s, h, l, env, config)? }
         }
     } catch {
@@ -241,19 +255,56 @@ pub fn hunt(s: Setup, h: Hunt) -> Hunted needs { http.Client, std.sys.Clock, std
     }
 }
 
-priv fn hunt_in(s: Setup, h: Hunt, l: Loaded, env: stiletto.evm.BlockEnv, config: stiletto.evm.FuzzConfig) -> Hunted
-    needs { stiletto.evm.StateAccess } fails { stiletto.evm.StateError, ToolError }
+/// keccak256("eip1967.proxy.implementation") - 1.
+priv const IMPLEMENTATION: uint.U256 = uint.U256 { limbs: [0x20a3ca505d382bbc, 0xca3e2076cc3735a9, 0x0667c828492db98d, 0x360894a13ba1a321] }
+
+/// The contract that an EIP-1167 clone or an EIP-7702 delegation names in its code.
+priv fn lent_by_code(code: Vec<u8>) -> Option<stiletto.codec.Address> {
+    if code.len() == 45 && stiletto.codec.to_hex(code[0..10]) == "0x363d3d373d3d3d363d73" { return .Some(stiletto.codec.Address.from_slice(code[10..30])) }
+    if code.len() == 23 && code[0] == 0xef && code[1] == 1 { return .Some(stiletto.codec.Address.from_slice(code[3..23])) }
+    .None
+}
+
+/// Where a proxy's functions are: the contract itself when it is none of the usual kinds.
+priv fn implementation(mut m: stiletto.evm.Machine, a: stiletto.codec.Address) -> stiletto.codec.Address needs { stiletto.evm.StateAccess } fails { stiletto.evm.StateError } {
+    let code = m.world.code(a)?.bytes
+    if lent_by_code(code) is .Some(to) { return to }
+    let to = stiletto.codec.Address.from_word(m.world.storage(a, IMPLEMENTATION)?)
+    if to == stiletto.codec.Address.ZERO { a } else { to }
+}
+
+priv fn hunt_in(s: Setup, h: Hunt, l: Loaded, env: stiletto.evm.BlockEnv, move config: stiletto.evm.FuzzConfig) -> Hunted
+    needs { stiletto.evm.StateAccess, std.sys.Fs } fails { stiletto.evm.StateError, ToolError }
 {
     let m = stiletto.evm.Machine.new(s.key)
-    let blind = stiletto.evm.Blind {}
+    let births = Births { open: [], places: [], made: [] }
     let address = stiletto.codec.Address.from_low_u64(0xc0de0000)
+    // Code from a chain is not ours to trust with them.
+    if l.address is .None { m.allow_cheats()? }
+    let now = env
+    let is_suite = stiletto.evm.is_foundry_test(l.methods)
+    let libraries: Map<str, stiletto.codec.Address> = Map.new()
+    let known: Vec<Artifact> = []
     if l.address is .Some(a) {
         address = a
     } else if !l.creation.is_empty() {
         let value = stiletto.codec.parse_amount(h.funds) catch { _ => fail no("not an amount: ${h.funds}") }
         m.world.set_balance(DEPLOYER, uint.U256.ONE.shl(96))?
+        let init = l.creation.clone()
+        link(mut m, env, h.target, mut init, l.links, mut libraries, 0)?
+        if is_suite {
+            known = artifacts_near(h.target)
+            for a in known {
+                let code = a.creation.clone()
+                // One that lacks a library is left out: no test can want code that cannot run.
+                let whole: Option<()> = try { link(mut m, env, h.target, mut code, a.links, mut libraries, 0)? }
+                if whole is .Some(_) { m.shelve(a.file, a.name, code) }
+            }
+            address = stiletto.crypto.create_address(DEPLOYER, m.world.nonce(DEPLOYER)?)
+            m.world.set_balance(address, uint.U256.MAX.shr(160))?
+        }
         let _ = m.world.finish_tx()
-        let made = m.send(env, stiletto.evm.Call { from: DEPLOYER, to: .None, value, data: l.creation.clone() }, mut blind)?
+        let made = m.send(env, stiletto.evm.Call { from: DEPLOYER, to: .None, value, data: init, gas: stiletto.evm.TEST_GAS }, mut births)?
         if !made.status.is_success() {
             fail no("the constructor failed (${stiletto.codec.revert_reason(made.output)}); one with arguments cannot be fuzzed from an artifact, and one that is not payable takes no funds")
         }
@@ -264,11 +315,13 @@ priv fn hunt_in(s: Setup, h: Hunt, l: Loaded, env: stiletto.evm.BlockEnv, config
     }
     for x in l.methods {
         if x.function.signature() != "setUp()" { continue }
-        let done = m.send(env, stiletto.evm.Call { from: DEPLOYER, to: .Some(address), data: x.function.selector().to_vec() }, mut blind)?
+        let done = m.send(env, stiletto.evm.Call { from: DEPLOYER, to: .Some(address), data: x.function.selector().to_vec(), gas: stiletto.evm.TEST_GAS }, mut births)?
         if !done.status.is_success() { fail no("setUp() failed: ${stiletto.codec.revert_reason(done.output)}") }
+        now = m.block_after(now)
     }
     let target = stiletto.evm.target_of(address, l.methods)
     target.methods.retain { x => x.label != "setUp()" }
+    if is_suite { aim(mut m, now, known, libraries, l, births, mut target, mut config)? }
     for text in h.signatures {
         let f = parse_function(text)?
         let plain = f.inputs.name() == "()"
@@ -277,7 +330,8 @@ priv fn hunt_in(s: Setup, h: Hunt, l: Loaded, env: stiletto.evm.BlockEnv, config
     }
     if target.methods.is_empty() && l.methods.is_empty() {
         // No names at all: take what the dispatcher compares, without what cannot change anything.
-        for x in stiletto.bytecode.scan(m.world.code(address)?.bytes).functions {
+        let holder = implementation(mut m, address)?
+        for x in stiletto.bytecode.scan(m.world.code(holder)?.bytes).functions {
             if !x.is_view() { target.methods.push(stiletto.evm.FuzzMethod.unknown(stiletto.bytecode.Entry { selector: x.selector, pc: x.pc }.selector_bytes())) }
         }
     }
@@ -285,8 +339,8 @@ priv fn hunt_in(s: Setup, h: Hunt, l: Loaded, env: stiletto.evm.BlockEnv, config
         if (x.inputs.size() ?? std.u64.MAX) > MOST_CALL_DATA { fail no("`${x.label}` takes more than $MOST_CALL_DATA bytes of arguments, more than a transaction can carry") }
     }
     if target.methods.is_empty() { fail no("nothing to call: no function that changes state was found; name some with signatures") }
-    let report = m.fuzz(env, target.clone(), config.clone())?
-    Hunted { target, senders: config.senders.clone(), report }
+    let report = m.fuzz(now, target.clone(), config.clone())?
+    Hunted { target, senders: config.senders.clone(), report, env: now, loaded: l.clone(), funds: stiletto.codec.parse_amount(h.funds) ?? uint.U256.ZERO }
 }
 
 pub fn Hunted.json(h: Hunted) -> str {
@@ -297,18 +351,31 @@ pub fn Hunted.json(h: Hunted) -> str {
         w.field_u64("branches", h.report.edges)
         w.field_u64("functions", h.target.methods.len())
         w.field_u64("properties", h.target.properties.len())
-        if h.report.cheatcodes { w.field_str("warning", CHEATCODE_WARNING) }
+        if !h.report.idle.is_empty() {
+            w.key("neverSucceeded")
+            w.begin_array()
+            for x in h.report.idle { w.str(x) }
+            w.end_array()
+        }
+        if !h.report.untested.is_empty() {
+            w.key("untested")
+            w.begin_array()
+            for x in h.report.untested { w.str(x) }
+            w.end_array()
+        }
         w.key("failures")
         w.begin_array()
         for f in h.report.failures {
             w.begin_object()
             w.field_str("kind", f.kind)
             w.field_str("in", f.what)
+            if f.why is .Some(x) { w.field_str("reason", x) }
             w.key("steps")
             w.begin_array()
             for x in f.steps {
                 w.begin_object()
                 w.field_str("call", h.target.methods[x.method].label)
+                if h.target.methods[x.method].at is .Some(a) { w.field_str("to", a.hex()) }
                 w.key("args")
                 x.args.write(mut w)
                 w.field_str("from", h.senders[x.from].hex())
@@ -324,5 +391,3 @@ pub fn Hunted.json(h: Hunted) -> str {
         w.end_object()
     }
 }
-
-pub const CHEATCODE_WARNING: str = "the contract calls Foundry cheatcodes, which do nothing here: assertions made through forge-std always pass"

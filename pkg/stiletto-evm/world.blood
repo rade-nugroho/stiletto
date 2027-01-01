@@ -86,6 +86,8 @@ pub struct World {
     priv refund: i64
     /// Amsterdam's rule: destruction leaves the balance, which can have come after it.
     priv spares: bool
+    /// Contracts may be of any size, as in tests.
+    priv roomy: bool
     /// Current transaction number, from 1.
     priv tx: u64
 }
@@ -103,7 +105,7 @@ pub fn World.new(key: std.crypto.SipKey) -> World {
         slots: [], slot_index: std.SecureMap.with_key(key), transient: std.SecureMap.with_key(key)
         codes: [Deployed { hash: EMPTY_CODE, bytes: [] }], code_index: std.SecureMap.with_key(key)
         block_hashes: std.SecureMap.with_key(key)
-        undo: [], begun: 0, removed: [], keeps: false, logs: [], refund: 0, spares: false, tx: 1
+        undo: [], begun: 0, removed: [], keeps: false, logs: [], refund: 0, spares: false, roomy: false, tx: 1
     }
 }
 

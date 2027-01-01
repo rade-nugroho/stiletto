@@ -80,6 +80,8 @@ pub enum Command {
         funds: str
         @cli.Command(help: "Do not report callers gaining ether")
         no_profit: bool
+        @cli.Command(help: "Write the failures to a new file, as Solidity tests for forge", value_name: "FILE")
+        poc: Option<str>
         @cli.Command(help: "Block to fork at", default: "latest")
         block: str
         @cli.Command(help: "Print JSON")

@@ -36,7 +36,7 @@ jobs:
           END
           mkdir blood tools
           tar xzf blood.tar.gz -C blood
-          tar xzf foundry.tar.gz -C tools anvil cast
+          tar xzf foundry.tar.gz -C tools anvil cast forge
           install solc tools/solc
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
@@ -45,5 +45,7 @@ jobs:
       # The end-to-end tests stay on this machine: anvil and the nodes they fake are all local.
       - run: python3 tests/e2e/mcp.py
       - run: python3 tests/e2e/hostile.py
+      - run: python3 tests/e2e/foundry.py
+      - run: python3 tests/e2e/poc.py
       - run: tests/e2e/run.sh osaka
       - run: tests/e2e/run.sh prague

@@ -26,7 +26,14 @@ pub struct Loaded {
     /// Creation code, which only artifacts have.
     pub creation: Vec<u8> = []
     pub methods: Vec<stiletto.codec.abi.Method> = []
+    /// Libraries whose addresses the creation code still lacks; zeros stand there.
+    pub links: Vec<Link> = []
+    /// Where the deployed code gets immutables, 32 bytes each, when it is made. An artifact has zeros there.
+    pub blanks: Vec<u64> = []
 }
+
+/// A library, and where its address goes.
+pub struct Link { pub file: str, pub name: str, pub places: Vec<u64> }
 
 priv const MAX_CODE_HEX: u64 = 4 * 1024 * 1024
 
@@ -77,14 +84,71 @@ priv fn artifact(text: str) -> Loaded fails { ToolError } {
     let .Some(abi) = (c.opt_field("abi") ?? .None) else { fail no("the JSON file has no `abi`; give a compiled contract's artifact") }
     let methods = stiletto.codec.abi.methods(abi) catch { _ => fail no("the artifact's `abi` cannot be read") }
     let creation = artifact_code(c, "bytecode")?
-    Loaded { code: artifact_code(c, "deployedBytecode")?, creation, methods }
+    let links = links_of(c) catch { _ => fail no("the artifact's `linkReferences` cannot be read") }
+    Loaded { code: artifact_code(c, "deployedBytecode")?, creation, methods, links, blanks: blanks_of(c) catch { _ => fail no("the artifact's `immutableReferences` cannot be read") } }
+}
+
+priv fn blanks_of(c: std.json.Cursor) -> Vec<u64> fails { std.json.Bad } {
+    let out: Vec<u64> = []
+    let .Some(ids) = c.field("deployedBytecode")?.opt_field("immutableReferences") ?? .None else { return out }
+    let f = ids
+    while f.next_field()? is .Some(id) {
+        let list = id.value
+        while list.next_elem()? is .Some(x) { if x.field("length")?.as_u64()? == 32 { out.push(x.field("start")?.as_u64()?) } }
+    }
+    out
+}
+
+/// Deployed code for the scanner, in which an immutable is not known instead of zero: a test against a zero owner would
+/// look like none. PUSH32 becomes GASLIMIT, of which nothing is known, and pairs of DUP1 and POP, so that nothing moves.
+pub fn readable(l: Loaded) -> Vec<u8> fails { ToolError } {
+    let code = runtime_of(l)?
+    for at in l.blanks {
+        if at == 0 || at + 32 > code.len() || code[at - 1] != 0x7f { continue }
+        code[at - 1] = 0x45
+        for i in 0..32 { code[at + i] = if i % 2 == 0 { 0x80 } else { 0x50 } }
+    }
+    code
+}
+
+/// `linkReferences` of the creation code: inside `bytecode` in Foundry's files, beside it in Hardhat's.
+priv fn links_of(c: std.json.Cursor) -> Vec<Link> fails { std.json.Bad } {
+    let out: Vec<Link> = []
+    let inner = (c.field("bytecode")?.opt_field("linkReferences") ?? .None)
+    let .Some(files) = if inner is .Some(_) { inner } else { c.opt_field("linkReferences")? } else { return out }
+    let f = files
+    while f.next_field()? is .Some(file) {
+        let n = file.value
+        while n.next_field()? is .Some(lib) {
+            let places: Vec<u64> = []
+            let list = lib.value
+            while list.next_elem()? is .Some(x) { places.push(x.field("start")?.as_u64()?) }
+            out.push(Link { file: std.text.from_utf8_lossy(file.key_raw), name: std.text.from_utf8_lossy(lib.key_raw), places })
+        }
+    }
+    out
+}
+
+/// Zeros for placeholders such as `__$..$__`, which stand where a library's address belongs.
+priv fn unlinked(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 0x5f {
+            out.push("0000000000000000000000000000000000000000")
+            i += 40
+        } else {
+            out.push_byte(text.byte(i))
+            i += 1
+        }
+    }
+    out
 }
 
 priv fn artifact_code(c: std.json.Cursor, name: str) -> Vec<u8> fails { ToolError } {
     let .Some(f) = (c.opt_field(name) ?? .None) else { return [] }
     let text = f.as_str() catch { _ => f.str_or("object", "") ?? "" }
-    // Placeholders such as `__$..$__` stand where a library's address belongs.
-    stiletto.codec.from_hex(text) catch { _ => fail no("`$name` needs its libraries linked first") }
+    stiletto.codec.from_hex(if text.contains("_") { unlinked(text) } else { text }) catch { _ => fail no("`$name` is not hex") }
 }
 
 /// The function a signature such as `transfer(address,uint256)` names.

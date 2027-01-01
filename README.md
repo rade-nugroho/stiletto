@@ -35,6 +35,7 @@ stiletto call 0xVAULT 'withdraw(uint256)' 1e18 --from 0xATTACKER --trace
 # Sequences of calls that break an invariant, fail an assertion or take ether
 stiletto fuzz out/VaultTest.sol/VaultTest.json --runs 50000
 stiletto fuzz 0xVAULT --sig 'deposit()' --sig 'withdraw(uint256)'
+stiletto fuzz 0xVAULT --sig 'withdraw(uint256)' --poc test/Vault.t.sol    # the failures as Foundry tests
 
 # A local chain on top of a real one, for cast, forge scripts and ethers
 stiletto node --rpc URL --block 21000000
@@ -55,11 +56,18 @@ For an agent, `stiletto mcp` is a Model Context Protocol server on stdio, and [`
 | `property` | A function named `invariant*`, `echidna_*`, `property_*` or `prop_*` returned `false` or reverted |
 | `assertion` | `assert` failed, or the target ran `INVALID` |
 | `profit` | The callers own more ether together than they began with |
-| `selfdestruct` | An ordinary caller destroyed the contract |
+| `selfdestruct` | An ordinary caller made the contract run SELFDESTRUCT: its ether goes, and before Cancun its code |
 
 Each comes with the shortest sequence of calls it could find. The fuzzer learns the values that comparisons look for, keeps sequences that reach new branches, and goes back to the starting state by undoing writes, never by copying it.
 
-Foundry cheatcodes are not implemented. Stiletto warns when a contract calls them, because assertions made through them pass silently.
+`--poc FILE` writes them as one Solidity file with a test for each, which `forge test` passes only while the fault shows. The file needs no library and no changes: a contract on a chain is forked at the block that was fuzzed, from the node in `ETH_RPC_URL` (the file never holds the URL), and an artifact's code is in the file. It never replaces a file that exists. What such a test does not prove:
+
+- That an attacker can afford it. Each sender is given 2^90 wei and pays nothing for gas, as in the fuzzer.
+- That a `selfdestruct` removes the contract. The test shows that the opcode runs in the contract's name, in a call that succeeds. Since Cancun only the ether goes, unless the contract is as new as the transaction.
+- That `INVALID` was reached, beyond doubt: Foundry shows a contract's caller only that a call burned all its gas, 10 million and then 20 million.
+- Anything that depends on `block.basefee`, which Foundry sets to 0 in isolated calls, or on the hashes of blocks that exist only in the test.
+
+An artifact that inherits from forge-std's `Test` runs as Foundry runs it: each `test*` function alone after `setUp()`, and for `invariant*` the contracts it targets, or all it made, in sequences. Libraries are deployed and linked from the artifacts beside it. About 50 common cheatcodes and every `vm.assert*` work: blocks, balances, storage, pranks, expected reverts and events, mocks, snapshots, signatures, recorded logs and `getCode`. Forks, files, the environment and `ffi` are not there. A test that needs a missing one is listed as not tested, never as passed. On one real project all 343 verdicts are Foundry's.
 
 ## Layout
 
@@ -87,14 +95,19 @@ blood test                  # every package
 tests/e2e/run.sh            # against Foundry's anvil, transaction by transaction; `run.sh prague` for other rules
 python3 tests/e2e/mcp.py    # the MCP server, as a client sees it
 python3 tests/e2e/hostile.py    # nodes that reorganise, limit and lie
+python3 tests/e2e/foundry.py    # Foundry-style tests, with the verdicts of forge
+python3 tests/e2e/poc.py    # the tests that --poc writes, under forge, on contracts with the faults and without
 ```
+
+The official execution tests are run by `blood build stiletto.eest.main -o eest`, then `./eest PATH` on the `state_tests` folder of a [release](https://github.com/ethereum/execution-specs/releases). Of `tests@v21.0.3`, all 65,041 cases from Paris to Amsterdam pass, each by gas, status, logs and the whole state after it; 4 are skipped, because the block's gas limit is the local node's to check. The release's block tests are not run.
 
 `run.sh` needs `anvil`, `cast` and `solc`. It sends 26 transactions that cover precompiles, refunds, creation, destruction, transient storage, EIP-7702 and EIP-7623 to anvil and to Stiletto's node. Gas, status, logs, storage and balances must agree, and so must a replay of each with `stiletto trace`. anvil 1.8.4 does not have Amsterdam's gas prices, so those rules were checked against live blocks of Sepolia and Hoodi instead: gas, logs, and every balance and slot their access lists give.
 
 ## Limits
 
+- A contract can be created where there is storage but no code or nonce, which EIP-7610 forbids: nodes do not say whether an account has storage.
 - State roots are not computed, so the local node's blocks carry zero roots and a hash of its own.
-- Rollup fee rules and Foundry cheatcodes are missing. A rollup's deposit transactions run without fees.
+- Rollup fee rules are missing. A rollup's deposit transactions run without fees.
 - Amsterdam's rules apply to every block that carries an access list, whatever its chain. Other blocks of chains besides mainnet, Sepolia, Holesky and Hoodi run under Osaka's. `--fork NAME` overrides this, and tries a contract under rules its chain does not have yet.
 - The local node answers programs on this computer, not web pages: requests with a web `Origin`, or a `Host` other than 127.0.0.1 or localhost, get 403. One call may use 200 million gas at most.
 - The local node keeps state for its newest block only, takes no state overrides, and signs nothing: its accounts can send, but sign permits with a wallet in your script.

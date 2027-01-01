@@ -35,7 +35,7 @@ priv fn function_line(f: stiletto.bytecode.Traits) -> str {
     if f.delegates { does.push("delegatecalls") }
     if f.destroys { does.push("selfdestructs") }
     let what = if does.is_empty() { "view" } else { std.text.join(does, ", ") }
-    "${stiletto.bytecode.selector_hex(f.selector)}  pc ${f.pc}  $what${if !f.is_view() && f.guarded { "  (caller checked)" } else { "" }}${if f.calls && f.locked { "  (calls under a lock)" } else { "" }}"
+    "${stiletto.bytecode.selector_hex(f.selector)}  pc ${f.pc}  $what${if !f.is_view() && f.guarded { "  (a caller check seen)" } else { "" }}${if f.calls && f.locked { "  (calls under a lock)" } else { "" }}"
 }
 
 priv fn finding_line(f: stiletto.bytecode.Finding) -> str {
@@ -47,18 +47,31 @@ priv fn print_hunt(h: stiletto.mcp.Hunted, ms: u64) needs { std.sys.Stdio } fail
     let r = h.report
     out("${r.runs} sequences, ${r.calls} calls, ${r.edges} branches, ${ms} ms (${r.calls * 1000 / std.num.max(ms, 1)} calls/s)")?
     out("${h.target.methods.len()} functions, ${h.target.properties.len()} properties")?
-    if r.cheatcodes { out("warning: ${stiletto.mcp.CHEATCODE_WARNING}")? }
+    for x in r.idle { out("never succeeded: $x")? }
+    for x in r.untested { out("not tested: $x")? }
     if r.failures.is_empty() { out("\nno failures")? }
     for f in r.failures {
-        out("\n${f.kind} in ${f.what}")?
+        out("\n${f.kind} in ${f.what}${if f.why is .Some(x) { ": $x" } else { "" }}")?
         if f.steps.is_empty() { out("  holds not even before the first call")? }
         for s in f.steps {
             let line = "  ${h.target.methods[s.method].label} ${s.args.json()} from ${h.senders[s.from].checksum()}"
+            if h.target.methods[s.method].at is .Some(a) { line.push(" to ${a.checksum()}") }
             if !s.value.is_zero() { line.push(" value ${stiletto.codec.to_decimal(s.value, 18)} ether") }
             if s.wait > 0 { line.push(" after ${s.wait} s") }
             out(line)?
         }
     }
+}
+
+/// Writes a file that must not exist yet.
+priv fn write_new(path: str, text: str) needs { std.sys.Stdio, std.sys.Fs } fails { stiletto.mcp.ToolError } {
+    try {
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        let written = try std.sys.Fs.write_all(fd, text)
+        std.sys.Fs.close(move fd)?
+        written?
+    } catch { std.sys.IoError { kind, .. } => fail bad("cannot write $path: $kind") }
+    std.sys.Stdio.eprintln("wrote $path")
 }
 
 priv fn looks_like_data(s: str) -> bool { s.starts_with("0x") }
@@ -72,7 +85,7 @@ priv fn run(c: Command) -> u8
         .Scan { target, rpc, block, json } => {
             let s = setup(rpc, .None)?
             if json { out(stiletto.mcp.scan(s, target, block)?)? } else {
-                print_scan(stiletto.bytecode.scan(stiletto.mcp.runtime_of(stiletto.mcp.load(s, target, block)?)?))?
+                print_scan(stiletto.bytecode.scan(stiletto.mcp.readable(stiletto.mcp.load(s, target, block)?)?))?
             }
         }
         .Disasm { target, rpc } => {
@@ -132,8 +145,9 @@ priv fn run(c: Command) -> u8
             }
             out(if returns is .Some(sig) { stiletto.mcp.decode(sig, t.applied.output, true)? } else { stiletto.codec.to_hex(t.applied.output) })?
         }
-        .Fuzz { target, sig, rpc, runs, depth, seed, sender, funds, no_profit, block, json, fork } => {
+        .Fuzz { target, sig, rpc, runs, depth, seed, sender, funds, no_profit, poc, block, json, fork } => {
             if depth == 0 || depth > 1000 { fail bad("--depth goes from 1 to 1000") }
+            if poc is .Some(path) && std.sys.Fs.exists(path)? { fail bad("$path exists already, and --poc replaces no file") }
             let senders: Vec<stiletto.codec.Address> = []
             for a in sender { senders.push(stiletto.mcp.parse_address(a)?) }
             let start = std.sys.Clock.now()
@@ -142,6 +156,8 @@ priv fn run(c: Command) -> u8
                 config: stiletto.evm.FuzzConfig { runs, depth, seed, senders, profit: !no_profit }
             })?
             if json { out(h.json())? } else { print_hunt(h, (std.sys.Clock.now() - start) / 1_000_000)? }
+            if poc is .Some(_) && stiletto.evm.is_foundry_test(h.loaded.methods) { fail bad("--poc is for the contracts themselves: $target is a Foundry test already") }
+            if poc is .Some(path) && !h.report.failures.is_empty() { write_new(path, h.poc())? }
             return if h.report.failures.is_empty() { 0 } else { 1 }
         }
         .Node { rpc, empty, block, port, chain_id, fork } => {
