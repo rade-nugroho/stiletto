@@ -1,0 +1,12 @@
+/// `stiletto.evm`: the interpreter, its tracers and the stateful fuzzer. Chain state comes only through the `StateAccess` effect.
+Package {
+    name: "stiletto-evm"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "stiletto-codec" }
+        Dep { name: "stiletto-crypto" }
+        Dep { name: "stiletto-bytecode" }
+        Dep { name: "uint", source: .Blood }
+    ]
+}

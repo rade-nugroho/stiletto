@@ -1,0 +1,457 @@
+namespace stiletto.crypto
+
+// secp256k1's field without Montgomery form, and the shared-doubling multiplication behind recovery.
+
+/// An element of the base field as any 256-bit value congruent to it; `secp_canonical` picks the least.
+@derive(Copy)
+pub struct SecpFe { v: [u64; 4] }
+
+/// `2^256 mod p`
+priv const SECP_C: u64 = 0x1000003d1
+priv const SECP_M: [u64; 4] = [0xfffffffefffffc2f, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff]
+
+/// Folds a 512-bit value using `2^256 = SECP_C`.
+@inline(always)
+@overflow(wrap)
+priv fn secp_fold(l0: u64, l1: u64, l2: u64, l3: u64, h0: u64, h1: u64, h2: u64, h3: u64) -> SecpFe {
+    let (t, _) = add_row([l0, l1, l2, l3, 0], SECP_C, [h0, h1, h2, h3])
+    // `t[4]` is below 2^34, so its share fits two limbs and almost never carries past them.
+    let k = std.u64.mul_wide(t[4], SECP_C)
+    let (r0, c) = std.u64.carrying_add(t[0], k.lo, false)
+    let (r1, c) = std.u64.carrying_add(t[1], k.hi, c)
+    SecpFe { v: if c { carry_up([r0, r1, t[2], t[3]], 2) } else { [r0, r1, t[2], t[3]] } }
+}
+
+/// Adds one at limb `from`, folding a carry out of the top back in. Rare, so kept out of line:
+/// the branches that lead here are predicted, where a carry chain would delay every operation.
+@inline(never)
+@overflow(wrap)
+priv fn carry_up(a: [u64; 4], from: u64) -> [u64; 4] {
+    let r = a
+    let i = from
+    while i < 4 {
+        r[i] += 1
+        if r[i] != 0 { return r }
+        i += 1
+    }
+    // Every limb from `from` up is zero now, so adding SECP_C cannot reach the top again.
+    let (r0, c) = std.u64.carrying_add(r[0], SECP_C, false)
+    r[0] = r0
+    if c { r[1] += 1 }
+    r
+}
+
+/// Takes one from limb 1 upwards, folding a borrow out of the top back in.
+@inline(never)
+@overflow(wrap)
+priv fn borrow_up(a: [u64; 4]) -> [u64; 4] {
+    let r = a
+    for i in 1..4 {
+        r[i] -= 1
+        if r[i] != std.u64.MAX { return r }
+    }
+    // The upper limbs are all ones, and limb 0 borrowed SECP_C at most once, so it still has SECP_C to give.
+    r[0] -= SECP_C
+    r
+}
+
+/// The representative below the modulus.
+priv fn secp_canonical(a: SecpFe) -> [u64; 4] { reduce4(a.v, 0, SECP_M) }
+
+impl Field for SecpFe {
+    @inline fn zero() -> Self { SecpFe { v: [0; 4] } }
+    @inline fn one() -> Self { SecpFe { v: [1, 0, 0, 0] } }
+    @inline(always) fn add(a: Self, b: Self) -> Self {
+        let (t0, c) = std.u64.carrying_add(a.v[0], b.v[0], false)
+        let (t1, c) = std.u64.carrying_add(a.v[1], b.v[1], c)
+        let (t2, c) = std.u64.carrying_add(a.v[2], b.v[2], c)
+        let (t3, c) = std.u64.carrying_add(a.v[3], b.v[3], c)
+        let (t0, c) = std.u64.carrying_add(t0, if c { SECP_C } else { 0 }, false)
+        SecpFe { v: if c { carry_up([t0, t1, t2, t3], 1) } else { [t0, t1, t2, t3] } }
+    }
+    @inline(always) fn sub(a: Self, b: Self) -> Self {
+        let (t0, c) = std.u64.borrowing_sub(a.v[0], b.v[0], false)
+        let (t1, c) = std.u64.borrowing_sub(a.v[1], b.v[1], c)
+        let (t2, c) = std.u64.borrowing_sub(a.v[2], b.v[2], c)
+        let (t3, c) = std.u64.borrowing_sub(a.v[3], b.v[3], c)
+        // Adding p is the same as subtracting SECP_C modulo 2^256.
+        let (t0, c) = std.u64.borrowing_sub(t0, if c { SECP_C } else { 0 }, false)
+        SecpFe { v: if c { borrow_up([t0, t1, t2, t3]) } else { [t0, t1, t2, t3] } }
+    }
+    @inline(always) fn mul(x: Self, y: Self) -> Self {
+        let a = x.v
+        let (t, _) = add_row([0; 5], a[0], y.v)
+        let (u, _) = add_row([t[1], t[2], t[3], t[4], 0], a[1], y.v)
+        let (v, _) = add_row([u[1], u[2], u[3], u[4], 0], a[2], y.v)
+        let (w, _) = add_row([v[1], v[2], v[3], v[4], 0], a[3], y.v)
+        secp_fold(t[0], u[0], v[0], w[0], w[1], w[2], w[3], w[4])
+    }
+    @inline(always) @overflow(wrap) fn square(x: Self) -> Self {
+        let a = x.v
+        let p01 = std.u64.mul_wide(a[0], a[1])
+        let p02 = std.u64.mul_wide(a[0], a[2])
+        let p03 = std.u64.mul_wide(a[0], a[3])
+        let p12 = std.u64.mul_wide(a[1], a[2])
+        let p13 = std.u64.mul_wide(a[1], a[3])
+        let p23 = std.u64.mul_wide(a[2], a[3])
+        // Cross products once.
+        let (r2, c) = std.u64.carrying_add(p01.hi, p02.lo, false)
+        let (r3, c) = std.u64.carrying_add(p02.hi, p03.lo, c)
+        let (r4, c) = std.u64.carrying_add(p03.hi, p13.lo, c)
+        let (r5, c) = std.u64.carrying_add(p13.hi, p23.lo, c)
+        let (r6, _) = std.u64.carrying_add(p23.hi, 0, c)
+        let (r3, c) = std.u64.carrying_add(r3, p12.lo, false)
+        let (r4, c) = std.u64.carrying_add(r4, p12.hi, c)
+        let (r5, c) = std.u64.carrying_add(r5, 0, c)
+        let (r6, _) = std.u64.carrying_add(r6, 0, c)
+        // Doubled.
+        let (r1, c) = std.u64.carrying_add(p01.lo, p01.lo, false)
+        let (r2, c) = std.u64.carrying_add(r2, r2, c)
+        let (r3, c) = std.u64.carrying_add(r3, r3, c)
+        let (r4, c) = std.u64.carrying_add(r4, r4, c)
+        let (r5, c) = std.u64.carrying_add(r5, r5, c)
+        let (r6, c) = std.u64.carrying_add(r6, r6, c)
+        let r7: u64 = if c { 1 } else { 0 }
+        // Plus the squares.
+        let p00 = std.u64.mul_wide(a[0], a[0])
+        let p11 = std.u64.mul_wide(a[1], a[1])
+        let p22 = std.u64.mul_wide(a[2], a[2])
+        let p33 = std.u64.mul_wide(a[3], a[3])
+        let (r1, c) = std.u64.carrying_add(r1, p00.hi, false)
+        let (r2, c) = std.u64.carrying_add(r2, p11.lo, c)
+        let (r3, c) = std.u64.carrying_add(r3, p11.hi, c)
+        let (r4, c) = std.u64.carrying_add(r4, p22.lo, c)
+        let (r5, c) = std.u64.carrying_add(r5, p22.hi, c)
+        let (r6, c) = std.u64.carrying_add(r6, p33.lo, c)
+        let (r7, _) = std.u64.carrying_add(r7, p33.hi, c)
+        secp_fold(p00.lo, r1, r2, r3, r4, r5, r6, r7)
+    }
+    fn inv(a: Self) -> Self { SecpFe { v: invert4(secp_canonical(a), SECP_M, SecpP.n0()) } }
+    @inline(always) fn is_zero(a: Self) -> bool {
+        let v = a.v
+        v[0] | v[1] | v[2] | v[3] == 0 || (v[0] == SECP_M[0] && v[1] & v[2] & v[3] == std.u64.MAX)
+    }
+}
+
+/// `a / 2`: the limbs shifted down, after adding p to an odd value.
+@inline(always)
+priv fn half_of(a: SecpFe) -> SecpFe {
+    let odd = a.v[0] & 1 == 1
+    let m: u64 = if odd { std.u64.MAX } else { 0 }
+    let (t0, c) = std.u64.carrying_add(a.v[0], SECP_M[0] & m, false)
+    let (t1, c) = std.u64.carrying_add(a.v[1], m, c)
+    let (t2, c) = std.u64.carrying_add(a.v[2], m, c)
+    let (t3, c) = std.u64.carrying_add(a.v[3], m, c)
+    let top: u64 = if c { 1 } else { 0 }
+    SecpFe { v: [t0 >> 1 | t1 << 63, t1 >> 1 | t2 << 63, t2 >> 1 | t3 << 63, t3 >> 1 | top << 63] }
+}
+
+/// `2 p` for a = 0. Halving 3 x^2 instead of doubling the rest leaves half as many additions, and
+/// only four of them on the longest path.
+@inline(always)
+priv fn double_fast(p: Point<SecpFe>) -> Point<SecpFe> {
+    let xx = Field.square(p.x)
+    let l = Field.add(xx, half_of(xx))
+    let yy = Field.square(p.y)
+    let t = Field.mul(p.x, yy)
+    let x = Field.sub(Field.square(l), Field.add(t, t))
+    Point<SecpFe> { x, y: Field.sub(Field.mul(l, Field.sub(t, x)), Field.square(yy)), z: Field.mul(p.y, p.z) }
+}
+
+priv fn squares(a: SecpFe, n: u64) -> SecpFe {
+    let r = a
+    for _ in 0..n { r = Field.square(r) }
+    r
+}
+
+/// The steps to `a^((p + 1) / 4)`: how often to square, then which result to multiply in. Result 0 is
+/// `a` and step `i` makes result `i + 1`. Up to 223 one bits in a row, then the exponent's tail.
+priv const ROOT_STEPS: [(u64, u64); 13] = [
+    (1, 0), (1, 0), (3, 2), (3, 2), (2, 1), (11, 5), (22, 6), (44, 7), (88, 8), (44, 7), (3, 2), (23, 6), (6, 1),
+]
+
+/// A square root under way. Every squaring waits for the one before it, so a core has room for other
+/// work next to it.
+priv struct Root { r: SecpFe, made: [SecpFe; 14], step: u64, left: u64 }
+
+priv fn root_of(a: SecpFe) -> Root { Root { r: a, made: [a; 14], step: 0, left: 1 } }
+
+/// One of the 253 squarings.
+@inline(always)
+priv fn advance(mut s: Root) {
+    if s.left == 0 { return }
+    s.r = Field.square(s.r)
+    s.left -= 1
+    if s.left == 0 && s.step < 13 {
+        s.r = Field.mul(s.r, s.made[ROOT_STEPS[s.step].1])
+        s.step += 1
+        s.made[s.step] = s.r
+        s.left = if s.step < 13 { ROOT_STEPS[s.step].0 } else { 2 }
+    }
+}
+
+/// The value of `a` as an integer below the modulus.
+priv fn secp_word(a: SecpFe) -> uint.U256 { uint.U256.from_limbs(secp_canonical(a)) }
+
+priv fn secp_from(x: uint.U256) -> Option<SecpFe> {
+    if x.ge(uint.U256.from_limbs(SECP_M)) { return .None }
+    .Some(SecpFe { v: x.to_limbs() })
+}
+
+// ---- GLV ----
+
+/// A scalar half: its size and whether it is negative.
+@derive(Copy)
+priv struct Half { size: uint.U256, negative: bool }
+
+/// The top of `k * g / 2^384`, rounded.
+priv fn scaled(k: uint.U256, g: [u64; 4]) -> uint.U256 {
+    let l = k.mul_wide(uint.U256.from_limbs(g)).to_limbs()
+    let (a, c) = std.u64.add_carry(l[6], l[5] >> 63, 0)
+    uint.U256.from_limbs([a, l[7] + c, 0, 0])
+}
+
+/// `k = k1 + k2 * lambda` with both halves under 2^128, where `lambda (x, y) = (beta x, y)`.
+priv fn split_scalar(k: uint.U256) -> (Half, Half) {
+    let c1 = scaled(k, [0xe893209a45dbb031, 0x3daa8a1471e8ca7f, 0xe86c90e49284eb15, 0x3086d221a7d46bcd])
+    let c2 = scaled(k, [0x1571b4ae8ac47f71, 0x221208ac9df506c6, 0x6f547fa90abfe4c4, 0xe4437ed6010e8828])
+    let a1 = uint.U256.from_limbs([0xe86c90e49284eb15, 0x3086d221a7d46bcd, 0x0, 0x0])
+    let minus_b1 = uint.U256.from_limbs([0x6f547fa90abfe4c3, 0xe4437ed6010e8828, 0x0, 0x0])
+    let a2 = uint.U256.from_limbs([0x57c1108d9d44cfd8, 0x14ca50f7a8e2f3f6, 0x1, 0x0])
+    let k1 = k.wrapping_sub(c1.wrapping_mul(a1)).wrapping_sub(c2.wrapping_mul(a2))
+    let k2 = c1.wrapping_mul(minus_b1).wrapping_sub(c2.wrapping_mul(a1))
+    (half(k1), half(k2))
+}
+
+/// Reads a small signed value from two's complement.
+priv fn half(x: uint.U256) -> Half {
+    let negative = x.limbs[3] >> 63 == 1
+    Half { size: if negative { x.wrapping_neg() } else { x }, negative }
+}
+
+priv const BETA: SecpFe = SecpFe { v: [0xc1396c28719501ee, 0x9cf0497512f58995, 0x6e64479eac3434e9, 0x7ae96a2b657c0710] }
+
+/// Signed odd digits below `2^(width - 1)`, at least `width - 1` zeros apart. Digit `i` weighs `2^i`.
+priv fn wnaf(h: Half, width: u64) -> [i16; 132] {
+    let out: [i16; 132] = [0; 132]
+    let lo = h.size.limbs[0]
+    let mid = h.size.limbs[1]
+    let hi = h.size.limbs[2]
+    let i: u64 = 0
+    while lo | mid | hi != 0 {
+        if lo & 1 == 1 {
+            let d = lo & ((1u64 << width) - 1)
+            let v = d.to_i64()
+            if d >> (width - 1) == 1 {
+                v -= (1u64 << width).to_i64()
+                let (a, c) = std.u64.add_carry(lo, (1u64 << width) - d, 0)
+                let (b, c) = std.u64.add_carry(mid, 0, c)
+                lo = a
+                mid = b
+                hi += c
+            } else {
+                lo -= d
+            }
+            out[i] = (if h.negative { -v } else { v }).to_i16()
+        }
+        lo = lo >> 1 | mid << 63
+        mid = mid >> 1 | hi << 63
+        hi = hi >> 1
+        i += 1
+    }
+    out
+}
+
+@derive(Copy)
+priv struct TablePoint { x: SecpFe, y: SecpFe }
+
+/// `double_fast` with two squarings of `root` next to its products.
+@inline(always)
+priv fn double_beside(mut r: Point<SecpFe>, mut root: Root) {
+    let xx = Field.square(r.x)
+    let yy = Field.square(r.y)
+    advance(mut root)
+    let l = Field.add(xx, half_of(xx))
+    let t = Field.mul(r.x, yy)
+    let ll = Field.square(l)
+    let z = Field.mul(r.y, r.z)
+    let x = Field.sub(ll, Field.add(t, t))
+    advance(mut root)
+    let y4 = Field.square(yy)
+    r = Point<SecpFe> { x, y: Field.sub(Field.mul(l, Field.sub(t, x)), y4), z }
+}
+
+/// `r + t` for finite points, and what the addition multiplied z by. Runs a squaring of `root`
+/// and orders independent products next to each other: a core that waits for one starts the other.
+@inline(always)
+priv fn add_beside(mut r: Point<SecpFe>, t: TablePoint, mut root: Root) -> SecpFe {
+    let zz = Field.square(r.z)
+    let u = Field.mul(t.x, zz)
+    let zzz = Field.mul(zz, r.z)
+    let h = Field.sub(u, r.x)
+    advance(mut root)
+    let s = Field.mul(t.y, zzz)
+    let hh = Field.square(h)
+    if Field.is_zero(h) {
+        r = r.add_affine(t.x, t.y, Field.zero())
+        return h
+    }
+    let e = Field.sub(s, r.y)
+    let hhh = Field.mul(h, hh)
+    let v = Field.mul(r.x, hh)
+    let ee = Field.square(e)
+    let z = Field.mul(r.z, h)
+    let x = Field.sub(Field.sub(ee, hhh), Field.add(v, v))
+    let yh = Field.mul(r.y, hhh)
+    r = Point<SecpFe> { x, y: Field.sub(Field.mul(e, Field.sub(v, x)), yh), z }
+    h
+}
+
+/// `2 r` and `g + t` in one, product beside product, for a finite `g`.
+@inline(always)
+priv fn double_beside_add(mut r: Point<SecpFe>, mut g: Point<SecpFe>, t: TablePoint) {
+    let zz = Field.square(g.z)
+    let xx = Field.square(r.x)
+    let yy = Field.square(r.y)
+    let u = Field.mul(t.x, zz)
+    let l = Field.add(xx, half_of(xx))
+    let zzz = Field.mul(zz, g.z)
+    let w = Field.mul(r.x, yy)
+    let ll = Field.square(l)
+    let h = Field.sub(u, g.x)
+    let s = Field.mul(t.y, zzz)
+    let x = Field.sub(ll, Field.add(w, w))
+    let y4 = Field.square(yy)
+    let hh = Field.square(h)
+    let e = Field.sub(s, g.y)
+    let lw = Field.mul(l, Field.sub(w, x))
+    let hhh = Field.mul(h, hh)
+    let v = Field.mul(g.x, hh)
+    let z = Field.mul(r.y, r.z)
+    let ee = Field.square(e)
+    r = Point<SecpFe> { x, y: Field.sub(lw, y4), z }
+    if Field.is_zero(h) {
+        g = g.add_affine(t.x, t.y, Field.zero())
+        return
+    }
+    let gz = Field.mul(g.z, h)
+    let gx = Field.sub(Field.sub(ee, hhh), Field.add(v, v))
+    let yh = Field.mul(g.y, hhh)
+    g = Point<SecpFe> { x: gx, y: Field.sub(Field.mul(e, Field.sub(v, gx)), yh), z: gz }
+}
+
+/// Odd multiples q, 3q, ... 15q with z = 1, not on q's curve itself but on the isomorphic one whose
+/// points are `(x k^2, y k^3)`; `twisted` holds the x of each one's image under the endomorphism.
+/// Working there saves the inversion that dividing the k out would take.
+priv struct Multiples { points: [TablePoint; 8], twisted: [SecpFe; 8], k: SecpFe }
+
+/// For a finite `q` with z = 1 whose first 15 multiples are distinct, which prime order gives.
+priv fn odd_multiples(q: TablePoint, mut root: Root) -> Multiples {
+    let two = double_fast(Point<SecpFe> { x: q.x, y: q.y, z: Field.one() })
+    let zz = Field.square(two.z)
+    let step = TablePoint { x: two.x, y: two.y }
+    // Scaled by two.z, both q and 2q are affine.
+    let p = Point<SecpFe> { x: Field.mul(q.x, zz), y: Field.mul(q.y, Field.mul(zz, two.z)), z: Field.one() }
+    let steps: [Point<SecpFe>; 8] = [p; 8]
+    let growth: [SecpFe; 8] = [p.z; 8]
+    for i in 1..8 {
+        growth[i] = add_beside(mut p, step, mut root)
+        steps[i] = p
+    }
+    let out: [TablePoint; 8] = [TablePoint { x: p.x, y: p.y }; 8]
+    let twisted: [SecpFe; 8] = [Field.mul(p.x, BETA); 8]
+    let ratio = growth[7]
+    for j in 1..8 {
+        let i = 7 - j
+        let r2 = Field.square(ratio)
+        advance(mut root)
+        let r3 = Field.mul(r2, ratio)
+        let x = Field.mul(steps[i].x, r2)
+        ratio = Field.mul(ratio, growth[i])
+        out[i] = TablePoint { x, y: Field.mul(steps[i].y, r3) }
+        twisted[i] = Field.mul(x, BETA)
+    }
+    Multiples { points: out, twisted, k: Field.mul(p.z, two.z) }
+}
+
+/// `y` or its negation, chosen without a branch: the sign of a digit cannot be predicted.
+@inline(always)
+priv fn signed(y: SecpFe, negative: bool) -> SecpFe {
+    let n = neg(y)
+    let a = y.v
+    let b = n.v
+    SecpFe { v: [if negative { b[0] } else { a[0] }, if negative { b[1] } else { a[1] }, if negative { b[2] } else { a[2] }, if negative { b[3] } else { a[3] }] }
+}
+
+/// Adds the multiple that a digit of a half scalar stands for.
+@inline(always)
+priv fn add_digit(mut r: Point<SecpFe>, m: Multiples, d: i16, twist: bool, mut root: Root) {
+    if d == 0 { return }
+    let i = (if d < 0 { -d } else { d }).to_u64() / 2
+    let t = TablePoint { x: if twist { m.twisted[i] } else { m.points[i].x }, y: signed(m.points[i].y, d < 0) }
+    if r.is_infinity() { r = Point<SecpFe> { x: t.x, y: t.y, z: Field.one() } }
+    else { let _ = add_beside(mut r, t, mut root) }
+}
+
+/// Digits of a half scalar from -127 to 128, each weighing `2^(8 i)`; the last one is not reduced.
+@overflow(wrap)
+priv fn byte_digits(h: Half) -> [i16; 16] {
+    let out: [i16; 16] = [0; 16]
+    let carry: u64 = 0
+    for i in 0..16 {
+        let d = (h.size.limbs[i / 8] >> (8 * (i % 8)) & 255) + carry
+        carry = if d > 128 && i < 15 { 1 } else { 0 }
+        let v = d.to_i64() - (carry << 8).to_i64()
+        out[i] = (if h.negative { 0 - v } else { v }).to_i16()
+    }
+    out
+}
+
+/// Doubles `r` and adds a digit of window `w` times G to `g`.
+@inline(always)
+priv fn double_and_window(mut r: Point<SecpFe>, mut g: Point<SecpFe>, d: i16, w: u64, twist: bool) {
+    if d == 0 {
+        r = double_fast(r)
+        return
+    }
+    let at = 128 * w + (if d < 0 { -d } else { d }).to_u64() - 1
+    let e = G_WINDOWS[at / 128][at % 128]
+    let t = TablePoint { x: if twist { Field.mul(e.x, BETA) } else { e.x }, y: signed(e.y, d < 0) }
+    if g.is_infinity() {
+        r = double_fast(r)
+        g = Point<SecpFe> { x: t.x, y: t.y, z: Field.one() }
+    } else { double_beside_add(mut r, mut g, t) }
+}
+
+/// `j * G + k * r`, where `r` has this x and a y of this parity, or `None` when the curve has no such x.
+///
+/// The root of `c = x^3 + 7` that y takes comes last: `(c x, c^2)` is r on the isomorphic curve whose
+/// points are `(x y^2, y y^3)`, so the multiplication of r starts without y and runs beside the root.
+/// The multiple of G needs no doublings of its own and runs beside those of r.
+priv fn mul_g_and(j: uint.U256, x: SecpFe, y_parity: u8, k: uint.U256) -> Option<Point<SecpFe>> {
+    let (j1, j2) = split_scalar(j)
+    let (k1, k2) = split_scalar(k)
+    let a = byte_digits(j1)
+    let b = byte_digits(j2)
+    let c = wnaf(k1, 5)
+    let d = wnaf(k2, 5)
+    let yy: SecpFe = Field.add(Field.mul(Field.square(x), x), seven())
+    let root = root_of(yy)
+    let m = odd_multiples(TablePoint { x: Field.mul(x, yy), y: Field.square(yy) }, mut root)
+    let r: Point<SecpFe> = Point.infinity()
+    let g: Point<SecpFe> = Point.infinity()
+    for s in 0..132 {
+        let i = 131 - s
+        if i % 8 == 0 && i < 128 { double_and_window(mut r, mut g, a[i / 8], i / 8, false) }
+        else if i % 8 == 4 && i < 128 { double_and_window(mut r, mut g, b[i / 8], i / 8, true) }
+        else { double_beside(mut r, mut root) }
+        add_digit(mut r, m, c[i], false, mut root)
+        add_digit(mut r, m, d[i], true, mut root)
+    }
+    while root.left > 0 { advance(mut root) }
+    let y = root.r
+    if !same(Field.square(y), yy) { return .None }
+    if (secp_canonical(y)[0] & 1).to_u8() != y_parity { y = neg(y) }
+    r.z = Field.mul(r.z, Field.mul(m.k, y))
+    .Some(r.add(g, Field.zero()))
+}

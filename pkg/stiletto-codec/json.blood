@@ -1,0 +1,44 @@
+namespace stiletto.codec
+
+// Reading Ethereum's JSON conventions: hex quantities and hex data.
+
+/// A JSON value is missing or not what it should be; `what` names it.
+@derive(Show)
+pub struct BadJson { pub what: str }
+
+pub fn read_text(c: std.json.Cursor, what: str) -> str fails { BadJson } { c.as_str() catch { _ => fail BadJson { what: what.clone() } } }
+
+pub fn read_u256(c: std.json.Cursor, what: str) -> uint.U256 fails { BadJson } {
+    let s = read_text(c, what)?
+    if !s.starts_with("0x") || s.len() < 3 { fail BadJson { what: what.clone() } }
+    uint.U256.parse_hex(s[2..]) catch { _ => fail BadJson { what: what.clone() } }
+}
+
+pub fn read_u64(c: std.json.Cursor, what: str) -> u64 fails { BadJson } {
+    let v = read_u256(c, what)?
+    v.to_u64_checked() catch { _ => fail BadJson { what: what.clone() } }
+}
+
+pub fn read_data(c: std.json.Cursor, what: str) -> Vec<u8> fails { BadJson } {
+    from_hex(read_text(c, what)?) catch { _ => fail BadJson { what: what.clone() } }
+}
+
+pub fn read_address(c: std.json.Cursor, what: str) -> Address fails { BadJson } {
+    address_from_hex(read_text(c, what)?) catch { _ => fail BadJson { what: what.clone() } }
+}
+
+pub fn read_b256(c: std.json.Cursor, what: str) -> B256 fails { BadJson } {
+    b256_from_hex(read_text(c, what)?) catch { _ => fail BadJson { what: what.clone() } }
+}
+
+/// A field that must be there.
+pub fn need(c: std.json.Cursor, key: str) -> std.json.Cursor fails { BadJson } { c.field(key) catch { _ => fail BadJson { what: key.clone() } } }
+
+/// A field that may be missing or null.
+pub fn maybe(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { BadJson } {
+    c.opt_field(key) catch { _ => fail BadJson { what: key.clone() } }
+}
+
+pub fn next_item(mut c: std.json.Cursor, what: str) -> Option<std.json.Cursor> fails { BadJson } {
+    c.next_elem() catch { _ => fail BadJson { what: what.clone() } }
+}

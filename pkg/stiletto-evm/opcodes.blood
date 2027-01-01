@@ -1,0 +1,170 @@
+namespace stiletto.evm
+
+/// The checks and base cost shared by every use of an opcode.
+@derive(Copy)
+priv struct Op {
+    /// Stack items read and written.
+    pops: u16
+    pushes: u16
+    /// Gas charged before the opcode's own dynamic part.
+    gas: u16
+    /// First fork that has it, as `rank` numbers them; 255 when no fork does.
+    since: u8
+}
+
+priv fn rank(f: stiletto.codec.Fork) -> u8 {
+    match f {
+        .Paris => 0
+        .Shanghai => 1
+        .Cancun => 2
+        .Prague => 3
+        .Osaka => 4
+        .Amsterdam => 5
+    }
+}
+
+priv fn op(pops: u16, pushes: u16, gas: u16) -> Op { Op { pops, pushes, gas, since: 0 } }
+priv fn op_since(pops: u16, pushes: u16, gas: u16, since: u8) -> Op { Op { pops, pushes, gas, since } }
+
+/// An `Op` boiled down to what the interpreter tests before running it.
+@derive(Copy)
+priv struct Gate {
+    /// Fewest stack items; more than the stack can hold when the fork lacks the opcode.
+    needs: u32
+    /// Most items above that which leave space for the results.
+    room: u32
+    gas: u64
+}
+
+/// Gates by `rank` of the fork, then opcode.
+priv const GATES: [[Gate; 256]; 6] = build_gates()
+
+priv fn build_gates() -> [[Gate; 256]; 6] {
+    let out: [[Gate; 256]; 6] = [[Gate { needs: 0xffff, room: 0, gas: 0 }; 256]; 6]
+    for f in 0..6 {
+        for i in 0..256 {
+            let o = OPS[i]
+            if o.since.to_u64() <= f { out[f][i] = Gate { needs: o.pops.to_u32(), room: 1024 - o.pushes.to_u32(), gas: o.gas.to_u64() } }
+        }
+    }
+    // EIP-8038 reprices creation; everything else that changed is not a fixed cost.
+    out[5][0xf0].gas = 12000
+    out[5][0xf5].gas = 12000
+    out
+}
+
+/// Which rule an opcode that failed its gate broke.
+priv fn gate_failure(op: u8, n: u64, fork: u8) -> Halt {
+    let o = OPS[op.to_u64()]
+    if o.since > fork { return .InvalidOpcode }
+    if n < o.pops.to_u64() { .StackUnderflow } else { .StackOverflow }
+}
+
+priv const OPS: [Op; 256] = build_ops()
+
+priv fn build_ops() -> [Op; 256] {
+    let t: [Op; 256] = [Op { pops: 0, pushes: 0, gas: 0, since: 255 }; 256]
+    t[0x00] = op(0, 0, 0)
+    t[0x01] = op(2, 1, 3)
+    t[0x02] = op(2, 1, 5)
+    t[0x03] = op(2, 1, 3)
+    for i in 0x04..0x08 { t[i] = op(2, 1, 5) }
+    t[0x08] = op(3, 1, 8)
+    t[0x09] = op(3, 1, 8)
+    t[0x0a] = op(2, 1, 10)
+    t[0x0b] = op(2, 1, 5)
+    for i in 0x10..0x15 { t[i] = op(2, 1, 3) }
+    t[0x15] = op(1, 1, 3)
+    for i in 0x16..0x19 { t[i] = op(2, 1, 3) }
+    t[0x19] = op(1, 1, 3)
+    for i in 0x1a..0x1e { t[i] = op(2, 1, 3) }
+    t[0x1e] = op_since(1, 1, 5, 4)
+    t[0x20] = op(2, 1, 30)
+    t[0x30] = op(0, 1, 2)
+    t[0x31] = op(1, 1, 0)
+    for i in 0x32..0x35 { t[i] = op(0, 1, 2) }
+    t[0x35] = op(1, 1, 3)
+    t[0x36] = op(0, 1, 2)
+    t[0x37] = op(3, 0, 3)
+    t[0x38] = op(0, 1, 2)
+    t[0x39] = op(3, 0, 3)
+    t[0x3a] = op(0, 1, 2)
+    t[0x3b] = op(1, 1, 0)
+    t[0x3c] = op(4, 0, 0)
+    t[0x3d] = op(0, 1, 2)
+    t[0x3e] = op(3, 0, 3)
+    t[0x3f] = op(1, 1, 0)
+    t[0x40] = op(1, 1, 20)
+    for i in 0x41..0x47 { t[i] = op(0, 1, 2) }
+    t[0x47] = op(0, 1, 5)
+    t[0x48] = op(0, 1, 2)
+    t[0x49] = op_since(1, 1, 3, 2)
+    t[0x4a] = op_since(0, 1, 2, 2)
+    t[0x4b] = op_since(0, 1, 2, 5)
+    t[0x50] = op(1, 0, 2)
+    t[0x51] = op(1, 1, 3)
+    t[0x52] = op(2, 0, 3)
+    t[0x53] = op(2, 0, 3)
+    t[0x54] = op(1, 1, 0)
+    t[0x55] = op(2, 0, 0)
+    t[0x56] = op(1, 0, 8)
+    t[0x57] = op(2, 0, 10)
+    t[0x58] = op(0, 1, 2)
+    t[0x59] = op(0, 1, 2)
+    t[0x5a] = op(0, 1, 2)
+    t[0x5b] = op(0, 0, 1)
+    t[0x5c] = op_since(1, 1, 100, 2)
+    t[0x5d] = op_since(2, 0, 100, 2)
+    t[0x5e] = op_since(3, 0, 3, 2)
+    t[0x5f] = op_since(0, 1, 2, 1)
+    for i in 0x60..0x80 { t[i] = op(0, 1, 3) }
+    for i in 0..16 {
+        let k: u16 = i.to_u16()
+        t[0x80 + i] = op(k + 1, k + 2, 3)
+        t[0x90 + i] = op(k + 2, k + 2, 3)
+    }
+    for i in 0..5 { t[0xa0 + i] = op(i.to_u16() + 2, 0, 375 * (i.to_u16() + 1)) }
+    // EIP-8024's operands name how deep they reach, so `deep_stack` checks that.
+    t[0xe6] = op_since(0, 1, 3, 5)
+    t[0xe7] = op_since(0, 0, 3, 5)
+    t[0xe8] = op_since(0, 0, 3, 5)
+    t[0xf0] = op(3, 1, 32000)
+    t[0xf1] = op(7, 1, 0)
+    t[0xf2] = op(7, 1, 0)
+    t[0xf3] = op(2, 0, 0)
+    t[0xf4] = op(6, 1, 0)
+    t[0xf5] = op(4, 1, 32000)
+    t[0xfa] = op(6, 1, 0)
+    t[0xfd] = op(2, 0, 0)
+    t[0xff] = op(1, 0, 5000)
+    t
+}
+
+/// Bytecode with its valid jump destinations marked, one bit per byte.
+priv struct Code { bytes: Vec<u8>, jumps: Vec<u8> }
+
+priv fn analyse(move bytes: Vec<u8>) -> Code {
+    let jumps: Vec<u8> = Vec.filled(bytes.len() / 8 + 1, 0)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == 0x5b { jumps[i / 8] |= 1u8 << (i % 8).to_u8() }
+        if b >= 0x60 && b < 0x80 { i += b.to_u64() - 0x5f }
+        i += 1
+    }
+    Code { bytes, jumps }
+}
+
+@inline
+priv fn is_jumpdest(c: Code, at: u64) -> bool {
+    at < c.bytes.len() && c.jumps[at / 8] >> (at % 8).to_u8() & 1 == 1
+}
+
+/// The account a delegation designator points to (EIP-7702).
+pub fn delegate_of(code: [u8]) -> Option<stiletto.codec.Address> {
+    if code.len() == 23 && code[0] == 0xef && code[1] == 0x01 && code[2] == 0 {
+        .Some(stiletto.codec.Address.from_slice(code[3..23]))
+    } else {
+        .None
+    }
+}

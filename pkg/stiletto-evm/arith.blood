@@ -1,0 +1,103 @@
+namespace stiletto.evm
+
+// 256-bit operations whose EVM meaning differs from `uint`'s.
+
+priv fn is_neg(x: uint.U256) -> bool { x.limbs[3] >> 63 == 1 }
+priv fn magnitude(x: uint.U256) -> uint.U256 { if is_neg(x) { x.wrapping_neg() } else { x } }
+
+/// Whether both values fit in 64 bits, where the machine's own division is many times faster.
+@inline
+priv fn both_small(a: uint.U256, b: uint.U256) -> bool {
+    a.limbs[1] | a.limbs[2] | a.limbs[3] | b.limbs[1] | b.limbs[2] | b.limbs[3] == 0
+}
+
+@inline
+priv fn div(a: uint.U256, b: uint.U256) -> uint.U256 {
+    if both_small(a, b) { return uint.U256.from_u64(if b.limbs[0] == 0 { 0 } else { a.limbs[0] / b.limbs[0] }) }
+    a.div(b) ?? uint.U256.ZERO
+}
+
+@inline
+priv fn rem(a: uint.U256, b: uint.U256) -> uint.U256 {
+    if both_small(a, b) { return uint.U256.from_u64(if b.limbs[0] == 0 { 0 } else { a.limbs[0] % b.limbs[0] }) }
+    a.rem(b) ?? uint.U256.ZERO
+}
+
+priv fn sdiv(a: uint.U256, b: uint.U256) -> uint.U256 {
+    let q = div(magnitude(a), magnitude(b))
+    if is_neg(a) != is_neg(b) { q.wrapping_neg() } else { q }
+}
+
+priv fn srem(a: uint.U256, b: uint.U256) -> uint.U256 {
+    let r = rem(magnitude(a), magnitude(b))
+    if is_neg(a) { r.wrapping_neg() } else { r }
+}
+
+/// `x mod m`, zero when `m` is zero.
+priv fn rem_wide(x: uint.U512, m: uint.U256) -> uint.U256 {
+    if m.is_zero() { return uint.U256.ZERO }
+    let (hi, lo) = x.split()
+    if hi.is_zero() { return rem(lo, m) }
+    // Reducing the high half first keeps the quotient within 256 bits.
+    let (_, r) = uint.U512.div_rem_u256(uint.U512.from_halves(rem(hi, m), lo), m) ?? (uint.U256.ZERO, uint.U256.ZERO)
+    r
+}
+
+priv fn addmod(a: uint.U256, b: uint.U256, m: uint.U256) -> uint.U256 {
+    let (s, over) = a.overflowing_add(b)
+    rem_wide(uint.U512.from_halves(if over { uint.U256.ONE } else { uint.U256.ZERO }, s), m)
+}
+
+priv fn mulmod(a: uint.U256, b: uint.U256, m: uint.U256) -> uint.U256 { rem_wide(a.mul_wide(b), m) }
+
+priv fn exp(base: uint.U256, e: uint.U256) -> uint.U256 {
+    let r = uint.U256.ONE
+    let n = e.bit_len()
+    for i in 0..n {
+        r = r.wrapping_mul(r)
+        if e.bit(n - 1 - i) { r = r.wrapping_mul(base) }
+    }
+    r
+}
+
+/// Extends the sign of the byte at index `k`, counted from the least significant.
+priv fn signextend(k: uint.U256, x: uint.U256) -> uint.U256 {
+    if k.ge(uint.U256.from_u64(31)) { return x }
+    let bit = k.low_u64() * 8 + 7
+    let mask = uint.U256.MAX.shl(bit + 1)
+    if x.bit(bit) { x.bit_or(mask) } else { x.bit_and(mask.bit_not()) }
+}
+
+priv fn slt(a: uint.U256, b: uint.U256) -> bool {
+    if is_neg(a) != is_neg(b) { is_neg(a) } else { a.lt(b) }
+}
+
+priv fn byte_at(i: uint.U256, x: uint.U256) -> uint.U256 {
+    if i.ge(uint.U256.from_u64(32)) { return uint.U256.ZERO }
+    uint.U256.from_u64(x.shr((31 - i.low_u64()) * 8).low_u64() & 255)
+}
+
+priv fn shift(n: uint.U256) -> u64 { std.num.min(n.to_u64_saturating(), 256) }
+
+priv fn sar(n: uint.U256, x: uint.U256) -> uint.U256 {
+    let s = shift(n)
+    if !is_neg(x) { return x.shr(s) }
+    if s == 256 { return uint.U256.MAX }
+    x.shr(s).bit_or(uint.U256.MAX.shl(256 - s))
+}
+
+test "signed and modular edge cases" {
+    let min = uint.U256.ONE.shl(255)
+    assert sdiv(min, uint.U256.MAX) == min
+    assert sdiv(uint.U256.from_u64(7), uint.U256.from_u64(2).wrapping_neg()) == uint.U256.from_u64(3).wrapping_neg()
+    assert srem(uint.U256.from_u64(7).wrapping_neg(), uint.U256.from_u64(3)) == uint.U256.MAX
+    assert sdiv(min, uint.U256.ZERO).is_zero() && srem(min, uint.U256.ZERO).is_zero()
+    assert addmod(uint.U256.MAX, uint.U256.MAX, uint.U256.from_u64(12)) == uint.U256.from_u64(6)
+    assert mulmod(uint.U256.MAX, uint.U256.MAX, uint.U256.from_u64(12)) == uint.U256.from_u64(9)
+    assert signextend(uint.U256.ZERO, uint.U256.from_u64(0xff)) == uint.U256.MAX
+    assert signextend(uint.U256.ZERO, uint.U256.from_u64(0x17f)) == uint.U256.from_u64(0x7f)
+    assert sar(uint.U256.from_u64(300), min) == uint.U256.MAX && sar(uint.U256.from_u64(255), min) == uint.U256.MAX
+    assert slt(uint.U256.MAX, uint.U256.ZERO) && !slt(uint.U256.ZERO, uint.U256.MAX)
+    assert exp(uint.U256.from_u64(3), uint.U256.from_u64(5)) == uint.U256.from_u64(243) && exp(uint.U256.ZERO, uint.U256.ZERO).is_one()
+    assert byte_at(uint.U256.from_u64(31), uint.U256.from_u64(0xabcd)) == uint.U256.from_u64(0xcd)
+}

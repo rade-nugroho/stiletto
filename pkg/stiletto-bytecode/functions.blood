@@ -1,0 +1,60 @@
+namespace stiletto.bytecode
+
+/// A function found in a dispatcher.
+@derive(Copy)
+pub struct Entry {
+    pub selector: u32
+    pub pc: u64
+}
+
+priv struct Finder { found: Vec<Entry>, paths: Vec<Path>, whole: bool }
+
+impl Visitor for Finder {
+    fn visit(mut _v: Self, _p: Path, _op: u8) {}
+    fn matched(mut v: Self, selector: u32, entry: Path) -> bool {
+        // One selector may lead to several places, when a decoy comes first.
+        for e in v.found { if e.selector == selector && e.pc == entry.pc { return false } }
+        v.found.push(Entry { selector, pc: entry.pc })
+        v.paths.push(entry.clone())
+        false
+    }
+}
+
+/// Steps for one scan, all functions together. A few million a second are followed.
+priv const SCAN_STEPS: u64 = 4_000_000
+
+priv fn entry_path() -> Path { Path { pc: 0, stack: [], guarded: false, called: false, caller_in_memory: false } }
+
+priv fn find_functions(code: [u8], targets: Vec<bool>, mut budget: u64) -> Finder {
+    let f = Finder { found: [], paths: [], whole: true }
+    let whole = walk(code, targets, entry_path(), mut f, mut budget)
+    f.whole = whole
+    f
+}
+
+/// The functions the code's dispatcher compares the selector with, in the order it does.
+pub fn functions(code: [u8]) -> Vec<Entry> {
+    let budget = SCAN_STEPS
+    find_functions(code, jump_targets(code), mut budget).found
+}
+
+pub fn Entry.selector_bytes(e: Entry) -> [u8; 4] {
+    [(e.selector >> 24).to_u8(), (e.selector >> 16 & 255).to_u8(), (e.selector >> 8 & 255).to_u8(), (e.selector & 255).to_u8()]
+}
+
+/// Constants the code pushes, each once: thresholds and magic numbers worth trying as input.
+pub fn constants(code: [u8]) -> Vec<uint.U256> {
+    let out: Vec<uint.U256> = []
+    let seen: Map<stiletto.codec.B256, bool> = Map.new()
+    // Without the trailer, whose bytes read as constants too. Hiding some there only makes a fuzzer learn them itself.
+    let end = if metadata(code) is .Some(m) { m.start } else { code.len() }
+    for i in disassemble(code[0..end]) {
+        if i.arg.len() < 1 { continue }
+        let x = uint.U256.from_be_slice(i.arg) ?? uint.U256.ZERO
+        let key = stiletto.codec.B256.from_word(x)
+        if seen.contains(key) { continue }
+        seen.insert(key, true)
+        out.push(x)
+    }
+    out
+}

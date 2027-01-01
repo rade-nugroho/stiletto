@@ -1,0 +1,15 @@
+/// `stiletto.fork`: `StateAccess` over a remote node, read lazily and cached in SQLite, and a local JSON-RPC node on top.
+Package {
+    name: "stiletto-fork"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "stiletto-codec" }
+        Dep { name: "stiletto-crypto" }
+        Dep { name: "stiletto-evm" }
+        Dep { name: "uint", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

@@ -1,0 +1,64 @@
+namespace stiletto.codec.abi
+
+// Contract interfaces as compilers write them.
+
+/// A function of a JSON ABI.
+pub struct Method {
+    pub function: Function
+    pub payable: bool
+    /// `view` or `pure`.
+    pub read_only: bool
+}
+
+priv fn json_type(c: std.json.Cursor, depth: u64) -> Type fails { Error, std.json.Bad } {
+    if depth > MAX_DEPTH { fail Error.TooLarge }
+    let name = c.field("type")?.as_str()?
+    if !name.starts_with("tuple") { return Type.parse(name)? }
+    let t: Type = json_tuple(c.field("components")?, depth + 1)?
+    // What follows `tuple` is array suffixes, outermost last.
+    let p = Parser { src: name, at: 5 }
+    let wraps = depth
+    while take(mut p, '[') {
+        wraps += 1
+        if wraps > MAX_DEPTH { fail Error.TooLarge }
+        if take(mut p, ']') {
+            t = .List(Box.new(move t))
+            continue
+        }
+        let len = number(mut p)?
+        if !take(mut p, ']') || len == 0 { fail Error.BadType { at: p.at } }
+        t = .Array { of: Box.new(move t), len }
+    }
+    if p.at != name.len() { fail Error.BadType { at: p.at } }
+    t
+}
+
+priv fn json_tuple(c: std.json.Cursor, depth: u64) -> Type fails { Error, std.json.Bad } {
+    let items: Vec<Type> = []
+    let list = c
+    while list.next_elem()? is .Some(x) { items.push(json_type(x, depth)?) }
+    .Tuple(items)
+}
+
+/// The functions of a JSON ABI array.
+pub fn methods(abi: std.json.Cursor) -> Vec<Method> fails { Error, std.json.Bad } {
+    let out: Vec<Method> = []
+    let list = abi
+    while list.next_elem()? is .Some(x) {
+        if x.str_or("type", "function")? != "function" { continue }
+        let how = x.str_or("stateMutability", "nonpayable")?
+        let outputs: Type = if x.opt_field("outputs")? is .Some(o) { json_tuple(o, 0)? } else { .Tuple([]) }
+        out.push(Method {
+            function: Function { name: x.field("name")?.as_str()?, inputs: json_tuple(x.field("inputs")?, 0)?, outputs }
+            payable: how == "payable", read_only: how == "view" || how == "pure"
+        })
+    }
+    out
+}
+
+test "a JSON ABI with nested tuples" {
+    let json = r#"[{"type":"constructor","inputs":[]},{"type":"function","name":"swap","stateMutability":"payable","inputs":[{"name":"p","type":"tuple[2][]","components":[{"type":"address","name":"a"},{"type":"tuple","name":"b","components":[{"type":"uint8","name":"c"}]}]}],"outputs":[{"type":"bool","name":""}]}]"#
+    let m = methods(std.json.Cursor.new(json))?
+    assert m.len() == 1 && m[0].payable && !m[0].read_only
+    assert m[0].function.signature() == "swap((address,(uint8))[2][])" && m[0].function.outputs.name() == "(bool)"
+}

@@ -1,0 +1,53 @@
+namespace stiletto.crypto
+
+// Addresses and signatures as Ethereum accounts use them.
+
+/// Who signed a transaction, with EIP-2's low-s rule.
+pub fn sender(tx: stiletto.codec.Transaction) -> Option<stiletto.codec.Address> {
+    if is_high_s(tx.s) { return .None }
+    recover_address(stiletto.codec.rlp.signing_hash(tx), Signature { r: tx.r, s: tx.s, y_parity: tx.y_parity })
+}
+
+/// Fills in the signature of `secret`'s account.
+pub fn sign_transaction(mut tx: stiletto.codec.Transaction, secret: uint.U256) fails { KeyError } {
+    let sig = sign(stiletto.codec.rlp.signing_hash(tx), secret)?
+    tx.r = sig.r
+    tx.s = sig.s
+    tx.y_parity = sig.y_parity
+}
+
+/// Who made a 65-byte `r || s || v` signature over `hash`; `v` may be 0, 1, 27 or 28.
+pub fn recover_signature(hash: stiletto.codec.B256, sig: [u8]) -> Option<stiletto.codec.Address> {
+    if sig.len() != 65 { return .None }
+    let v = sig[64]
+    let y_parity = if v >= 27 { v - 27 } else { v }
+    let r = uint.U256.from_be_slice(sig[0..32]) ?? uint.U256.ZERO
+    let s = uint.U256.from_be_slice(sig[32..64]) ?? uint.U256.ZERO
+    recover_address(hash, Signature { r, s, y_parity })
+}
+
+/// The `r || s || v` form wallets return, `v` being 27 or 28.
+pub fn Signature.to_bytes(sig: Signature) -> Vec<u8> {
+    let out: Vec<u8> = sig.r.to_be_bytes().to_vec()
+    out.push_bytes(sig.s.to_be_bytes())
+    out.push(27 + sig.y_parity)
+    out
+}
+
+/// Address of a contract created by `sender`'s transaction or CREATE with this nonce.
+pub fn create_address(sender: stiletto.codec.Address, nonce: u64) -> stiletto.codec.Address {
+    let b: Vec<u8> = []
+    stiletto.codec.rlp.put_bytes(mut b, sender.bytes)
+    stiletto.codec.rlp.put_u64(mut b, nonce)
+    stiletto.codec.rlp.wrap_list(mut b, 0)
+    stiletto.codec.Address.from_slice(stiletto.codec.keccak(b).bytes)
+}
+
+/// Address of a CREATE2 contract.
+pub fn create2_address(sender: stiletto.codec.Address, salt: uint.U256, init_hash: stiletto.codec.B256) -> stiletto.codec.Address {
+    let b: Vec<u8> = [0xff]
+    b.push_bytes(sender.bytes)
+    b.push_bytes(salt.to_be_bytes())
+    b.push_bytes(init_hash.bytes)
+    stiletto.codec.Address.from_slice(stiletto.codec.keccak(b).bytes)
+}

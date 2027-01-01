@@ -1,0 +1,136 @@
+namespace stiletto.codec.rlp
+
+/// Why bytes are not canonical RLP of the expected shape.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Truncated
+    NonCanonical
+    ExpectedList
+    ExpectedBytes
+    WrongLength
+    TrailingBytes
+    TooLarge
+    UnknownType
+}
+
+/// A cursor over the items of one RLP list, or over a top-level sequence.
+@derive(Copy)
+pub struct Reader { src: [u8], at: u64 }
+
+@derive(Copy)
+priv struct Head { list: bool, start: u64, end: u64 }
+
+pub fn Reader.new(src: [u8]) -> Reader { Reader { src, at: 0 } }
+pub fn Reader.is_done(r: Reader) -> bool { r.at >= r.src.len() }
+
+/// Fails unless every item was read.
+pub fn Reader.finish(r: Reader) fails { Error } { if r.at != r.src.len() { fail .TrailingBytes } }
+
+priv fn head(src: [u8], at: u64) -> Head fails { Error } {
+    if at >= src.len() { fail .Truncated }
+    let b = src[at].to_u64()
+    if b < 0x80 { return Head { list: false, start: at, end: at + 1 } }
+    let list = b >= 0xc0
+    let short: u64 = if list { b - 0xc0 } else { b - 0x80 }
+    let start: u64 = at + 1
+    let len = short
+    if short > 55 {
+        let width = short - 55
+        if src.len() - start < width { fail .Truncated }
+        if src[start] == 0 { fail .NonCanonical }
+        len = 0
+        for i in 0..width { len = len << 8 | src[start + i].to_u64() }
+        if len <= 55 { fail .NonCanonical }
+        start += width
+    }
+    if src.len() - start < len { fail .Truncated }
+    if !list && len == 1 && short == 1 && src[start] < 0x80 { fail .NonCanonical }
+    Head { list, start, end: start + len }
+}
+
+pub fn Reader.is_list(r: Reader) -> bool fails { Error } { head(r.src, r.at)?.list }
+
+pub fn Reader.bytes(mut r: Reader) -> [u8] fails { Error } {
+    let h = head(r.src, r.at)?
+    if h.list { fail .ExpectedBytes }
+    r.at = h.end
+    r.src[h.start..h.end]
+}
+
+pub fn Reader.list(mut r: Reader) -> Reader fails { Error } {
+    let h = head(r.src, r.at)?
+    if !h.list { fail .ExpectedList }
+    r.at = h.end
+    Reader { src: r.src[h.start..h.end], at: 0 }
+}
+
+/// The next item with its header still attached.
+pub fn Reader.raw(mut r: Reader) -> [u8] fails { Error } {
+    let from = r.at
+    let h = head(r.src, from)?
+    r.at = h.end
+    r.src[from..h.end]
+}
+
+pub fn Reader.u256(mut r: Reader) -> uint.U256 fails { Error } {
+    let b = r.bytes()?
+    if b.len() > 32 { fail .TooLarge }
+    if b.len() > 0 && b[0] == 0 { fail .NonCanonical }
+    uint.U256.from_be_slice(b) ?? uint.U256.ZERO
+}
+
+pub fn Reader.u64(mut r: Reader) -> u64 fails { Error } {
+    let v = r.u256()?
+    v.to_u64_checked() catch { std.Overflow { .. } => fail .TooLarge }
+}
+
+pub fn Reader.b256(mut r: Reader) -> stiletto.codec.B256 fails { Error } {
+    let b = r.bytes()?
+    if b.len() != 32 { fail .WrongLength }
+    stiletto.codec.B256.from_slice(b)
+}
+
+pub fn Reader.address(mut r: Reader) -> stiletto.codec.Address fails { Error } {
+    let b = r.bytes()?
+    if b.len() != 20 { fail .WrongLength }
+    stiletto.codec.Address.from_slice(b)
+}
+
+/// Writes a string or list header for `len` payload bytes.
+priv fn header(base: u8, len: u64) -> ([u8; 9], u64) {
+    let out: [u8; 9] = [0; 9]
+    if len <= 55 {
+        out[0] = base + len.to_u8()
+        return (out, 1)
+    }
+    let width = (71 - len.leading_zeros()) / 8
+    out[0] = base + 55 + width.to_u8()
+    for i in 0..width { out[1 + i] = (len >> (8 * (width - 1 - i))).to_u8() }
+    (out, 1 + width)
+}
+
+pub fn put_bytes(mut out: Vec<u8>, b: [u8]) {
+    if b.len() == 1 && b[0] < 0x80 {
+        out.push(b[0])
+        return
+    }
+    let (h, n) = header(0x80, b.len())
+    out.push_bytes(h[0..n])
+    out.push_bytes(b)
+}
+
+pub fn put_u256(mut out: Vec<u8>, x: uint.U256) {
+    let b = x.to_be_bytes()
+    put_bytes(mut out, b[32 - x.byte_len()..32])
+}
+
+pub fn put_u64(mut out: Vec<u8>, x: u64) { put_u256(mut out, uint.U256.from_u64(x)) }
+
+/// Turns everything written since `from` into one list, in place.
+pub fn wrap_list(mut out: Vec<u8>, from: u64) {
+    let len = out.len() - from
+    let (h, n) = header(0xc0, len)
+    for _ in 0..n { out.push(0) }
+    out.copy_within(from + n, from, len)
+    for i in 0..n { out[from + i] = h[i] }
+}

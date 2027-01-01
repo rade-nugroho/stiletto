@@ -1,0 +1,29 @@
+namespace stiletto.crypto
+
+
+priv const P256_B: [u64; 4] = [0x3bce3c3e27d2604b, 0x651d06b0cc53b0f6, 0xb3ebbd55769886bc, 0x5ac635d8aa3a93e7]
+priv const P256_GX: [u64; 4] = [0xf4a13945d898c296, 0x77037d812deb33a0, 0xf8bce6e563a440f2, 0x6b17d1f2e12c4247]
+priv const P256_GY: [u64; 4] = [0xcbb6406837bf51f5, 0x2bce33576b315ece, 0x8ee7eb4a7c0f9e16, 0x4fe342e2fe1a7f9b]
+
+/// ECDSA over P-256 as EIP-7951 defines it: high s allowed, off-curve keys rejected.
+pub fn p256_verify(hash: uint.U256, r: uint.U256, s: uint.U256, qx: uint.U256, qy: uint.U256) -> bool {
+    let n = Fp4.modulus<P256N>()
+    if r.is_zero() || s.is_zero() || r.ge(n) || s.ge(n) { return false }
+    let .Some(x) = Fp4.from_word<P256P>(qx) else { return false }
+    let .Some(y) = Fp4.from_word<P256P>(qy) else { return false }
+    let a: Fp4<P256P> = neg(Fp4.from_word_reduced<P256P>(uint.U256.from_u64(3)))
+    let q = Affine<Fp4<P256P>> { x, y, inf: false }
+    if !on_curve(q, a, Fp4.from_word_reduced(uint.U256.from_limbs(P256_B))) { return false }
+    let g = Point<Fp4<P256P>> {
+        x: Fp4.from_word_reduced(uint.U256.from_limbs(P256_GX))
+        y: Fp4.from_word_reduced(uint.U256.from_limbs(P256_GY))
+        z: Field.one()
+    }
+    let w: Fp4<P256N> = Field.inv(Fp4.from_word_reduced<P256N>(s))
+    let u1: Fp4<P256N> = Field.mul(Fp4.from_word_reduced<P256N>(hash), w)
+    let u2: Fp4<P256N> = Field.mul(Fp4.from_word_reduced<P256N>(r), w)
+    let p = mul_pair(g, u1.to_word().to_limbs(), q.to_point(), u2.to_word().to_limbs(), a)
+    if p.is_infinity() { return false }
+    let px = p.to_affine().x.to_word()
+    if px.ge(n) { px.wrapping_sub(n) == r } else { px == r }
+}

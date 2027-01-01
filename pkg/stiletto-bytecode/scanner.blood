@@ -1,0 +1,222 @@
+namespace stiletto.bytecode
+
+@derive(Copy, Eq, Ord, Show)
+pub enum Severity { Info, Low, Medium, High }
+
+pub fn Severity.name(s: Severity) -> str {
+    match s {
+        .Info => "info"
+        .Low => "low"
+        .Medium => "medium"
+        .High => "high"
+    }
+}
+
+/// Something a reviewer should look at, and where. Found in bytecode alone, so each is a lead and not a proof.
+pub struct Finding {
+    pub kind: str
+    pub severity: Severity
+    pub pc: u64
+    /// The function it is reached through; `None` for the fallback and for the code as a whole.
+    pub selector: Option<u32>
+    pub note: str
+}
+
+/// What one function can do, along any path.
+@derive(Copy)
+pub struct Traits {
+    pub selector: u32
+    pub pc: u64
+    pub writes: bool
+    pub calls: bool
+    pub delegates: bool
+    pub destroys: bool
+    /// Every use of these that was found comes after a test of the caller.
+    pub guarded: bool
+}
+
+pub struct Report {
+    pub size: u64
+    pub solc: Option<str>
+    pub proxy: Option<str>
+    pub functions: Vec<Traits>
+    /// Worst first.
+    pub findings: Vec<Finding>
+    /// The code has more paths than were followed, so something may be missing.
+    pub partial: bool
+}
+
+priv struct Scan {
+    selector: Option<u32>
+    findings: Vec<Finding>
+    traits: Traits
+    /// Calls whose success flag was popped, and those where it decided a jump on any path.
+    dropped: Vec<u32>
+    tested: Vec<u32>
+}
+
+priv fn new_scan(selector: Option<u32>, traits: Traits) -> Scan { Scan { selector, findings: [], traits, dropped: [], tested: [] } }
+
+/// A flag is usually duplicated before it is tested, so a POP alone means nothing.
+priv fn report_dropped(mut s: Scan) {
+    for at in s.dropped.clone() {
+        if !s.tested.contains(at) { add(mut s, "unchecked-call", .Medium, at.to_u64(), "the success flag of this call is never tested") }
+    }
+}
+
+priv fn add(mut s: Scan, kind: str, severity: Severity, pc: u64, note: str) {
+    for f in s.findings { if f.pc == pc && f.kind == kind { return } }
+    s.findings.push(Finding { kind: kind.clone(), severity, pc, selector: s.selector, note: note.clone() })
+}
+
+impl Visitor for Scan {
+    // The selector may be looked at again inside its function. Other functions have walks of their own.
+    fn matched(mut v: Self, selector: u32, _entry: Path) -> bool { v.selector == .Some(selector) }
+    fn visit(mut v: Self, p: Path, op: u8) {
+        let sensitive = op == 0x55 || op == 0xf1 || op == 0xf2 || op == 0xf4 || op == 0xff || op == 0xf0 || op == 0xf5
+        if sensitive && !p.guarded { v.traits.guarded = false }
+        match op {
+            0xff => {
+                v.traits.destroys = true
+                if !p.guarded { add(mut v, "unprotected-selfdestruct", .High, p.pc, "SELFDESTRUCT is reached without a test of the caller") }
+            }
+            0xf4 | 0xf2 => {
+                v.traits.delegates = true
+                let target = peek(p, 1)
+                if target is .Input {
+                    add(mut v, "controlled-delegatecall", if p.guarded { .Medium } else { .High }, p.pc, "${op_name(op)} to an address taken from the call data")
+                } else if target is .Stored {
+                    add(mut v, "stored-delegatecall", .Info, p.pc, "${op_name(op)} to an address kept in storage: who can change it?")
+                }
+            }
+            0xf1 => {
+                v.traits.calls = true
+                if peek(p, 1) is .Input && !p.guarded {
+                    add(mut v, "controlled-call", .Medium, p.pc, "CALL to an address taken from the call data, without a test of the caller")
+                }
+            }
+            0x55 => {
+                v.traits.writes = true
+                if peek(p, 0) is .Input && !p.guarded { add(mut v, "controlled-storage-slot", .High, p.pc, "SSTORE to a slot taken straight from the call data") }
+                if p.called { add(mut v, "write-after-call", .Medium, p.pc, "SSTORE after an external call: reentrancy, unless a lock is held") }
+            }
+            // A new contract is a change, and raises the nonce.
+            0x5d | 0xf0 | 0xf5 => v.traits.writes = true
+            0x50 => if peek(p, 0) is .Success(at) && !v.dropped.contains(at) { v.dropped.push(at) }
+            0x57 => {
+                if peek(p, 1) is .Success(at) && !v.tested.contains(at) { v.tested.push(at) }
+                if peek(p, 1) is .OriginTest { add(mut v, "tx-origin", .Medium, p.pc, "a decision depends on tx.origin") }
+                if peek(p, 1) is .Chance { add(mut v, "weak-randomness", .Medium, p.pc, "a decision depends on a block value its proposer can influence") }
+            }
+            0x06 => if peek(p, 0) is .Chance || peek(p, 1) is .Chance {
+                add(mut v, "weak-randomness", .Medium, p.pc, "MOD of a block value its proposer can influence")
+            }
+            _ => {}
+        }
+    }
+}
+
+/// keccak256("eip1967.proxy.implementation") - 1, and the beacon and older OpenZeppelin slots.
+priv const PROXY_SLOTS: [(str, str); 4] = [
+    ("0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc", "EIP-1967")
+    ("0xa3f0ad74e5423aebfd80d3ef4346578335a9a72aeaee59ff6cb3582b35133d50", "EIP-1967 beacon")
+    ("0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3", "ZeppelinOS")
+    ("0xc5f16f0fcc639fa48a6947836d9850f504798523bf8c9a3a87d5876cf622bcf7", "EIP-1822")
+]
+
+/// Which kind of proxy the code is, and its target when the code itself holds it.
+priv fn proxy_kind(code: [u8]) -> Option<str> {
+    if code.len() == 23 && code[0] == 0xef && code[1] == 1 { return .Some("EIP-7702 delegation to ${stiletto.codec.to_hex(code[3..23])}") }
+    if code.len() == 45 && std.bytes.find(code, 0, 10, b"\x36\x3d\x3d\x37\x3d\x3d\x3d\x36\x3d\x73") == 0 {
+        return .Some("EIP-1167 clone of ${stiletto.codec.to_hex(code[10..30])}")
+    }
+    let delegates = false
+    let name: Option<str> = .None
+    for i in disassemble(code) {
+        if i.op == 0xf4 { delegates = true }
+        if i.op == 0x7f {
+            let hex = stiletto.codec.to_hex(i.arg)
+            for s in PROXY_SLOTS { if s.0 == hex { name = .Some(s.1.clone()) } }
+        }
+    }
+    if delegates { name } else { .None }
+}
+
+/// Reads deployed (runtime) code.
+pub fn scan(code: [u8]) -> Report {
+    let meta = metadata(code)
+    // All of it, whatever the trailer claims: code can lie in what looks like metadata, and run.
+    let body = code
+    let targets = jump_targets(body)
+    let budget = SCAN_STEPS
+    let found = find_functions(body, targets, mut budget)
+    let findings: Vec<Finding> = []
+    let list: Vec<Traits> = []
+    let whole = found.whole
+    for i in 0..found.found.len() {
+        let e = found.found[i]
+        let s = new_scan(.Some(e.selector), fresh(e.selector, e.pc))
+        if !walk(body, targets, found.paths[i].clone(), mut s, mut budget) { whole = false }
+        report_dropped(mut s)
+        list.push(s.traits)
+        for f in s.findings { merge(mut findings, f) }
+    }
+    // The dispatcher itself and what it falls through to.
+    let rest = new_scan(.None, fresh(0, 0))
+    if !walk(body, targets, entry_path(), mut rest, mut budget) { whole = false }
+    report_dropped(mut rest)
+    for f in rest.findings { merge(mut findings, f) }
+    let solc = if meta is .Some(m) { m.solc.clone() } else { Option<str>.None }
+    if solc is .Some(v) && v.starts_with("0.") && (std.num.parse_u64(v[2..v.find_from(".", 2) ?? v.len()]) ?? 8) < 8 {
+        findings.push(Finding { kind: "unchecked-arithmetic", severity: .Low, pc: 0, selector: .None, note: "solc $v does not check arithmetic for overflow" })
+    }
+    findings.sort_by { a, b => if a.severity == b.severity { a.pc.cmp(b.pc) } else { b.severity.cmp(a.severity) } }
+    Report { size: code.len(), solc, proxy: proxy_kind(body), functions: list, findings, partial: !whole }
+}
+
+priv fn fresh(selector: u32, pc: u64) -> Traits {
+    Traits { selector, pc, writes: false, calls: false, delegates: false, destroys: false, guarded: true }
+}
+
+/// Shared helpers are reached through many functions; the first is named.
+priv fn merge(mut all: Vec<Finding>, f: Finding) {
+    for x in all { if x.pc == f.pc && x.kind == f.kind { return } }
+    all.push(f.clone())
+}
+
+/// Whether the function changes nothing, as far as every path followed shows.
+pub fn Traits.is_view(t: Traits) -> bool { !t.writes && !t.calls && !t.delegates && !t.destroys }
+
+pub fn Report.write(r: Report, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("size", r.size)
+    if r.partial { w.field_bool("partial", true) }
+    if r.solc is .Some(v) { w.field_str("solc", v) }
+    if r.proxy is .Some(v) { w.field_str("proxy", v) }
+    w.key("functions")
+    w.begin_array()
+    for f in r.functions {
+        w.begin_object()
+        w.field_str("selector", selector_hex(f.selector))
+        w.field_u64("pc", f.pc)
+        w.field_bool("view", f.is_view())
+        if !f.is_view() { w.field_bool("guarded", f.guarded) }
+        w.end_object()
+    }
+    w.end_array()
+    w.key("findings")
+    w.begin_array()
+    for f in r.findings {
+        w.begin_object()
+        w.field_str("kind", f.kind)
+        w.field_str("severity", f.severity.name())
+        w.field_u64("pc", f.pc)
+        if f.selector is .Some(s) { w.field_str("selector", selector_hex(s)) }
+        w.field_str("note", f.note)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+pub fn selector_hex(s: u32) -> str { stiletto.codec.to_hex(Entry { selector: s, pc: 0 }.selector_bytes()) }

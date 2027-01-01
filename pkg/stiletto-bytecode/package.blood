@@ -1,0 +1,7 @@
+/// `stiletto.bytecode`: disassembler, function selectors and risk scanner for deployed code.
+Package {
+    name: "stiletto-bytecode"
+    src: "."
+    caps: []
+    deps: [Dep { name: "stiletto-codec" }, Dep { name: "uint", source: .Blood }]
+}

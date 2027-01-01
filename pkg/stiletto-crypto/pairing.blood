@@ -1,0 +1,285 @@
+namespace stiletto.crypto
+
+/// What distinguishes one pairing-friendly curve from the other. Both use Fp2 = Fp[u]/(u^2 + 1) and
+/// Fp12 = Fp2[w]/(w^6 - xi); `final_check` finishes the exponentiation the curve's own fast way.
+pub trait PairingField {
+    /// Multiplies by the sextic non-residue xi.
+    fn mul_xi(a: Fp2<Self>) -> Fp2<Self>
+    /// `xi^(i (p - 1) / 6)`
+    fn frobenius(i: u64) -> Fp2<Self>
+    /// Whether the twist is y^2 = x^3 + b / xi (BN254) rather than y^2 = x^3 + b xi (BLS12-381).
+    fn d_twist() -> bool
+    /// Bits of the Miller loop count, little-endian limbs.
+    fn loop_count() -> [u64; 2]
+}
+
+/// Coefficients of w^0 .. w^5.
+@derive(Copy)
+pub struct Fp12<F> { c: [Fp2<F>; 6] }
+
+pub fn Fp12.one<F: Field + Copy>() -> Fp12<F> {
+    let c: [Fp2<F>; 6] = [Field.zero(); 6]
+    c[0] = Field.one()
+    Fp12<F> { c }
+}
+
+pub fn Fp12.is_one<F: Field + Copy>(x: Fp12<F>) -> bool {
+    for i in 1..6 { if !Field.is_zero(x.c[i]) { return false } }
+    same(x.c[0], Field.one())
+}
+
+/// Product in Fp6 = Fp2[v]/(v^3 - xi), Karatsuba style.
+priv fn mul6<F: Field + PairingField + Copy>(a: [Fp2<F>; 3], b: [Fp2<F>; 3]) -> [Fp2<F>; 3] {
+    let v0 = Field.mul(a[0], b[0])
+    let v1 = Field.mul(a[1], b[1])
+    let v2 = Field.mul(a[2], b[2])
+    let t12 = Field.sub(Field.sub(Field.mul(Field.add(a[1], a[2]), Field.add(b[1], b[2])), v1), v2)
+    let t01 = Field.sub(Field.sub(Field.mul(Field.add(a[0], a[1]), Field.add(b[0], b[1])), v0), v1)
+    let t02 = Field.sub(Field.sub(Field.mul(Field.add(a[0], a[2]), Field.add(b[0], b[2])), v0), v2)
+    [
+        Field.add(v0, PairingField.mul_xi(t12)),
+        Field.add(t01, PairingField.mul_xi(v2)),
+        Field.add(t02, v1),
+    ]
+}
+
+priv fn add6<F: Field + Copy>(a: [Fp2<F>; 3], b: [Fp2<F>; 3]) -> [Fp2<F>; 3] {
+    [Field.add(a[0], b[0]), Field.add(a[1], b[1]), Field.add(a[2], b[2])]
+}
+
+priv fn sub6<F: Field + Copy>(a: [Fp2<F>; 3], b: [Fp2<F>; 3]) -> [Fp2<F>; 3] {
+    [Field.sub(a[0], b[0]), Field.sub(a[1], b[1]), Field.sub(a[2], b[2])]
+}
+
+/// Multiplication by v.
+priv fn mul_v<F: Field + PairingField + Copy>(a: [Fp2<F>; 3]) -> [Fp2<F>; 3] { [PairingField.mul_xi(a[2]), a[0], a[1]] }
+
+priv fn even<F: Field + Copy>(x: Fp12<F>) -> [Fp2<F>; 3] { [x.c[0], x.c[2], x.c[4]] }
+priv fn odd<F: Field + Copy>(x: Fp12<F>) -> [Fp2<F>; 3] { [x.c[1], x.c[3], x.c[5]] }
+priv fn join<F: Field + Copy>(e: [Fp2<F>; 3], o: [Fp2<F>; 3]) -> Fp12<F> {
+    Fp12<F> { c: [e[0], o[0], e[1], o[1], e[2], o[2]] }
+}
+
+pub fn Fp12.mul<F: Field + PairingField + Copy>(x: Fp12<F>, y: Fp12<F>) -> Fp12<F> {
+    let xe = even(x)
+    let xo = odd(x)
+    let ye = even(y)
+    let yo = odd(y)
+    let ee = mul6(xe, ye)
+    let oo = mul6(xo, yo)
+    let cross = sub6(sub6(mul6(add6(xe, xo), add6(ye, yo)), ee), oo)
+    join(add6(ee, mul_v(oo)), cross)
+}
+
+pub fn Fp12.sqr<F: Field + PairingField + Copy>(x: Fp12<F>) -> Fp12<F> {
+    let e = even(x)
+    let o = odd(x)
+    let eo = mul6(e, o)
+    let t = mul6(add6(e, o), add6(e, mul_v(o)))
+    join(sub6(sub6(t, eo), mul_v(eo)), add6(eo, eo))
+}
+
+/// The p^6 Frobenius, which inverts elements of the cyclotomic subgroup.
+pub fn Fp12.conj<F: Field + Copy>(x: Fp12<F>) -> Fp12<F> {
+    Fp12<F> { c: [x.c[0], neg(x.c[1]), x.c[2], neg(x.c[3]), x.c[4], neg(x.c[5])] }
+}
+
+pub fn Fp12.frob<F: Field + PairingField + Copy>(x: Fp12<F>) -> Fp12<F> {
+    let c = x.c
+    for i in 0..6 { c[i] = Field.mul(c[i].conj(), PairingField.frobenius<F>(i)) }
+    Fp12<F> { c }
+}
+
+priv fn inv6<F: Field + PairingField + Copy>(a: [Fp2<F>; 3]) -> [Fp2<F>; 3] {
+    let t0 = Field.sub(sqr(a[0]), PairingField.mul_xi(Field.mul(a[1], a[2])))
+    let t1 = Field.sub(PairingField.mul_xi(sqr(a[2])), Field.mul(a[0], a[1]))
+    let t2 = Field.sub(sqr(a[1]), Field.mul(a[0], a[2]))
+    let n = Field.add(
+        Field.mul(a[0], t0),
+        PairingField.mul_xi(Field.add(Field.mul(a[2], t1), Field.mul(a[1], t2))),
+    )
+    let k = Field.inv(n)
+    [Field.mul(t0, k), Field.mul(t1, k), Field.mul(t2, k)]
+}
+
+pub fn Fp12.inv<F: Field + PairingField + Copy>(x: Fp12<F>) -> Fp12<F> {
+    let e = even(x)
+    let o = odd(x)
+    let k = inv6(sub6(mul6(e, e), mul_v(mul6(o, o))))
+    let z: [Fp2<F>; 3] = [Field.zero(); 3]
+    join(mul6(e, k), sub6(z, mul6(o, k)))
+}
+
+/// `x^e` for a cyclotomic-subgroup element.
+priv fn pow12<F: Field + PairingField + Copy>(x: Fp12<F>, e: u64) -> Fp12<F> {
+    let r = x.clone()
+    for i in e.leading_zeros() + 1..64 {
+        r = r.sqr()
+        if e >> (63 - i) & 1 == 1 { r = r.mul(x) }
+    }
+    r
+}
+
+/// The line through two twist points, scaled by factors the final exponentiation kills, evaluated at `p`.
+priv fn line<F: Field + PairingField + Copy>(yp: Fp2<F>, xp: Fp2<F>, k: Fp2<F>) -> Fp12<F> {
+    let c: [Fp2<F>; 6] = [Field.zero(); 6]
+    if PairingField.d_twist<F>() {
+        c[0] = yp
+        c[1] = xp
+        c[3] = k
+    } else {
+        c[0] = k
+        c[2] = xp
+        c[3] = yp
+    }
+    Fp12<F> { c }
+}
+
+/// Tangent at `t`; leaves `t` doubled.
+priv fn tangent<F: Field + PairingField + Copy>(mut t: Point<Fp2<F>>, p: Affine<F>) -> Fp12<F> {
+    let zz = sqr(t.z)
+    let xx = sqr(t.x)
+    let xx3 = Field.add(dbl(xx), xx)
+    let k = Field.sub(Field.mul(xx3, t.x), dbl(sqr(t.y)))
+    let xp = neg(Field.mul(xx3, zz).scale(p.x))
+    t = t.double(Field.zero())
+    line(Field.mul(t.z, zz).scale(p.y), xp, k)
+}
+
+/// Chord through `t` and `q`; leaves `t + q` in `t`.
+priv fn chord<F: Field + PairingField + Copy>(mut t: Point<Fp2<F>>, q: Affine<Fp2<F>>, p: Affine<F>) -> Fp12<F> {
+    let zz = sqr(t.z)
+    let r = Field.sub(Field.mul(q.y, Field.mul(zz, t.z)), t.y)
+    let h = Field.sub(Field.mul(q.x, zz), t.x)
+    let z3 = Field.mul(t.z, h)
+    t = t.add(q.to_point(), Field.zero())
+    line(z3.scale(p.y), neg(r.scale(p.x)), Field.sub(Field.mul(r, q.x), Field.mul(q.y, z3)))
+}
+
+/// A pairing input with both points finite.
+@derive(Copy)
+pub struct Pair<F> { p: Affine<F>, q: Affine<Fp2<F>> }
+
+/// Product of Miller loops over `pairs`, sharing the squarings.
+pub fn miller<F: Field + PairingField + Copy>(pairs: Vec<Pair<F>>) -> Fp12<F> {
+    let f: Fp12<F> = Fp12.one()
+    let ts: Vec<Point<Fp2<F>>> = []
+    for pr in pairs { ts.push(pr.q.to_point()) }
+    let n = PairingField.loop_count<F>()
+    let top: u64 = if n[1] != 0 { 127 - n[1].leading_zeros() } else { 63 - n[0].leading_zeros() }
+    for i in 1..top + 1 {
+        let b = top - i
+        f = f.sqr()
+        for j in 0..pairs.len() { f = f.mul(tangent(mut ts[j], pairs[j].p)) }
+        if n[b / 64] >> (b % 64) & 1 == 1 {
+            for j in 0..pairs.len() { f = f.mul(chord(mut ts[j], pairs[j].q, pairs[j].p)) }
+        }
+    }
+    if PairingField.d_twist<F>() {
+        // BN254 adds the lines through pi(Q) and -pi^2(Q).
+        for j in 0..pairs.len() {
+            let q1 = twist_frobenius(pairs[j].q)
+            let q2 = twist_frobenius(q1).neg()
+            f = f.mul(chord(mut ts[j], q1, pairs[j].p))
+            f = f.mul(chord(mut ts[j], q2, pairs[j].p))
+        }
+    }
+    f
+}
+
+priv fn twist_frobenius<F: Field + PairingField + Copy>(q: Affine<Fp2<F>>) -> Affine<Fp2<F>> {
+    Affine<Fp2<F>> {
+        x: Field.mul(q.x.conj(), PairingField.frobenius<F>(2))
+        y: Field.mul(q.y.conj(), PairingField.frobenius<F>(3))
+        inf: q.inf
+    }
+}
+
+/// `f^((p^6 - 1)(p^2 + 1))`
+priv fn easy_part<F: Field + PairingField + Copy>(f: Fp12<F>) -> Fp12<F> {
+    let g = f.conj().mul(f.inv())
+    g.frob().frob().mul(g)
+}
+
+/// `xi^(i (p - 1) / 6)` for BN254, in Montgomery form.
+priv const BN_FROB: [[[u64; 4]; 2]; 6] = [
+    [[0xd35d438dc58f0d9d, 0xa78eb28f5c70b3d, 0x666ea36f7879462c, 0xe0a77c19a07df2f], [0x0, 0x0, 0x0, 0x0]],
+    [[0xaf9ba69633144907, 0xca6b1d7387afb78a, 0x11bded5ef08a2087, 0x2f34d751a1f3a7c], [0xa222ae234c492d72, 0xd00f02a4565de15b, 0xdc2ff3a253dfc926, 0x10a75716b3899551]],
+    [[0xb5773b104563ab30, 0x347f91c8a9aa6454, 0x7a007127242e0991, 0x1956bcd8118214ec], [0x6e849f1ea0aa4757, 0xaa1c7b6d89f89141, 0xb6e713cdfae0ca3a, 0x26694fbb4e82ebc3]],
+    [[0xe4bbdd0c2936b629, 0xbb30f162e133bacb, 0x31a9d1b6f9645366, 0x253570bea500f8dd], [0xa1d77ce45ffe77c7, 0x7affd117826d1db, 0x6d16bd27bb7edc6b, 0x2c87200285defecc]],
+    [[0x7361d77f843abe92, 0xa5bb2bd3273411fb, 0x9c941f314b3e2399, 0x15df9cddbb9fd3ec], [0x5dddfd154bd8c949, 0x62cb29a5a4445b60, 0x37bc870a0c7dd2b9, 0x24830a9d3171f0fd]],
+    [[0xc970692f41690fe7, 0xe240342127694b0b, 0x32bee66b83c459e8, 0x12aabced0ab08841], [0xd485d2340aebfa9, 0x5193418ab2fcc57, 0xd3b0a40b8a4910f5, 0x2f21ebb535d2925a]],
+]
+
+/// `xi^(i (p - 1) / 6)` for BLS12-381, in Montgomery form.
+priv const BLS_FROB: [[[u64; 6]; 2]; 6] = [
+    [[0x760900000002fffd, 0xebf4000bc40c0002, 0x5f48985753c758ba, 0x77ce585370525745, 0x5c071a97a256ec6d, 0x15f65ec3fa80e493], [0x0, 0x0, 0x0, 0x0, 0x0, 0x0]],
+    [[0x7089552b319d465, 0xc6695f92b50a8313, 0x97e83cccd117228f, 0xa35baecab2dc29ee, 0x1ce393ea5daace4d, 0x8f2220fb0fb66eb], [0xb2f66aad4ce5d646, 0x5842a06bfc497cec, 0xcf4895d42599d394, 0xc11b9cba40a8e8d0, 0x2e3813cbe5a0de89, 0x110eefda88847faf]],
+    [[0x0, 0x0, 0x0, 0x0, 0x0, 0x0], [0xcd03c9e48671f071, 0x5dab22461fcda5d2, 0x587042afd3851b95, 0x8eb60ebe01bacb9e, 0x3f97d6e83d050d2, 0x18f0206554638741]],
+    [[0x7bcfa7a25aa30fda, 0xdc17dec12a927e7c, 0x2f088dd86b4ebef1, 0xd1ca2087da74d4a7, 0x2da2596696cebc1d, 0xe2b7eedbbfd87d2], [0x7bcfa7a25aa30fda, 0xdc17dec12a927e7c, 0x2f088dd86b4ebef1, 0xd1ca2087da74d4a7, 0x2da2596696cebc1d, 0xe2b7eedbbfd87d2]],
+    [[0x890dc9e4867545c3, 0x2af322533285a5d5, 0x50880866309b7e2c, 0xa20d1b8c7e881024, 0x14e4f04fe2db9068, 0x14e56d3f1564853a], [0x0, 0x0, 0x0, 0x0, 0x0, 0x0]],
+    [[0x82d83cf50dbce43f, 0xa2813e53df9d018f, 0xc6f0caa53c65e181, 0x7525cf528d50fe95, 0x4a85ed50f4798a6b, 0x171da0fd6cf8eebd], [0x3726c30af242c66c, 0x7c2ac1aad1b6fe70, 0xa04007fbba4b14a2, 0xef517c3266341429, 0x95ba654ed2226b, 0x2e370eccc86f7dd]],
+]
+
+impl PairingField for Fp4<BnP> {
+    // xi = 9 + u
+    fn mul_xi(a: Fp2<Self>) -> Fp2<Self> {
+        let e = dbl(dbl(dbl(a)))
+        Fp2<Fp4<BnP>> {
+            a: Field.sub(Field.add(e.a, a.a), a.b)
+            b: Field.add(Field.add(e.b, a.b), a.a)
+        }
+    }
+    fn frobenius(i: u64) -> Fp2<Self> { Fp2<Fp4<BnP>> { a: Fp4<BnP> { v: BN_FROB[i][0] }, b: Fp4<BnP> { v: BN_FROB[i][1] } } }
+    fn d_twist() -> bool { true }
+    // 6x + 2
+    fn loop_count() -> [u64; 2] { [0x9d797039be763ba8, 1] }
+}
+
+impl PairingField for Fp6L<BlsP> {
+    // xi = 1 + u
+    fn mul_xi(a: Fp2<Self>) -> Fp2<Self> { Fp2<Fp6L<BlsP>> { a: Field.sub(a.a, a.b), b: Field.add(a.a, a.b) } }
+    fn frobenius(i: u64) -> Fp2<Self> { Fp2<Fp6L<BlsP>> { a: Fp6L<BlsP> { v: BLS_FROB[i][0] }, b: Fp6L<BlsP> { v: BLS_FROB[i][1] } } }
+    fn d_twist() -> bool { false }
+    // |x|
+    fn loop_count() -> [u64; 2] { [BLS_X, 0] }
+}
+
+priv const BN_X: u64 = 4965661367192848881
+/// The BLS12-381 parameter is `-BLS_X`.
+priv const BLS_X: u64 = 0xd201000000010000
+
+/// Whether the BN254 pairings of `pairs` multiply to one.
+pub fn bn_pairing_is_one(pairs: Vec<Pair<Fp4<BnP>>>) -> bool {
+    let f = easy_part(miller(pairs))
+    // Scott et al., "On the final exponentiation for calculating pairings on ordinary elliptic curves".
+    let fx = pow12(f, BN_X)
+    let fx2 = pow12(fx, BN_X)
+    let fx3 = pow12(fx2, BN_X)
+    let y0 = f.frob().mul(f.frob().frob()).mul(f.frob().frob().frob())
+    let y1 = f.conj()
+    let y2 = fx2.frob().frob()
+    let y3 = fx.frob().conj()
+    let y4 = fx.mul(fx2.frob()).conj()
+    let y5 = fx2.conj()
+    let y6 = fx3.mul(fx3.frob()).conj()
+    let t0 = y6.sqr().mul(y4).mul(y5)
+    let t1 = y3.mul(y5).mul(t0)
+    t0 = t0.mul(y2)
+    t1 = t1.sqr().mul(t0).sqr()
+    t0 = t1.mul(y1)
+    t1 = t1.mul(y0)
+    t0.sqr().mul(t1).is_one()
+}
+
+/// Whether the BLS12-381 pairings of `pairs` multiply to one.
+pub fn bls_pairing_is_one(pairs: Vec<Pair<Fp6L<BlsP>>>) -> bool {
+    // The loop ran over |x|, so this is the inverse of the usual value; being one is unaffected.
+    let f = easy_part(miller(pairs))
+    // Three times the hard part is (x - 1)^2 (x + p)(x^2 + p^2 - 1) + 3, and 3 does not divide the order.
+    let a = pow12(f, BLS_X).mul(f).conj()
+    let b = pow12(a, BLS_X).mul(a).conj()
+    let c = pow12(b, BLS_X).conj().mul(b.frob())
+    let d = pow12(pow12(c, BLS_X), BLS_X).mul(c.frob().frob()).mul(c.conj())
+    d.mul(f.sqr()).mul(f).is_one()
+}

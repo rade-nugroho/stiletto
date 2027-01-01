@@ -1,0 +1,431 @@
+namespace stiletto.evm
+
+// Accounts and slots read so far, their pending changes, and the undo log. Every change can be taken back, across
+// finished transactions too, so returning to a snapshot costs what was changed since and never a copy of the state.
+
+@derive(Copy)
+priv struct Acct {
+    address: stiletto.codec.Address
+    nonce: u64
+    balance: uint.U256
+    /// Position in `World.codes`.
+    code: u32
+    /// Bumped when the account is destroyed, so its old slots stop matching.
+    generation: u32
+    /// Its storage holds nothing the chain knows of: it was created or destroyed here, or never used. An account that only
+    /// lost its code may have some: a delegation (EIP-7702) can write, and be taken back.
+    fresh: bool
+    /// The transaction that last touched it; warm when equal to the current one.
+    warm: u64
+    /// The transaction that created it.
+    created: u64
+    destroyed: bool
+}
+
+@derive(Copy, Eq)
+priv struct SlotKey { account: u32, generation: u32, slot: uint.U256 }
+
+impl std.SipHash for SlotKey {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 {
+        let l = x.slot.to_limbs()
+        key.hash13_le(l[0] ^ key.hash13_le(l[1] ^ key.hash13_le(l[2] ^ key.hash13_le(l[3], 8), 8), 8), 8)
+            ^ key.hash13_le(x.account.to_u64() << 32 | x.generation.to_u64(), 8)
+    }
+}
+
+@derive(Copy)
+priv struct Slot { key: SlotKey, original: uint.U256, current: uint.U256, warm: u64 }
+
+/// How to undo one state change.
+@derive(Copy)
+priv enum Undo {
+    Balance { account: u32, old: uint.U256 }
+    Nonce { account: u32, old: u64 }
+    Code { account: u32, old: u32 }
+    Storage { slot: u32, old: uint.U256 }
+    Transient { key: SlotKey, old: uint.U256 }
+    WarmAccount { account: u32 }
+    WarmSlot { slot: u32 }
+    Created { account: u32, old: u64, fresh: bool }
+    Destroyed { account: u32 }
+    /// A finished transaction moved the slot's original value.
+    Original { slot: u32, old: uint.U256 }
+    /// A finished transaction removed the account, last seen as `World.removed[at]`.
+    Removed { account: u32, at: u32 }
+}
+
+@derive(Copy)
+pub struct Checkpoint { priv undo: u64, priv logs: u64, priv refund: i64 }
+
+/// A point between transactions that `restore` can return to, as often as wanted.
+@derive(Copy)
+pub struct Snapshot { priv undo: u64 }
+
+/// Contract code, kept once however many accounts share it.
+pub struct Deployed { pub hash: stiletto.codec.B256, pub bytes: Vec<u8> }
+
+pub struct World {
+    priv accounts: Vec<Acct>
+    priv account_index: std.SecureMap<stiletto.codec.Address, u32>
+    /// Index of the account found last. Opcodes ask for the same one several times in a row.
+    priv last: u32
+    priv slots: Vec<Slot>
+    priv slot_index: std.SecureMap<SlotKey, u32>
+    priv transient: std.SecureMap<SlotKey, uint.U256>
+    /// The empty code is the first.
+    priv codes: Vec<Deployed>
+    priv code_index: std.SecureMap<stiletto.codec.B256, u32>
+    priv block_hashes: std.SecureMap<u64, stiletto.codec.B256>
+    priv undo: Vec<Undo>
+    /// Where the current transaction's part of `undo` begins.
+    priv begun: u64
+    priv removed: Vec<Acct>
+    /// Finished transactions stay in `undo`, because a snapshot was taken.
+    priv keeps: bool
+    priv logs: Vec<stiletto.codec.Log>
+    priv refund: i64
+    /// Amsterdam's rule: destruction leaves the balance, which can have come after it.
+    priv spares: bool
+    /// Current transaction number, from 1.
+    priv tx: u64
+}
+
+/// `keccak256("")`
+pub const EMPTY_CODE: stiletto.codec.B256 = stiletto.codec.B256 { bytes: [
+    0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c, 0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
+    0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b, 0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
+] }
+
+/// `key` seeds the hash tables: addresses and slots are attacker-chosen, so it should be unpredictable.
+pub fn World.new(key: std.crypto.SipKey) -> World {
+    World {
+        accounts: [], account_index: std.SecureMap.with_key(key), last: 0
+        slots: [], slot_index: std.SecureMap.with_key(key), transient: std.SecureMap.with_key(key)
+        codes: [Deployed { hash: EMPTY_CODE, bytes: [] }], code_index: std.SecureMap.with_key(key)
+        block_hashes: std.SecureMap.with_key(key)
+        undo: [], begun: 0, removed: [], keeps: false, logs: [], refund: 0, spares: false, tx: 1
+    }
+}
+
+priv fn intern(mut w: World, code: [u8]) -> u32 {
+    if code.is_empty() { return 0 }
+    let hash = stiletto.codec.keccak(code)
+    if w.code_index.get_cloned(hash) is .Some(i) { return i }
+    let i = w.codes.len().to_u32()
+    w.codes.push(Deployed { hash, bytes: code.to_vec() })
+    w.code_index.insert(hash, i)
+    i
+}
+
+/// Compares by words, several times faster than byte by byte.
+@inline
+priv fn same_address(a: stiletto.codec.Address, b: stiletto.codec.Address) -> bool {
+    let x: [u8] = a.bytes
+    let y: [u8] = b.bytes
+    std.bytes.load_u64_le(x, 0) == std.bytes.load_u64_le(y, 0) && std.bytes.load_u64_le(x, 8) == std.bytes.load_u64_le(y, 8)
+        && std.bytes.load_u64_le(x, 12) == std.bytes.load_u64_le(y, 12)
+}
+
+@inline
+priv fn index_of(w: World, address: stiletto.codec.Address) -> Option<u32> {
+    let last = w.last.to_u64()
+    if last < w.accounts.len() && same_address(w.accounts[last].address, address) { return .Some(w.last) }
+    w.account_index.get_cloned(address)
+}
+
+/// The account's position, loading it on first use.
+priv fn account(mut w: World, address: stiletto.codec.Address) -> u64 needs { StateAccess } fails { StateError } {
+    if index_of(w, address) is .Some(i) {
+        w.last = i
+        return i.to_u64()
+    }
+    let a = StateAccess.account(address)?
+    let i = w.accounts.len()
+    let code = intern(mut w, a.code)
+    w.accounts.push(Acct {
+        address, nonce: a.nonce, balance: a.balance, code, generation: 0, fresh: code == 0 && a.nonce == 0, warm: 0, created: 0, destroyed: false
+    })
+    w.account_index.insert(address, i.to_u32())
+    i
+}
+
+// ---- reading ----
+
+pub fn World.balance(mut w: World, a: stiletto.codec.Address) -> uint.U256 needs { StateAccess } fails { StateError } {
+    let i = account(mut w, a)?
+    w.accounts[i].balance
+}
+
+pub fn World.nonce(mut w: World, a: stiletto.codec.Address) -> u64 needs { StateAccess } fails { StateError } {
+    let i = account(mut w, a)?
+    w.accounts[i].nonce
+}
+
+priv fn code_id(mut w: World, a: stiletto.codec.Address) -> u64 needs { StateAccess } fails { StateError } {
+    let i = account(mut w, a)?
+    w.accounts[i].code.to_u64()
+}
+
+/// The account's code and its hash.
+pub fn World.code(mut w: World, a: stiletto.codec.Address) -> Deployed needs { StateAccess } fails { StateError } {
+    let id = code_id(mut w, a)?
+    w.codes[id].clone()
+}
+
+/// EIP-161 emptiness, which after the merge is the same as not existing.
+pub fn World.is_empty(mut w: World, a: stiletto.codec.Address) -> bool needs { StateAccess } fails { StateError } {
+    let i = account(mut w, a)?
+    let x = w.accounts[i]
+    x.nonce == 0 && x.balance.is_zero() && x.code == 0
+}
+
+priv fn slot(mut w: World, i: u64, at: uint.U256) -> u64 needs { StateAccess } fails { StateError } {
+    let a = w.accounts[i]
+    let key = SlotKey { account: i.to_u32(), generation: a.generation, slot: at }
+    if w.slot_index.get_cloned(key) is .Some(s) { return s.to_u64() }
+    let value = if a.fresh { uint.U256.ZERO } else { StateAccess.storage(a.address, at)? }
+    let s = w.slots.len()
+    w.slots.push(Slot { key, original: value, current: value, warm: 0 })
+    w.slot_index.insert(key, s.to_u32())
+    s
+}
+
+pub fn World.storage(mut w: World, a: stiletto.codec.Address, at: uint.U256) -> uint.U256 needs { StateAccess } fails { StateError } {
+    let i = account(mut w, a)?
+    let s = slot(mut w, i, at)?
+    w.slots[s].current
+}
+
+priv fn block_hash(mut w: World, number: u64) -> stiletto.codec.B256 needs { StateAccess } fails { StateError } {
+    if w.block_hashes.get_cloned(number) is .Some(h) { return h }
+    let h = StateAccess.block_hash(number)?
+    w.block_hashes.insert(number, h)
+    h
+}
+
+/// Makes a block hash known without asking the chain.
+pub fn World.set_block_hash(mut w: World, number: u64, h: stiletto.codec.B256) { w.block_hashes.insert(number, h) }
+
+// ---- access lists ----
+
+/// Marks an account accessed and says whether it already was. Precompiles count as always warm, which is the caller's to check.
+priv fn warm_account(mut w: World, a: stiletto.codec.Address) -> bool needs { StateAccess } fails { StateError } {
+    let i = account(mut w, a)?
+    if w.accounts[i].warm == w.tx { return true }
+    w.accounts[i].warm = w.tx
+    w.undo.push(.WarmAccount(i.to_u32()))
+    false
+}
+
+/// Whether this transaction already reached the account. Reads nothing from the chain.
+priv fn is_warm(w: World, a: stiletto.codec.Address) -> bool {
+    if index_of(w, a) is .Some(i) { w.accounts[i.to_u64()].warm == w.tx } else { false }
+}
+
+priv fn is_warm_slot(w: World, a: stiletto.codec.Address, at: uint.U256) -> bool {
+    let .Some(i) = index_of(w, a) else { return false }
+    let key = SlotKey { account: i, generation: w.accounts[i.to_u64()].generation, slot: at }
+    if w.slot_index.get_cloned(key) is .Some(s) { w.slots[s.to_u64()].warm == w.tx } else { false }
+}
+
+/// Marks a slot accessed. Returns its index and whether it already was warm.
+priv fn warm_slot(mut w: World, a: stiletto.codec.Address, at: uint.U256) -> (u64, bool) needs { StateAccess } fails { StateError } {
+    let i = account(mut w, a)?
+    let s = slot(mut w, i, at)?
+    if w.slots[s].warm == w.tx { return (s, true) }
+    w.slots[s].warm = w.tx
+    w.undo.push(.WarmSlot(s.to_u32()))
+    (s, false)
+}
+
+// ---- changing ----
+
+pub fn World.set_balance(mut w: World, a: stiletto.codec.Address, v: uint.U256) needs { StateAccess } fails { StateError } {
+    let i = account(mut w, a)?
+    if w.accounts[i].balance == v { return }
+    w.undo.push(.Balance { account: i.to_u32(), old: w.accounts[i].balance })
+    w.accounts[i].balance = v
+}
+
+/// Adds to a balance. Fuzzed balances may be anything, so this stops at the largest word.
+priv fn credit(mut w: World, a: stiletto.codec.Address, v: uint.U256) needs { StateAccess } fails { StateError } {
+    let b = w.balance(a)?
+    w.set_balance(a, b.saturating_add(v))?
+}
+
+/// Moves `v`, which the caller has checked `from` can afford.
+priv fn transfer(mut w: World, from: stiletto.codec.Address, to: stiletto.codec.Address, v: uint.U256)
+    needs { StateAccess } fails { StateError }
+{
+    if v.is_zero() { return }
+    let b = w.balance(from)?
+    w.set_balance(from, b.saturating_sub(v))?
+    credit(mut w, to, v)?
+}
+
+pub fn World.set_nonce(mut w: World, a: stiletto.codec.Address, n: u64) needs { StateAccess } fails { StateError } {
+    let i = account(mut w, a)?
+    w.undo.push(.Nonce { account: i.to_u32(), old: w.accounts[i].nonce })
+    w.accounts[i].nonce = n
+}
+
+pub fn World.set_code(mut w: World, a: stiletto.codec.Address, code: [u8]) needs { StateAccess } fails { StateError } {
+    let i = account(mut w, a)?
+    w.undo.push(.Code { account: i.to_u32(), old: w.accounts[i].code })
+    w.accounts[i].code = intern(mut w, code)
+}
+
+priv fn write_slot(mut w: World, s: u64, v: uint.U256) {
+    w.undo.push(.Storage { slot: s.to_u32(), old: w.slots[s].current })
+    w.slots[s].current = v
+}
+
+pub fn World.set_storage(mut w: World, a: stiletto.codec.Address, at: uint.U256, v: uint.U256) needs { StateAccess } fails { StateError } {
+    let i = account(mut w, a)?
+    let s = slot(mut w, i, at)?
+    write_slot(mut w, s, v)
+}
+
+priv fn transient_load(mut w: World, a: stiletto.codec.Address, at: uint.U256) -> uint.U256 needs { StateAccess } fails { StateError } {
+    let i = account(mut w, a)?
+    w.transient.get_cloned(SlotKey { account: i.to_u32(), generation: 0, slot: at }) ?? uint.U256.ZERO
+}
+
+priv fn transient_store(mut w: World, a: stiletto.codec.Address, at: uint.U256, v: uint.U256) needs { StateAccess } fails { StateError } {
+    let i = account(mut w, a)?
+    let key = SlotKey { account: i.to_u32(), generation: 0, slot: at }
+    w.undo.push(.Transient { key, old: w.transient.get_cloned(key) ?? uint.U256.ZERO })
+    w.transient.insert(key, v)
+}
+
+/// Whether a contract may be created here (EIP-684). The storage check of EIP-7610 is left out: nodes do not
+/// say whether an account has any, and no account with storage but neither nonce nor code can come to be any more.
+priv fn can_create(mut w: World, a: stiletto.codec.Address) -> bool needs { StateAccess } fails { StateError } {
+    let i = account(mut w, a)?
+    w.accounts[i].nonce == 0 && w.accounts[i].code == 0
+}
+
+priv fn mark_created(mut w: World, a: stiletto.codec.Address) needs { StateAccess } fails { StateError } {
+    let i = account(mut w, a)?
+    w.undo.push(.Created { account: i.to_u32(), old: w.accounts[i].created, fresh: w.accounts[i].fresh })
+    w.accounts[i].created = w.tx
+    w.accounts[i].fresh = true
+}
+
+/// Schedules destruction at the end of the transaction. From Cancun (`same_tx_only`) that happens
+/// only to accounts this transaction created (EIP-6780). Says whether it was scheduled.
+priv fn destroy(mut w: World, a: stiletto.codec.Address, same_tx_only: bool) -> bool needs { StateAccess } fails { StateError } {
+    let i = account(mut w, a)?
+    if same_tx_only && w.accounts[i].created != w.tx { return false }
+    if !w.accounts[i].destroyed {
+        w.accounts[i].destroyed = true
+        w.undo.push(.Destroyed(i.to_u32()))
+    }
+    true
+}
+
+// ---- checkpoints, transactions and snapshots ----
+
+priv fn checkpoint(w: World) -> Checkpoint { Checkpoint { undo: w.undo.len(), logs: w.logs.len(), refund: w.refund } }
+
+priv fn undo_to(mut w: World, n: u64) {
+    while w.undo.len() > n {
+        match w.undo[w.undo.len() - 1] {
+            .Balance { account, old } => w.accounts[account.to_u64()].balance = old
+            .Nonce { account, old } => w.accounts[account.to_u64()].nonce = old
+            .Code { account, old } => w.accounts[account.to_u64()].code = old
+            .Storage { slot, old } => w.slots[slot.to_u64()].current = old
+            .Transient { key, old } => w.transient.insert(key, old)
+            .WarmAccount(account) => w.accounts[account.to_u64()].warm = 0
+            .WarmSlot(slot) => w.slots[slot.to_u64()].warm = 0
+            .Created { account, old, fresh } => {
+                w.accounts[account.to_u64()].created = old
+                w.accounts[account.to_u64()].fresh = fresh
+            }
+            .Destroyed(account) => w.accounts[account.to_u64()].destroyed = false
+            .Original { slot, old } => w.slots[slot.to_u64()].original = old
+            .Removed { account, at } => {
+                w.accounts[account.to_u64()] = w.removed[at.to_u64()]
+                w.removed.truncate(at.to_u64())
+            }
+        }
+        w.undo.truncate(w.undo.len() - 1)
+    }
+}
+
+priv fn revert(mut w: World, c: Checkpoint) {
+    undo_to(mut w, c.undo)
+    w.logs.truncate(c.logs)
+    w.refund = c.refund
+}
+
+/// Ends the current transaction, keeping its changes, and hands back its logs.
+pub fn World.finish_tx(mut w: World) -> Vec<stiletto.codec.Log> {
+    let end = w.undo.len()
+    for k in w.begun..end {
+        match w.undo[k] {
+            .Storage { slot, .. } => {
+                let s = w.slots[slot.to_u64()]
+                if s.original != s.current {
+                    if w.keeps { w.undo.push(.Original { slot, old: s.original }) }
+                    w.slots[slot.to_u64()].original = s.current
+                }
+            }
+            .Destroyed(account) => {
+                let i = account.to_u64()
+                if w.keeps {
+                    w.undo.push(.Removed { account, at: w.removed.len().to_u32() })
+                    w.removed.push(w.accounts[i])
+                }
+                w.accounts[i].nonce = 0
+                if !w.spares { w.accounts[i].balance = uint.U256.ZERO }
+                w.accounts[i].code = 0
+                w.accounts[i].generation += 1
+                w.accounts[i].fresh = true
+                w.accounts[i].destroyed = false
+            }
+            _ => {}
+        }
+    }
+    if !w.keeps { w.undo.clear() }
+    w.begun = w.undo.len()
+    w.transient.clear()
+    w.refund = 0
+    w.tx += 1
+    std.mem.take(mut w.logs)
+}
+
+/// Takes back an unfinished transaction, whose run a failure to read the chain cut short.
+priv fn abandon(mut w: World) {
+    undo_to(mut w, w.begun)
+    w.transient.clear()
+    w.logs.clear()
+    w.refund = 0
+    w.tx += 1
+}
+
+/// Call between transactions. From here on every change is remembered, which costs memory but no time.
+pub fn World.snapshot(mut w: World) -> Snapshot {
+    w.keeps = true
+    Snapshot { undo: w.undo.len() }
+}
+
+/// Takes back everything since the snapshot, an unfinished transaction included. What was read from the chain stays loaded.
+pub fn World.restore(mut w: World, s: Snapshot) {
+    w.begun = s.undo
+    abandon(mut w)
+}
+
+/// One account as it stands now, for output.
+pub struct Changed { pub address: stiletto.codec.Address, pub nonce: u64, pub balance: uint.U256, pub slots: Vec<(uint.U256, uint.U256)> }
+
+/// Accounts loaded so far with the slots they used.
+pub fn World.touched(w: World) -> Vec<Changed> {
+    let out: Vec<Changed> = []
+    for a in w.accounts { out.push(Changed { address: a.address, nonce: a.nonce, balance: a.balance, slots: [] }) }
+    for s in w.slots {
+        let i = s.key.account.to_u64()
+        if s.key.generation == w.accounts[i].generation { out[i].slots.push((s.key.slot, s.current)) }
+    }
+    out
+}

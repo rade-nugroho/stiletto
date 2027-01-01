@@ -1,0 +1,314 @@
+namespace stiletto.crypto
+
+/// A prime field or an extension of one. Not constant time: callers only pass public data;
+/// `Hidden` in `secp_secret.blood` is the constant-time field for secrets.
+pub trait Field {
+    fn zero() -> Self
+    fn one() -> Self
+    fn add(a: Self, b: Self) -> Self
+    fn sub(a: Self, b: Self) -> Self
+    fn mul(a: Self, b: Self) -> Self
+    fn square(a: Self) -> Self
+    fn inv(a: Self) -> Self
+    fn is_zero(a: Self) -> bool
+}
+
+@inline(always)
+pub fn neg<F: Field + Copy>(a: F) -> F { Field.sub(Field.zero<F>(), a) }
+@inline(always)
+pub fn sqr<F: Field + Copy>(a: F) -> F { Field.square(a) }
+@inline(always)
+pub fn dbl<F: Field + Copy>(a: F) -> F { Field.add(a, a) }
+@inline(always)
+pub fn same<F: Field + Copy>(a: F, b: F) -> bool { Field.is_zero(Field.sub(a, b)) }
+
+/// `a` to the little-endian multi-limb exponent `e`, four bits at a time.
+pub fn pow<F: Field + Copy>(a: F, e: [u64]) -> F {
+    let table: [F; 16] = [Field.one<F>(); 16]
+    for i in 1..16 { table[i] = Field.mul(table[i - 1], a) }
+    let r = Field.one<F>()
+    let started = false
+    let n = e.len() * 16
+    for i in 0..n {
+        if started { for _ in 0..4 { r = Field.square(r) } }
+        let d = nibble(e, n - 1 - i)
+        if d != 0 {
+            r = if started { Field.mul(r, table[d]) } else { table[d] }
+            started = true
+        }
+    }
+    r
+}
+
+/// The four bits of `k` starting at bit `4 * i`.
+priv fn nibble(k: [u64], i: u64) -> u64 { k[i / 16] >> (i % 16 * 4) & 15 }
+
+/// One when `x` is below `y`: the carry out of a sum that wrapped.
+@inline(always)
+priv fn below(x: u64, y: u64) -> u64 { if x < y { 1 } else { 0 } }
+
+/// `a * b + acc + carry` as low and high words.
+@inline(always)
+@overflow(wrap)
+priv fn mac(a: u64, b: u64, acc: u64, carry: u64) -> (u64, u64) {
+    let p = std.u64.mul_wide(a, b)
+    let s0 = p.lo + acc
+    let s1 = s0 + carry
+    (s1, p.hi + below(s0, acc) + below(s1, carry))
+}
+
+// ---- four limbs ----
+
+/// Montgomery parameters for an odd modulus just under 2^256.
+pub trait Mod4 {
+    fn m() -> [u64; 4]
+    /// `-m^-1 mod 2^64`
+    fn n0() -> u64
+    /// `2^256 mod m`
+    fn r1() -> [u64; 4]
+    /// `2^512 mod m`
+    fn r2() -> [u64; 4]
+}
+
+@derive(Copy)
+pub struct Fp4<M> { v: [u64; 4] }
+
+/// Subtracts `m` once if `hi:a >= m`.
+@inline(always)
+priv fn reduce4(a: [u64; 4], hi: u64, m: [u64; 4]) -> [u64; 4] {
+    let (t0, b) = std.u64.borrowing_sub(a[0], m[0], false)
+    let (t1, b) = std.u64.borrowing_sub(a[1], m[1], b)
+    let (t2, b) = std.u64.borrowing_sub(a[2], m[2], b)
+    let (t3, b) = std.u64.borrowing_sub(a[3], m[3], b)
+    if hi != 0 || !b { [t0, t1, t2, t3] } else { a }
+}
+
+/// `t + x * b` over five limbs, with the carry into a sixth. The low halves and the high halves
+/// each ride one carry chain, which costs half the additions of carrying limb by limb.
+@inline(always)
+@overflow(wrap)
+priv fn add_row(t: [u64; 5], x: u64, b: [u64; 4]) -> ([u64; 5], u64) {
+    let p0 = std.u64.mul_wide(x, b[0])
+    let p1 = std.u64.mul_wide(x, b[1])
+    let p2 = std.u64.mul_wide(x, b[2])
+    let p3 = std.u64.mul_wide(x, b[3])
+    let (r0, c) = std.u64.carrying_add(t[0], p0.lo, false)
+    let (r1, c) = std.u64.carrying_add(t[1], p1.lo, c)
+    let (r2, c) = std.u64.carrying_add(t[2], p2.lo, c)
+    let (r3, c) = std.u64.carrying_add(t[3], p3.lo, c)
+    let (r4, over) = std.u64.carrying_add(t[4], 0, c)
+    let (r1, c) = std.u64.carrying_add(r1, p0.hi, false)
+    let (r2, c) = std.u64.carrying_add(r2, p1.hi, c)
+    let (r3, c) = std.u64.carrying_add(r3, p2.hi, c)
+    let (r4, more) = std.u64.carrying_add(r4, p3.hi, c)
+    ([r0, r1, r2, r3, r4], (if over { 1u64 } else { 0 }) + if more { 1u64 } else { 0 })
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mont_row(t: [u64; 5], x: u64, b: [u64; 4], m: [u64; 4], n0: u64) -> [u64; 5] {
+    let (r, h) = add_row(t, x, b)
+    let (s, g) = add_row(r, r[0] * n0, m)
+    [s[1], s[2], s[3], s[4], h + g]
+}
+
+@inline(always)
+priv fn mont4(a: [u64; 4], b: [u64; 4], m: [u64; 4], n0: u64) -> [u64; 4] {
+    let t = mont_row([0; 5], a[0], b, m, n0)
+    t = mont_row(t, a[1], b, m, n0)
+    t = mont_row(t, a[2], b, m, n0)
+    t = mont_row(t, a[3], b, m, n0)
+    reduce4([t[0], t[1], t[2], t[3]], t[4], m)
+}
+
+impl<M: Mod4> Field for Fp4<M> {
+    @inline fn zero() -> Self { Fp4<M> { v: [0; 4] } }
+    @inline fn one() -> Self { Fp4<M> { v: M.r1() } }
+    @inline fn add(a: Self, b: Self) -> Self {
+        let (t0, c) = std.u64.add_carry(a.v[0], b.v[0], 0)
+        let (t1, c) = std.u64.add_carry(a.v[1], b.v[1], c)
+        let (t2, c) = std.u64.add_carry(a.v[2], b.v[2], c)
+        let (t3, c) = std.u64.add_carry(a.v[3], b.v[3], c)
+        Fp4<M> { v: reduce4([t0, t1, t2, t3], c, M.m()) }
+    }
+    @inline fn sub(a: Self, b: Self) -> Self {
+        let (t0, c) = std.u64.sub_borrow(a.v[0], b.v[0], 0)
+        let (t1, c) = std.u64.sub_borrow(a.v[1], b.v[1], c)
+        let (t2, c) = std.u64.sub_borrow(a.v[2], b.v[2], c)
+        let (t3, c) = std.u64.sub_borrow(a.v[3], b.v[3], c)
+        if c == 0 { return Fp4<M> { v: [t0, t1, t2, t3] } }
+        let m = M.m()
+        let (t0, c) = std.u64.add_carry(t0, m[0], 0)
+        let (t1, c) = std.u64.add_carry(t1, m[1], c)
+        let (t2, c) = std.u64.add_carry(t2, m[2], c)
+        let (t3, _) = std.u64.add_carry(t3, m[3], c)
+        Fp4<M> { v: [t0, t1, t2, t3] }
+    }
+    @inline fn square(a: Self) -> Self { Fp4<M> { v: mont4(a.v, a.v, M.m(), M.n0()) } }
+    @inline fn mul(a: Self, b: Self) -> Self { Fp4<M> { v: mont4(a.v, b.v, M.m(), M.n0()) } }
+    fn inv(a: Self) -> Self {
+        // Inverting aR gives a^-1 R^-1; two products with R^2 bring back a^-1 R.
+        let i = mont4(invert4(a.v, M.m(), M.n0()), M.r2(), M.m(), M.n0())
+        Fp4<M> { v: mont4(i, M.r2(), M.m(), M.n0()) }
+    }
+    @inline fn is_zero(a: Self) -> bool { a.v[0] | a.v[1] | a.v[2] | a.v[3] == 0 }
+}
+
+pub fn Fp4.modulus<M: Mod4>() -> uint.U256 { uint.U256.from_limbs(M.m()) }
+
+/// `None` when `x` is not below the modulus.
+pub fn Fp4.from_word<M: Mod4>(x: uint.U256) -> Option<Fp4<M>> {
+    if x.ge(uint.U256.from_limbs(M.m())) { return .None }
+    .Some(Fp4<M> { v: mont4(x.to_limbs(), M.r2(), M.m(), M.n0()) })
+}
+
+/// Reduces `x` first. Only for moduli above 2^255, where one subtraction is enough.
+pub fn Fp4.from_word_reduced<M: Mod4>(x: uint.U256) -> Fp4<M> {
+    let v = reduce4(x.to_limbs(), 0, M.m())
+    Fp4<M> { v: mont4(v, M.r2(), M.m(), M.n0()) }
+}
+
+pub fn Fp4.to_word<M: Mod4>(a: Fp4<M>) -> uint.U256 {
+    uint.U256.from_limbs(mont4(a.v, [1, 0, 0, 0], M.m(), M.n0()))
+}
+
+// ---- six limbs ----
+
+pub trait Mod6 {
+    fn m() -> [u64; 6]
+    fn n0() -> u64
+    fn r1() -> [u64; 6]
+    fn r2() -> [u64; 6]
+}
+
+@derive(Copy)
+pub struct Fp6L<M> { v: [u64; 6] }
+
+@inline(always)
+priv fn reduce6(a: [u64; 6], m: [u64; 6]) -> [u64; 6] {
+    let (t0, b) = std.u64.sub_borrow(a[0], m[0], 0)
+    let (t1, b) = std.u64.sub_borrow(a[1], m[1], b)
+    let (t2, b) = std.u64.sub_borrow(a[2], m[2], b)
+    let (t3, b) = std.u64.sub_borrow(a[3], m[3], b)
+    let (t4, b) = std.u64.sub_borrow(a[4], m[4], b)
+    let (t5, b) = std.u64.sub_borrow(a[5], m[5], b)
+    if b == 0 { [t0, t1, t2, t3, t4, t5] } else { a }
+}
+
+/// The modulus leaves spare top bits, so no carry escapes the sixth limb.
+@inline
+@overflow(wrap)
+priv fn mont6(a: [u64; 6], b: [u64; 6], m: [u64; 6], n0: u64) -> [u64; 6] {
+    let t0: u64 = 0
+    let t1: u64 = 0
+    let t2: u64 = 0
+    let t3: u64 = 0
+    let t4: u64 = 0
+    let t5: u64 = 0
+    for i in 0..6 {
+        let x = a[i]
+        let (r0, c) = mac(x, b[0], t0, 0)
+        let k = r0 * n0
+        let (_, d) = mac(k, m[0], r0, 0)
+        let (r1, c) = mac(x, b[1], t1, c)
+        let (s0, d) = mac(k, m[1], r1, d)
+        let (r2, c) = mac(x, b[2], t2, c)
+        let (s1, d) = mac(k, m[2], r2, d)
+        let (r3, c) = mac(x, b[3], t3, c)
+        let (s2, d) = mac(k, m[3], r3, d)
+        let (r4, c) = mac(x, b[4], t4, c)
+        let (s3, d) = mac(k, m[4], r4, d)
+        let (r5, c) = mac(x, b[5], t5, c)
+        let (s4, d) = mac(k, m[5], r5, d)
+        t0 = s0
+        t1 = s1
+        t2 = s2
+        t3 = s3
+        t4 = s4
+        t5 = c + d
+    }
+    reduce6([t0, t1, t2, t3, t4, t5], m)
+}
+
+impl<M: Mod6> Field for Fp6L<M> {
+    @inline fn zero() -> Self { Fp6L<M> { v: [0; 6] } }
+    @inline fn one() -> Self { Fp6L<M> { v: M.r1() } }
+    @inline fn add(a: Self, b: Self) -> Self {
+        let (t0, c) = std.u64.add_carry(a.v[0], b.v[0], 0)
+        let (t1, c) = std.u64.add_carry(a.v[1], b.v[1], c)
+        let (t2, c) = std.u64.add_carry(a.v[2], b.v[2], c)
+        let (t3, c) = std.u64.add_carry(a.v[3], b.v[3], c)
+        let (t4, c) = std.u64.add_carry(a.v[4], b.v[4], c)
+        let (t5, _) = std.u64.add_carry(a.v[5], b.v[5], c)
+        Fp6L<M> { v: reduce6([t0, t1, t2, t3, t4, t5], M.m()) }
+    }
+    @inline fn sub(a: Self, b: Self) -> Self {
+        let (t0, c) = std.u64.sub_borrow(a.v[0], b.v[0], 0)
+        let (t1, c) = std.u64.sub_borrow(a.v[1], b.v[1], c)
+        let (t2, c) = std.u64.sub_borrow(a.v[2], b.v[2], c)
+        let (t3, c) = std.u64.sub_borrow(a.v[3], b.v[3], c)
+        let (t4, c) = std.u64.sub_borrow(a.v[4], b.v[4], c)
+        let (t5, c) = std.u64.sub_borrow(a.v[5], b.v[5], c)
+        if c == 0 { return Fp6L<M> { v: [t0, t1, t2, t3, t4, t5] } }
+        let m = M.m()
+        let (t0, c) = std.u64.add_carry(t0, m[0], 0)
+        let (t1, c) = std.u64.add_carry(t1, m[1], c)
+        let (t2, c) = std.u64.add_carry(t2, m[2], c)
+        let (t3, c) = std.u64.add_carry(t3, m[3], c)
+        let (t4, c) = std.u64.add_carry(t4, m[4], c)
+        let (t5, _) = std.u64.add_carry(t5, m[5], c)
+        Fp6L<M> { v: [t0, t1, t2, t3, t4, t5] }
+    }
+    @inline fn square(a: Self) -> Self { Fp6L<M> { v: mont6(a.v, a.v, M.m(), M.n0()) } }
+    @inline fn mul(a: Self, b: Self) -> Self { Fp6L<M> { v: mont6(a.v, b.v, M.m(), M.n0()) } }
+    fn inv(a: Self) -> Self {
+        let e = M.m()
+        e[0] -= 2
+        pow(a, e)
+    }
+    @inline fn is_zero(a: Self) -> bool { a.v[0] | a.v[1] | a.v[2] | a.v[3] | a.v[4] | a.v[5] == 0 }
+}
+
+/// Reads limbs already known to be little-endian; `None` when not below the modulus.
+pub fn Fp6L.from_limbs<M: Mod6>(x: [u64; 6]) -> Option<Fp6L<M>> {
+    let m = M.m()
+    let b: u64 = 0
+    for i in 0..6 {
+        let (_, next) = std.u64.sub_borrow(x[i], m[i], b)
+        b = next
+    }
+    if b == 0 { return .None }
+    .Some(Fp6L<M> { v: mont6(x, M.r2(), M.m(), M.n0()) })
+}
+
+pub fn Fp6L.to_limbs<M: Mod6>(a: Fp6L<M>) -> [u64; 6] { mont6(a.v, [1, 0, 0, 0, 0, 0], M.m(), M.n0()) }
+
+// ---- quadratic extension, u^2 = -1 ----
+
+@derive(Copy)
+pub struct Fp2<F> { a: F, b: F }
+
+impl<F: Field + Copy> Field for Fp2<F> {
+    @inline fn zero() -> Self { Fp2<F> { a: Field.zero<F>(), b: Field.zero<F>() } }
+    @inline fn one() -> Self { Fp2<F> { a: Field.one<F>(), b: Field.zero<F>() } }
+    @inline fn add(x: Self, y: Self) -> Self { Fp2<F> { a: Field.add(x.a, y.a), b: Field.add(x.b, y.b) } }
+    @inline fn sub(x: Self, y: Self) -> Self { Fp2<F> { a: Field.sub(x.a, y.a), b: Field.sub(x.b, y.b) } }
+    fn mul(x: Self, y: Self) -> Self {
+        let aa = Field.mul(x.a, y.a)
+        let bb = Field.mul(x.b, y.b)
+        let cross = Field.mul(Field.add(x.a, x.b), Field.add(y.a, y.b))
+        Fp2<F> { a: Field.sub(aa, bb), b: Field.sub(Field.sub(cross, aa), bb) }
+    }
+    fn square(x: Self) -> Self {
+        let ab = Field.mul(x.a, x.b)
+        Fp2<F> { a: Field.mul(Field.add(x.a, x.b), Field.sub(x.a, x.b)), b: Field.add(ab, ab) }
+    }
+    fn inv(x: Self) -> Self {
+        let n = Field.inv(Field.add(Field.mul(x.a, x.a), Field.mul(x.b, x.b)))
+        Fp2<F> { a: Field.mul(x.a, n), b: Field.sub(Field.zero<F>(), Field.mul(x.b, n)) }
+    }
+    @inline fn is_zero(x: Self) -> bool { Field.is_zero(x.a) && Field.is_zero(x.b) }
+}
+
+pub fn Fp2.conj<F: Field + Copy>(x: Fp2<F>) -> Fp2<F> { Fp2<F> { a: x.a, b: neg(x.b) } }
+pub fn Fp2.scale<F: Field + Copy>(x: Fp2<F>, k: F) -> Fp2<F> { Fp2<F> { a: Field.mul(x.a, k), b: Field.mul(x.b, k) } }

@@ -1,0 +1,39 @@
+namespace stiletto.evm
+
+test "a call tree keeps order, logs, writes and reverted children" {
+    provide { StateAccess.Empty } {
+        // SSTORE(0, 7); CALL 0x2000; LOG0(0, 0)
+        let m = with_code("6007600055600060006000600060006120005af15060006000a000")?
+        // SSTORE(1, 1); REVERT
+        m.world.set_code(who(0x2000), stiletto.codec.from_hex("600160015560006000fd")?)?
+        let _ = m.world.finish_tx()
+        let t = CallTracer.new()
+        let out = m.send(BlockEnv {}, Call { from: who(1), to: .Some(who(0x1000)) }, mut t)?
+        assert out.status is .Success
+        assert t.calls.len() == 2 && t.calls[1].status is .Reverted && t.calls[1].depth == 1
+        assert t.calls[0].events.len() == 3
+        assert t.calls[0].events[0] is .Write(_) && t.calls[0].events[1] is .Child(_) && t.calls[0].events[2] is .Log(_)
+        assert t.calls[0].gas_used == out.gas_used
+        assert m.world.storage(who(0x2000), num(1))?.is_zero()
+        let w = std.json.Writer.new()
+        t.write(mut w)
+        let text = move w.finish()
+        let c = std.json.Value.parse(text)?
+        assert c.get_view("calls") is .Some(_) && c.get_view("logs") is .Some(_)
+    }
+}
+
+test "step costs add up to the gas used" {
+    provide { StateAccess.Empty } {
+        let m = with_code("6007600055600060006000600060006120005af15060006000a000")?
+        m.world.set_code(who(0x2000), stiletto.codec.from_hex("600160015560006000fd")?)?
+        let _ = m.world.finish_tx()
+        let t = StepTracer.new(1000)
+        let out = m.send(BlockEnv {}, Call { from: who(1), to: .Some(who(0x1000)) }, mut t)?
+        let sum: u64 = 0
+        for s in t.steps { if s.depth == 1 { sum += s.cost } }
+        assert sum == out.gas_used
+        assert t.total == t.steps.len()
+        assert t.steps[2].op == 0x55 && t.steps[2].stack == [num(7), num(0)] && t.steps[2].cost == 22100
+    }
+}

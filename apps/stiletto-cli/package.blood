@@ -1,0 +1,22 @@
+/// The `stiletto` program.
+Package {
+    name: "stiletto-cli"
+    src: "."
+    entry: "stiletto.cli.main"
+    // For the terminal; Stiletto has no C of its own.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "stiletto-codec" }
+        Dep { name: "stiletto-crypto" }
+        Dep { name: "stiletto-evm" }
+        Dep { name: "stiletto-bytecode" }
+        Dep { name: "stiletto-fork", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "stiletto-mcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "uint", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

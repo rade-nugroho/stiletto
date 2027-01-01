@@ -1,0 +1,110 @@
+namespace stiletto.codec
+
+// Keccak-256. The rounds are inlined one after another: a loop would have to move all 25 lanes back
+// into place each time round, which costs as much as a fifth of the arithmetic.
+
+priv const RC: [u64; 24] = [
+    0x1, 0x8082, 0x800000000000808a, 0x8000000080008000,
+    0x808b, 0x80000001, 0x8000000080008081, 0x8000000000008009,
+    0x8a, 0x88, 0x80008009, 0x8000000a,
+    0x8000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+    0x8000000000008002, 0x8000000000000080, 0x800a, 0x800000008000000a,
+    0x8000000080008081, 0x8000000000008080, 0x80000001, 0x8000000080008008,
+]
+
+/// Lanes numbered `x + 5 * y`, and the parity of each column.
+@derive(Copy)
+priv struct State { a: [u64; 25], c: [u64; 5] }
+
+@inline(always)
+priv fn parity(a: [u64; 25], x: u64) -> u64 requires x < 5 { a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20] }
+
+@inline(always)
+priv fn start(a: [u64; 25]) -> State { State { a, c: [parity(a, 0), parity(a, 1), parity(a, 2), parity(a, 3), parity(a, 4)] } }
+
+/// One row of the next state from the five lanes that move into it.
+@inline(always)
+priv fn chi(b0: u64, b1: u64, b2: u64, b3: u64, b4: u64) -> [u64; 5] {
+    [b0 ^ (b2 & ~b1), b1 ^ (b3 & ~b2), b2 ^ (b4 & ~b3), b3 ^ (b0 & ~b4), b4 ^ (b1 & ~b0)]
+}
+
+@inline(always)
+priv fn round(s: State, rc: u64) -> State {
+    let a = s.a
+    let c = s.c
+    let d0 = c[4] ^ c[1].rotate_left(1)
+    let d1 = c[0] ^ c[2].rotate_left(1)
+    let d2 = c[1] ^ c[3].rotate_left(1)
+    let d3 = c[2] ^ c[4].rotate_left(1)
+    let d4 = c[3] ^ c[0].rotate_left(1)
+    let r0 = chi(a[0] ^ d0, (a[6] ^ d1).rotate_left(44), (a[12] ^ d2).rotate_left(43), (a[18] ^ d3).rotate_left(21), (a[24] ^ d4).rotate_left(14))
+    let r1 = chi((a[3] ^ d3).rotate_left(28), (a[9] ^ d4).rotate_left(20), (a[10] ^ d0).rotate_left(3), (a[16] ^ d1).rotate_left(45), (a[22] ^ d2).rotate_left(61))
+    let r2 = chi((a[1] ^ d1).rotate_left(1), (a[7] ^ d2).rotate_left(6), (a[13] ^ d3).rotate_left(25), (a[19] ^ d4).rotate_left(8), (a[20] ^ d0).rotate_left(18))
+    let r3 = chi((a[4] ^ d4).rotate_left(27), (a[5] ^ d0).rotate_left(36), (a[11] ^ d1).rotate_left(10), (a[17] ^ d2).rotate_left(15), (a[23] ^ d3).rotate_left(56))
+    let r4 = chi((a[2] ^ d2).rotate_left(62), (a[8] ^ d3).rotate_left(55), (a[14] ^ d4).rotate_left(39), (a[15] ^ d0).rotate_left(41), (a[21] ^ d1).rotate_left(2))
+    let first = r0[0] ^ rc
+    State {
+        a: [
+            first, r0[1], r0[2], r0[3], r0[4],
+            r1[0], r1[1], r1[2], r1[3], r1[4],
+            r2[0], r2[1], r2[2], r2[3], r2[4],
+            r3[0], r3[1], r3[2], r3[3], r3[4],
+            r4[0], r4[1], r4[2], r4[3], r4[4],
+        ]
+        c: [
+            first ^ r1[0] ^ r2[0] ^ r3[0] ^ r4[0],
+            r0[1] ^ r1[1] ^ r2[1] ^ r3[1] ^ r4[1],
+            r0[2] ^ r1[2] ^ r2[2] ^ r3[2] ^ r4[2],
+            r0[3] ^ r1[3] ^ r2[3] ^ r3[3] ^ r4[3],
+            r0[4] ^ r1[4] ^ r2[4] ^ r3[4] ^ r4[4],
+        ]
+    }
+}
+
+@inline(always)
+priv fn six_rounds(s: State, r: u64) -> State requires r <= 18 {
+    round(round(round(round(round(round(s, RC[r]), RC[r + 1]), RC[r + 2]), RC[r + 3]), RC[r + 4]), RC[r + 5])
+}
+
+@inline(always)
+priv fn all_rounds(a: [u64; 25]) -> [u64; 25] { six_rounds(six_rounds(six_rounds(six_rounds(start(a), 0), 6), 12), 18).a }
+
+/// Mixes a full block into the state.
+priv fn permute(mut a: [u64; 25]) { a = all_rounds(a) }
+
+/// The hash of the final block. Only four lanes leave it, which spares most of the last round.
+priv fn finish(a: [u64; 25]) -> [u64; 4] {
+    let s = all_rounds(a)
+    [s[0], s[1], s[2], s[3]]
+}
+
+/// The first four lanes of the sponge after absorbing `data`: the hash as little-endian words.
+priv fn absorb(data: [u8]) -> [u64; 4] {
+    let s: [u64; 25] = [0; 25]
+    let at: u64 = 0
+    while data.len() - at >= 136 {
+        let block = data[at..at + 136]
+        for i in 0..17 { s[i] ^= std.bytes.load_u64_le(block, 8 * i) }
+        permute(mut s)
+        at += 136
+    }
+    let rest = data[at..]
+    let n = rest.len()
+    let whole = n / 8
+    for i in 0..whole { s[i] ^= std.bytes.load_u64_le(rest, 8 * i) }
+    // Ethereum's Keccak pads with a one bit right after the data, not with SHA-3's 0x06.
+    let last: u64 = 1u64 << (n % 8 * 8)
+    for i in 0..n % 8 { last ^= rest[whole * 8 + i].to_u64() << (8 * i) }
+    s[whole] ^= last
+    s[16] ^= 0x8000_0000_0000_0000
+    finish(s)
+}
+
+/// Keccak-256 with Ethereum's original padding.
+pub fn keccak(data: [u8]) -> B256 { B256 { bytes: keccak_word(data).to_be_bytes() } }
+
+/// The same hash as the number the EVM pushes.
+pub fn keccak_word(data: [u8]) -> uint.U256 {
+    let h = absorb(data)
+    uint.U256.from_limbs([h[3].swap_bytes(), h[2].swap_bytes(), h[1].swap_bytes(), h[0].swap_bytes()])
+}

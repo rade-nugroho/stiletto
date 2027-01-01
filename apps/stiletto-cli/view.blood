@@ -1,0 +1,138 @@
+namespace stiletto.cli
+
+// The terminal browser: pages of lines, where a line may lead to one on another page.
+
+priv struct Line { text: str, leads: Option<(u64, u64)> = .None }
+
+priv struct Page { title: str, lines: Vec<Line> }
+
+priv struct Browser { pages: Vec<Page>, page: u64, cursor: Vec<u64>, top: Vec<u64>, height: u64 }
+
+/// Nothing on screen can be pressed; keys do everything.
+@derive(Copy)
+priv enum Msg { None }
+
+priv fn new_browser(move pages: Vec<Page>) -> Browser {
+    let n = pages.len()
+    Browser { pages, page: 0, cursor: Vec.filled(n, 0), top: Vec.filled(n, 0), height: 20 }
+}
+
+/// Moves to a line of the current page and keeps it in sight.
+priv fn go(mut b: Browser, to: u64) {
+    let p = b.page
+    let n = b.pages[p].lines.len()
+    b.cursor[p] = if n == 0 { 0 } else { std.num.min(to, n - 1) }
+    if b.cursor[p] < b.top[p] { b.top[p] = b.cursor[p] }
+    if b.cursor[p] >= b.top[p] + b.height { b.top[p] = b.cursor[p] + 1 - b.height }
+}
+
+priv fn follow(mut b: Browser) {
+    let p = b.page
+    if b.pages[p].lines.is_empty() { return }
+    if b.pages[p].lines[b.cursor[p]].leads is .Some(to) {
+        b.page = to.0
+        go(mut b, to.1)
+        b.top[b.page] = b.cursor[b.page]
+    }
+}
+
+priv fn draw(mut b: Browser, mut v: tui.View<Msg>) {
+    let rows = v.height().to_u64()
+    b.height = if rows > 4 { rows - 4 } else { 1 }
+    let here = b.cursor[b.page]
+    go(mut b, here)
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        v.row(tui.Box { gap: 2 }) { mut v =>
+            for i in 0..b.pages.len() { v.text("${b.pages[i].title} (${b.pages[i].lines.len()})", .{ bold: i == b.page, dim: i != b.page }) }
+        }
+        v.divider()
+        let p = b.page
+        let end = std.num.min(b.top[p] + b.height, b.pages[p].lines.len())
+        for i in b.top[p]..end {
+            // Code and revert reasons are whatever a contract's author put there.
+            v.text_untrusted("${if i == b.cursor[p] { ">" } else { " " }} ${b.pages[p].lines[i].text}", .{ bold: i == b.cursor[p] })
+        }
+        v.spacer(.Fill, .Fill)
+        v.text("up/down or j/k move, space pages, Enter follows, Tab changes page, q quits", .{ dim: true })
+    }
+}
+
+priv fn on_key(mut b: Browser, ev: terminal.Event) -> tui.Action {
+    let here = b.cursor[b.page]
+    if tui.matches_chord(tui.chord('q', 0), ev) { return .Quit }
+    if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) || tui.matches_chord(tui.chord('j', 0), ev) { go(mut b, here + 1) }
+    else if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) || tui.matches_chord(tui.chord('k', 0), ev) { go(mut b, here.saturating_sub(1)) }
+    else if tui.matches_chord(tui.chord(terminal.KEY_PAGE_DOWN, 0), ev) || tui.matches_chord(tui.chord(' ', 0), ev) { go(mut b, here + b.height) }
+    else if tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, 0), ev) { go(mut b, here.saturating_sub(b.height)) }
+    else if tui.matches_chord(tui.chord(terminal.KEY_HOME, 0), ev) || tui.matches_chord(tui.chord('g', 0), ev) { go(mut b, 0) }
+    else if tui.matches_chord(tui.chord(terminal.KEY_END, 0), ev) { go(mut b, std.u64.MAX - 1) }
+    else if tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) { b.page = (b.page + 1) % b.pages.len() }
+    else if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) { follow(mut b) }
+    else { return .None }
+    .Redraw
+}
+
+/// The line of the disassembly that holds `pc`.
+priv fn line_of(pcs: Vec<u64>, pc: u64) -> u64 {
+    let at: u64 = 0
+    for i in 0..pcs.len() { if pcs[i] <= pc { at = i } }
+    at
+}
+
+priv fn code_pages(code: [u8]) -> Vec<Page> {
+    let pcs: Vec<u64> = []
+    let text: Vec<Line> = []
+    for i in stiletto.bytecode.disassemble(code) {
+        pcs.push(i.pc)
+        text.push(Line { text: i.text() })
+    }
+    let r = stiletto.bytecode.scan(code)
+    let findings: Vec<Line> = []
+    for f in r.findings { findings.push(Line { text: finding_line(f), leads: .Some((2, line_of(pcs, f.pc))) }) }
+    let functions: Vec<Line> = []
+    for f in r.functions { functions.push(Line { text: function_line(f), leads: .Some((2, line_of(pcs, f.pc))) }) }
+    [Page { title: "Findings", lines: findings }, Page { title: "Functions", lines: functions }, Page { title: "Code", lines: text }]
+}
+
+/// Opens the browser on a contract, or on a transaction when `target` is its hash.
+priv fn view(s: stiletto.mcp.Setup, target: str) -> u8
+    needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys }
+    fails { stiletto.mcp.ToolError }
+{
+    let pages: Vec<Page> = if target.len() == 66 && target.starts_with("0x") {
+        let t = stiletto.evm.CallTracer.new()
+        let r = stiletto.mcp.trace(s, target, false, mut t)?
+        let lines: Vec<Line> = [Line { text: if r.matches { "gas and outcome as on the chain" } else { "NOT AS ON THE CHAIN: gas or outcome differs, do not trust this trace" } }]
+        if t.partial { lines.push(Line { text: stiletto.mcp.PARTIAL_WARNING }) }
+        for l in t.text().lines() { lines.push(Line { text: l.clone() }) }
+        [Page { title: "Calls", lines }]
+    } else {
+        code_pages(stiletto.mcp.runtime_of(stiletto.mcp.load(s, target, "latest")?)?)
+    }
+    let b = new_browser(pages)
+    let config = tui.RunConfig { title: "stiletto" }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Msg>(16)
+    defer std.sync.Channel.release(inbox)
+    let status = tui.run(
+        mut rt, mut b, config, wake, inbox,
+        { mut b, mut v => draw(mut b, mut v) },
+        { _, move _m => tui.Action.None },
+        { mut b, ev, _ => on_key(mut b, ev) },
+    )
+    if status == 0 { 0 } else { 1 }
+}
+
+test "the browser follows a finding to its code" {
+    // CALLER, SELFDESTRUCT
+    let b = new_browser(code_pages([0x33, 0xff]))
+    let app = tui.TestApp.new<Msg>(100, 12)
+    app.draw { mut v => draw(mut b, mut v) }
+    assert app.contains("unprotected-selfdestruct")
+    follow(mut b)
+    assert b.page == 2 && b.cursor[2] == 1
+    app.draw { mut v => draw(mut b, mut v) }
+    assert app.contains("> 0x0001  SELFDESTRUCT")
+}

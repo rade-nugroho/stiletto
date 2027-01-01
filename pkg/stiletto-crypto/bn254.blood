@@ -1,0 +1,62 @@
+namespace stiletto.crypto
+
+// The alt_bn128 precompiles' encodings (EIP-196, EIP-197). `None` marks input they reject.
+
+/// 3 / (9 + u) in Montgomery form.
+priv const BN_B2: [[u64; 4]; 2] = [
+    [0x3bf938e377b802a8, 0x20b1b273633535d, 0x26b7edf049755260, 0x2514c6324384a86d],
+    [0x38e7ecccd1dcff67, 0x65f0b37d93ce0d3e, 0xd749d0dd22ac00aa, 0x141b9ce4a688d4d],
+]
+priv const BN_R: [u64; 4] = [0x43e1f593f0000001, 0x2833e84879b97091, 0xb85045b68181585d, 0x30644e72e131a029]
+
+priv fn read_bn(b: [u8]) -> Option<Fp4<BnP>> requires b.len() == 32 { Fp4.from_word(uint.U256.from_be_slice(b) ?? uint.U256.ZERO) }
+
+priv fn read_bn_g1(b: [u8]) -> Option<Affine<Fp4<BnP>>> requires b.len() == 64 {
+    let .Some(x) = read_bn(b[0..32]) else { return .None }
+    let .Some(y) = read_bn(b[32..64]) else { return .None }
+    check_point(x, y, Fp4.from_word<BnP>(uint.U256.from_u64(3)) ?? Field.zero())
+}
+
+/// The imaginary part comes first.
+priv fn read_bn_g2(b: [u8]) -> Option<Affine<Fp2<Fp4<BnP>>>> requires b.len() == 128 {
+    let .Some(xi) = read_bn(b[0..32]) else { return .None }
+    let .Some(xr) = read_bn(b[32..64]) else { return .None }
+    let .Some(yi) = read_bn(b[64..96]) else { return .None }
+    let .Some(yr) = read_bn(b[96..128]) else { return .None }
+    let twist_b = Fp2<Fp4<BnP>> { a: Fp4<BnP> { v: BN_B2[0] }, b: Fp4<BnP> { v: BN_B2[1] } }
+    let p = check_point(Fp2<Fp4<BnP>> { a: xr, b: xi }, Fp2<Fp4<BnP>> { a: yr, b: yi }, twist_b)
+    if p is .Some(q) && !q.to_point().mul(BN_R, Field.zero()).is_infinity() { return .None }
+    p
+}
+
+priv fn write_bn_g1(p: Point<Fp4<BnP>>) -> Vec<u8> {
+    let a = p.to_affine()
+    let out: Vec<u8> = []
+    out.push_bytes(a.x.to_word().to_be_bytes())
+    out.push_bytes(a.y.to_word().to_be_bytes())
+    out
+}
+
+pub fn bn_add(input: [u8]) -> Option<Vec<u8>> requires input.len() == 128 {
+    let .Some(p) = read_bn_g1(input[0..64]) else { return .None }
+    let .Some(q) = read_bn_g1(input[64..128]) else { return .None }
+    .Some(write_bn_g1(p.to_point().add(q.to_point(), Field.zero())))
+}
+
+pub fn bn_mul(input: [u8]) -> Option<Vec<u8>> requires input.len() == 96 {
+    let .Some(p) = read_bn_g1(input[0..64]) else { return .None }
+    .Some(write_bn_g1(p.to_point().mul(scalar(input[64..96]), Field.zero())))
+}
+
+/// Whether the encoded pairs multiply to one; no pairs count as one.
+pub fn bn_pairing(input: [u8]) -> Option<bool> {
+    if input.len() % 192 != 0 { return .None }
+    let pairs: Vec<Pair<Fp4<BnP>>> = []
+    for i in 0..input.len() / 192 {
+        let item = input[i * 192..(i + 1) * 192]
+        let .Some(p) = read_bn_g1(item[0..64]) else { return .None }
+        let .Some(q) = read_bn_g2(item[64..192]) else { return .None }
+        if !p.inf && !q.inf { pairs.push(Pair<Fp4<BnP>> { p, q }) }
+    }
+    .Some(bn_pairing_is_one(pairs))
+}

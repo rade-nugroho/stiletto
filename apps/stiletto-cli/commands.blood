@@ -1,0 +1,170 @@
+namespace stiletto.cli
+
+/// Ethereum security toolkit: trace, fork, scan and fuzz.
+@derive(cli.Command)
+@cli.Command(name: "stiletto", after_help: "TARGET is a contract address, 0x-prefixed code, or a compiled artifact's path.\nThe node's URL comes from --rpc or ETH_RPC_URL.\n")
+pub enum Command {
+    /// List a contract's functions and likely weaknesses
+    Scan {
+        @cli.Command(positional: true, value_name: "TARGET")
+        target: str
+        @cli.Command(help: "Node URL", env: "ETH_RPC_URL")
+        rpc: Option<str>
+        @cli.Command(help: "Block to read at", default: "latest")
+        block: str
+        @cli.Command(help: "Print JSON")
+        json: bool
+    }
+    /// Disassemble a contract
+    Disasm {
+        @cli.Command(positional: true, value_name: "TARGET")
+        target: str
+        @cli.Command(help: "Node URL", env: "ETH_RPC_URL")
+        rpc: Option<str>
+    }
+    /// Run a mined transaction again and show its calls
+    Trace {
+        @cli.Command(positional: true, value_name: "TX")
+        tx: str
+        @cli.Command(help: "Node URL", env: "ETH_RPC_URL")
+        rpc: Option<str>
+        @cli.Command(help: "Skip the block's earlier transactions: faster, and wrong if they matter to this one")
+        alone: bool
+        @cli.Command(help: "Print every step as EIP-3155 JSON lines, at most this many", value_name: "N")
+        steps: Option<u64>
+        @cli.Command(help: "Print JSON")
+        json: bool
+        @cli.Command(help: "Rules to run under: paris, shanghai, cancun, prague, osaka or amsterdam", value_name: "NAME")
+        fork: Option<str>
+    }
+    /// Simulate a call on the chain's state
+    Call {
+        @cli.Command(positional: true, value_name: "TO")
+        to: str
+        @cli.Command(positional: true, value_name: "SIGNATURE", help: "For example balanceOf(address)(uint256), or raw 0x data")
+        signature: str
+        @cli.Command(positional: true, value_name: "ARGS", allow_hyphen_values: true)
+        args: Vec<str>
+        @cli.Command(help: "Node URL", env: "ETH_RPC_URL")
+        rpc: Option<str>
+        @cli.Command(help: "Caller, any account", default: "0x0000000000000000000000000000000000000000")
+        from: str
+        @cli.Command(help: "Ether to send, such as 1.5ether", default: "0")
+        value: str
+        @cli.Command(help: "Block to run at", default: "latest")
+        block: str
+        @cli.Command(help: "Show the call tree")
+        trace: bool
+        @cli.Command(help: "Print JSON with the call tree")
+        json: bool
+        @cli.Command(help: "Rules to run under: paris, shanghai, cancun, prague, osaka or amsterdam", value_name: "NAME")
+        fork: Option<str>
+    }
+    /// Fuzz a contract with sequences of calls
+    Fuzz {
+        @cli.Command(positional: true, value_name: "TARGET")
+        target: str
+        @cli.Command(help: "A function to call, for targets without an ABI; repeat for more", value_name: "SIGNATURE")
+        sig: Vec<str>
+        @cli.Command(help: "Node URL", env: "ETH_RPC_URL")
+        rpc: Option<str>
+        @cli.Command(help: "Sequences to run", default: "10000")
+        runs: u64
+        @cli.Command(help: "Most calls in a sequence", default: "16")
+        depth: u64
+        @cli.Command(help: "Same seed, same run", default: "1")
+        seed: u64
+        @cli.Command(help: "An account that calls; repeat for more", value_name: "ADDRESS")
+        sender: Vec<str>
+        @cli.Command(help: "Ether to deploy an artifact with", default: "0")
+        funds: str
+        @cli.Command(help: "Do not report callers gaining ether")
+        no_profit: bool
+        @cli.Command(help: "Block to fork at", default: "latest")
+        block: str
+        @cli.Command(help: "Print JSON")
+        json: bool
+        @cli.Command(help: "Rules to run under: paris, shanghai, cancun, prague, osaka or amsterdam", value_name: "NAME")
+        fork: Option<str>
+    }
+    /// Serve a local chain over JSON-RPC, empty or forked
+    Node {
+        @cli.Command(help: "Node to fork from", value_name: "URL", env: "ETH_RPC_URL")
+        rpc: Option<str>
+        @cli.Command(help: "Start an empty chain even if ETH_RPC_URL is set")
+        empty: bool
+        @cli.Command(help: "Block to fork at", default: "latest")
+        block: str
+        @cli.Command(help: "Port on 127.0.0.1", default: "8545")
+        port: u16
+        @cli.Command(help: "Chain id of an empty chain", default: "31337")
+        chain_id: u64
+        @cli.Command(help: "Rules to run under: paris, shanghai, cancun, prague, osaka or amsterdam", value_name: "NAME")
+        fork: Option<str>
+    }
+    /// Browse a contract or a transaction's trace in the terminal
+    View {
+        @cli.Command(positional: true, value_name: "TARGET", help: "A target, or a transaction hash")
+        target: str
+        @cli.Command(help: "Node URL", env: "ETH_RPC_URL")
+        rpc: Option<str>
+    }
+    /// Serve the tools to an AI agent over the Model Context Protocol
+    Mcp {
+        @cli.Command(help: "Node URL", env: "ETH_RPC_URL")
+        rpc: Option<str>
+    }
+    /// Encode a call
+    Encode {
+        @cli.Command(positional: true, value_name: "SIGNATURE")
+        signature: str
+        @cli.Command(positional: true, value_name: "ARGS", allow_hyphen_values: true)
+        args: Vec<str>
+    }
+    /// Decode call data, return data or a signed transaction
+    Decode {
+        @cli.Command(positional: true, value_name: "DATA")
+        data: str
+        @cli.Command(positional: true, value_name: "SIGNATURE", help: "Leave out for a signed transaction; (types) for bare data")
+        signature: Option<str>
+        @cli.Command(help: "The data is what the function returned")
+        output: bool
+    }
+    /// Hash text or 0x data; a signature's selector; an EIP-191 message; an EIP-712 file
+    Hash {
+        @cli.Command(positional: true, value_name: "KIND", help: "keccak, selector, message or typed")
+        kind: str
+        @cli.Command(positional: true, value_name: "VALUE", help: "For typed, the JSON file's path")
+        value: str
+    }
+    /// Who signed a message or a hash
+    Recover {
+        @cli.Command(positional: true, value_name: "MESSAGE", help: "Text, or a 32-byte hash with --hash")
+        message: str
+        @cli.Command(positional: true, value_name: "SIGNATURE")
+        signature: str
+        @cli.Command(help: "MESSAGE is the hash that was signed")
+        hash: bool
+    }
+    /// Convert an amount between wei and ether: 1.5ether, 30gwei, 1e18
+    Unit {
+        @cli.Command(positional: true, value_name: "AMOUNT")
+        amount: str
+    }
+    /// The address CREATE or CREATE2 gives
+    Address {
+        @cli.Command(positional: true, value_name: "DEPLOYER")
+        deployer: str
+        @cli.Command(help: "For CREATE", value_name: "N")
+        nonce: Option<u64>
+        @cli.Command(help: "For CREATE2", value_name: "WORD", require: "init_hash")
+        salt: Option<str>
+        @cli.Command(help: "Keccak of the init code, for CREATE2", value_name: "HASH")
+        init_hash: Option<str>
+    }
+    /// Root and proofs of a sorted-pair Keccak Merkle tree, as OpenZeppelin verifies them
+    Merkle {
+        @cli.Command(positional: true, value_name: "LEAVES", help: "Hashed leaves")
+        leaves: Vec<str>
+    }
+}

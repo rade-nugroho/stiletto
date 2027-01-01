@@ -1,0 +1,191 @@
+namespace stiletto.fork
+
+/// A node did not give a usable answer. Never holds the URL, which often contains an API key.
+@derive(Show)
+pub struct RpcError {
+    pub what: str
+    /// The JSON-RPC error's code, when there was one.
+    pub code: i64 = 0
+}
+
+/// Codes hosts use to say that requests come too fast.
+priv fn is_pace_code(code: i64) -> bool { code == -32005 || code == 429 }
+
+/// The node does not understand the parameters' form.
+priv fn is_form_error(e: RpcError) -> bool { e.code == -32602 || e.code == -32700 || e.code == -32600 }
+
+/// One JSON-RPC call; `params` is a JSON array.
+pub struct Ask { pub method: str, pub params: str }
+
+priv const ATTEMPTS: u64 = 5
+/// Most blocks with full transactions stay well below this.
+priv const MAX_REPLY: u64 = 64 * 1024 * 1024
+
+/// Hosts that refuse take a few seconds to say so; one that says nothing for longer is asked again.
+priv fn patience() -> http.ClientTimeout { http.ClientTimeout { connect_ms: 8_000, headers_ms: 10_000, total_ms: 60_000, idle_ms: 10_000 } }
+
+priv enum Reply { Body(Vec<u8>), Again(str) }
+
+priv fn post(url: str, body: str) -> Reply needs { http.Client } fails { RpcError } {
+    let req = http.ClientRequest.post(url).with_json_body(body).with_max_response_bytes(MAX_REPLY).with_timeout(patience())
+    let r = http.Client.execute(req) catch {
+        http.ClientError.Request { kind, .. } => match kind {
+            .InvalidUrl { .. } => fail RpcError { what: "the RPC URL is not valid" }
+            .Dns { .. } => fail RpcError { what: "the RPC host name does not resolve" }
+            .Tls { .. } => fail RpcError { what: "no secure connection to the RPC host" }
+            .Connect { .. } => return .Again("cannot connect to the RPC host")
+            .Timeout { .. } => return .Again("the RPC host did not answer in time")
+            _ => return .Again("the connection to the RPC host broke")
+        }
+        http.ClientError.Response { status, .. } => return .Again("the RPC host answered HTTP $status")
+    }
+    if r.status == 429 || r.status >= 500 { return .Again("the RPC host answered HTTP ${r.status}") }
+    // Nodes report JSON-RPC errors with various statuses; the body says more when it is JSON.
+    if r.status >= 400 && !is_json(r.bytes()) { fail RpcError { what: "the RPC host answered HTTP ${r.status}" } }
+    .Body(r.bytes().to_vec())
+}
+
+/// Sends a body, waiting longer after each refusal that may pass.
+priv fn exchange(url: str, body: str) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { RpcError } {
+    let why = ""
+    for i in 0..ATTEMPTS {
+        if i > 0 { std.sys.Clock.sleep(std.time.millis((200 << i).to_i64())) }
+        match post(url, body)? {
+            .Body(b) => if is_rate_limit(b) { why = "the RPC host limits the rate of requests" } else { return b }
+            .Again(w) => why = w
+        }
+    }
+    fail RpcError { what: why }
+}
+
+/// Some hosts say so in a JSON-RPC error and not in the status.
+priv fn is_rate_limit(body: [u8]) -> bool {
+    let all = std.json.Cursor.new(body)
+    // A batch is refused whole, so its first answer tells.
+    let c = if body.len() > 0 && body[0] == '[' { (all.next_elem() ?? .None) ?? return false } else { all }
+    let error = (c.opt_field("error") ?? .None) ?? return false
+    is_pace_code(error.i64_or("code", 0) ?? 0)
+}
+
+priv fn push_call(mut w: std.json.Writer, id: u64, a: Ask) fails { RpcError } {
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.field_str("method", a.method)
+    w.field_raw("params", a.params) catch { _ => fail RpcError { what: "bad parameters for ${a.method}" } }
+    w.end_object()
+}
+
+/// The `result` of a reply, as JSON text.
+priv fn result_of(c: std.json.Cursor, method: str) -> str fails { RpcError } {
+    if (c.opt_field("error") ?? .None) is .Some(e) {
+        let text = e.str_or("message", "no message") ?? "no message"
+        fail RpcError { what: "$method: $text", code: e.i64_or("code", 0) ?? 0 }
+    }
+    let raw = try { c.field("result")?.raw()? } catch { _ => fail RpcError { what: "$method: not a JSON-RPC reply" } }
+    std.text.from_utf8_lossy(raw)
+}
+
+/// One call's result, as JSON text.
+pub fn ask(url: str, method: str, params: str) -> str needs { http.Client, std.sys.Clock } fails { RpcError } {
+    let w = std.json.Writer.new()
+    push_call(mut w, 1, Ask { method: method.clone(), params: params.clone() })?
+    let body = move w.finish()
+    let reply = exchange(url, body)?
+    result_of(std.json.Cursor.new(reply), method)?
+}
+
+/// Several calls in one request. Falls back to single requests for hosts without batches.
+pub fn ask_all(url: str, calls: Vec<Ask>) -> Vec<str> needs { http.Client, std.sys.Clock } fails { RpcError } {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for i in 0..calls.len() { push_call(mut w, i, calls[i])? }
+    w.end_array()
+    let body = move w.finish()
+    let reply = exchange(url, body)?
+    let out: Vec<Option<str>> = []
+    for _ in calls { out.push(.None) }
+    if reply.len() > 0 && reply[0] == '[' {
+        let c = std.json.Cursor.new(reply)
+        while (c.next_elem() catch { _ => .None }) is .Some(one) {
+            let id = one.u64_or("id", std.u64.MAX) ?? std.u64.MAX
+            if id >= calls.len() { continue }
+            // Some hosts refuse only part of a batch; that part is asked again below, with pauses.
+            match try result_of(one, calls[id].method) {
+                .Ok(s) => out[id] = .Some(s.clone())
+                .Err(e) => if !is_pace_code(e.code) { fail RpcError { what: e.what.clone(), code: e.code } }
+            }
+        }
+    }
+    let done: Vec<str> = []
+    for i in 0..calls.len() {
+        done.push(if out[i] is .Some(s) { s.clone() } else { ask(url, calls[i].method, calls[i].params)? })
+    }
+    done
+}
+
+priv fn is_json(b: [u8]) -> bool { b.len() > 0 && (b[0] == '{' || b[0] == '[') }
+
+/// Calls per request when many answers are wanted at once.
+priv const PER_BATCH: u64 = 100
+priv const MOST_AT_ONCE: u64 = 8
+
+/// How many requests a host takes at a time. Free ones punish a second with seconds of waiting, others gladly take
+/// eight, so this starts at one, doubles while all goes well, and after a refusal stays at one and leaves gaps.
+@derive(Copy)
+priv struct Pace { at_once: u64, most: u64, gap_ms: i64 }
+
+priv fn new_pace() -> Pace { Pace { at_once: 1, most: MOST_AT_ONCE, gap_ms: 0 } }
+
+/// Answers to many independent questions. One that fails twice is `None`: this is for reading ahead.
+priv fn ask_ahead(url: str, calls: Vec<Ask>, mut pace: Pace) -> Vec<Option<str>> needs { http.Client, std.sys.Clock } {
+    let out: Vec<Option<str>> = []
+    for _ in calls { out.push(.None) }
+    // First calls of the batches still to send, and how often each was tried.
+    let waiting: std.VecDeque<(u64, u64)> = std.VecDeque.new()
+    let from: u64 = 0
+    while from < calls.len() {
+        waiting.push_back((from, 0))
+        from += PER_BATCH
+    }
+    while !waiting.is_empty() {
+        let sent: Vec<(u64, u64)> = []
+        let requests: Vec<http.ClientRequest> = []
+        while sent.len() < pace.at_once && waiting.pop_front() is .Some(b) {
+            let w = std.json.Writer.new()
+            w.begin_array()
+            for i in b.0..std.num.min(b.0 + PER_BATCH, calls.len()) { push_call(mut w, i, calls[i]) ?? () }
+            w.end_array()
+            let body = move w.finish()
+            requests.push(http.ClientRequest.post(url).with_json_body(body).with_max_response_bytes(MAX_REPLY).with_timeout(patience()))
+            sent.push(b)
+        }
+        if pace.gap_ms > 0 { std.sys.Clock.sleep(std.time.millis(pace.gap_ms)) }
+        let replies = http.Client.execute_all(requests, pace.at_once)
+        let refused = false
+        for k in 0..replies.len() {
+            if replies[k] is .Ok(r) && r.is_ok() && !is_rate_limit(r.bytes()) {
+                if take_answers(r.bytes(), calls, mut out) { continue }
+            }
+            refused = true
+            if sent[k].1 == 0 { waiting.push_back((sent[k].0, 1)) }
+        }
+        if refused { pace = Pace { at_once: 1, most: 1, gap_ms: std.num.clamp(pace.gap_ms * 2, 100, 400) } } else { pace.at_once = std.num.min(pace.at_once * 2, pace.most) }
+    }
+    out
+}
+
+/// False when the host refused some of them for coming too fast.
+priv fn take_answers(body: [u8], calls: Vec<Ask>, mut out: Vec<Option<str>>) -> bool {
+    let whole = true
+    let c = std.json.Cursor.new(body)
+    while (c.next_elem() catch { _ => .None }) is .Some(one) {
+        let id = one.u64_or("id", std.u64.MAX) ?? std.u64.MAX
+        if id >= calls.len() { continue }
+        match try result_of(one, calls[id].method) {
+            .Ok(s) => out[id] = .Some(s.clone())
+            .Err(e) => if is_pace_code(e.code) { whole = false }
+        }
+    }
+    whole
+}

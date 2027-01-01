@@ -1,0 +1,7 @@
+/// `stiletto.codec`: hex, Keccak selectors, RLP, the Solidity ABI, EIP-191 and EIP-712.
+Package {
+    name: "stiletto-codec"
+    src: "."
+    caps: []
+    deps: [Dep { name: "uint", source: .Blood }]
+}

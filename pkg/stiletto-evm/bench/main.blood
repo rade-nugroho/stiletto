@@ -1,0 +1,26 @@
+namespace stiletto.bench
+
+priv const LOOPS: [(str, str); 7] = [
+    ("add", "600360050260070150"), ("div", "6005600760030960030450"), ("dup", "5f5f5f82919050505050")
+    ("memory", "600160805260805150"), ("keccak", "60205f2050"), ("sload", "5f5450"), ("call", "5f5f5f5f5f60995af150")
+]
+priv const GAS: u64 = 450_000_000
+
+/// Runs each loop until its gas is gone and prints the speed.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, stiletto.evm.StateError, std.Malformed } {
+    provide { stiletto.evm.StateAccess.Empty } {
+        for l in LOOPS {
+            let code = "5b"
+            for _ in 0..40 { code.push(l.1) }
+            code.push("5f56")
+            let m = stiletto.evm.Machine.new(std.crypto.SipKey.from_bytes([1; 16]))
+            let to = stiletto.codec.Address.from_low_u64(0x1000)
+            m.world.set_code(to, stiletto.codec.from_hex(code)?)?
+            let _ = m.world.finish_tx()
+            let p = stiletto.evm.Blind {}
+            let start = std.perf.now_ns()
+            let _ = m.send(stiletto.evm.BlockEnv {}, stiletto.evm.Call { to: .Some(to), gas: GAS }, mut p)?
+            std.sys.Stdio.write_out("${l.0} ${GAS * 1000 / (std.perf.now_ns() - start)} Mgas/s\n")?
+        }
+    }
+}

@@ -1,0 +1,99 @@
+namespace stiletto.mcp
+
+/// A tool could not do what it was asked; `what` is meant for whoever asked.
+@derive(Show)
+pub struct ToolError { pub what: str }
+
+priv fn no(what: str) -> ToolError { ToolError { what: what.clone() } }
+
+/// What every tool works with. Only whoever starts the program sets these.
+pub struct Setup {
+    /// A node's JSON-RPC URL. Tools never take one from their arguments.
+    pub rpc: Option<str> = .None
+    /// SQLite file for chain reads.
+    pub cache: Option<str> = .None
+    /// Overrides the rules a block's chain and time imply.
+    pub fork: Option<stiletto.codec.Fork> = .None
+    /// Seeds the hash tables.
+    pub key: std.crypto.SipKey
+}
+
+/// Code to look at, from an address, hex or a compiler's artifact.
+pub struct Loaded {
+    pub address: Option<stiletto.codec.Address> = .None
+    /// Runtime code; empty for an artifact without any.
+    pub code: Vec<u8> = []
+    /// Creation code, which only artifacts have.
+    pub creation: Vec<u8> = []
+    pub methods: Vec<stiletto.codec.abi.Method> = []
+}
+
+priv const MAX_CODE_HEX: u64 = 4 * 1024 * 1024
+
+pub fn Setup.url(s: Setup) -> str fails { ToolError } {
+    s.rpc.clone() ?? fail no("this needs a node: start stiletto with --rpc URL or set ETH_RPC_URL")
+}
+
+priv fn rpc_failed(e: stiletto.fork.RpcError) -> ToolError { ToolError { what: e.what.clone() } }
+priv fn state_failed(e: stiletto.evm.StateError) -> ToolError { ToolError { what: e.what.clone() } }
+
+pub fn parse_address(s: str) -> stiletto.codec.Address fails { ToolError } {
+    stiletto.codec.address_from_hex(s.trim()) catch { _ => fail no("not an address: $s") }
+}
+
+pub fn parse_hex(s: str) -> Vec<u8> fails { ToolError } {
+    let t = s.trim_view()
+    stiletto.codec.from_hex(t) catch { _ => fail no("not hex data") }
+}
+
+/// An `0x` address reads the code from the node; other hex is the code; anything else is a file with hex or a Foundry,
+/// Hardhat or solc JSON artifact.
+pub fn load(s: Setup, target: str, block: str) -> Loaded needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ToolError } {
+    let t: str = target.trim_view().to_owned()
+    if t.len() == 42 && t.starts_with("0x") {
+        let address = parse_address(t)?
+        let tag = stiletto.fork.block_tag(block) catch { e => fail rpc_failed(e) }
+        let url = s.url()?
+        let got = stiletto.fork.ask(url, "eth_getCode", "[\"${address.hex()}\",\"$tag\"]") catch { e => fail rpc_failed(e) }
+        let code = stiletto.codec.read_data(std.json.Cursor.new(got), "code") catch { _ => fail no("the node sent bad code") }
+        if code.is_empty() { fail no("$t has no code at block $block") }
+        return Loaded { address: .Some(address), code }
+    }
+    if t.starts_with("0x") { return Loaded { code: parse_hex(t)? } }
+    // A device or a pipe may never end, and standard input is the MCP connection.
+    let about = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(t)) catch { _ => fail no("not 0x-prefixed hex, and not a file that can be read: $t") }
+    if !(about.kind is .File) { fail no("not a regular file: $t") }
+    if about.len > 64 * 1024 * 1024 { fail no("$t is too large") }
+    let file = std.sys.Fs.read(t) catch { _ => fail no("not 0x-prefixed hex, and not a file that can be read: $t") }
+    let text = std.text.from_utf8_lossy(file)
+    if text.trim_view().starts_with("{") { return artifact(text)? }
+    if text.len() > MAX_CODE_HEX { fail no("$t is too large") }
+    Loaded { code: parse_hex(text)? }
+}
+
+/// `bytecode` and `deployedBytecode`, as `{object}` in Foundry's files and as text in Hardhat's.
+priv fn artifact(text: str) -> Loaded fails { ToolError } {
+    let c = std.json.Cursor.new(text)
+    let .Some(abi) = (c.opt_field("abi") ?? .None) else { fail no("the JSON file has no `abi`; give a compiled contract's artifact") }
+    let methods = stiletto.codec.abi.methods(abi) catch { _ => fail no("the artifact's `abi` cannot be read") }
+    let creation = artifact_code(c, "bytecode")?
+    Loaded { code: artifact_code(c, "deployedBytecode")?, creation, methods }
+}
+
+priv fn artifact_code(c: std.json.Cursor, name: str) -> Vec<u8> fails { ToolError } {
+    let .Some(f) = (c.opt_field(name) ?? .None) else { return [] }
+    let text = f.as_str() catch { _ => f.str_or("object", "") ?? "" }
+    // Placeholders such as `__$..$__` stand where a library's address belongs.
+    stiletto.codec.from_hex(text) catch { _ => fail no("`$name` needs its libraries linked first") }
+}
+
+/// The function a signature such as `transfer(address,uint256)` names.
+pub fn parse_function(signature: str) -> stiletto.codec.abi.Function fails { ToolError } {
+    stiletto.codec.abi.Function.parse(signature) catch { e => fail no("bad signature `$signature`: $e") }
+}
+
+pub fn encode_call(signature: str, args: Vec<str>) -> Vec<u8> fails { ToolError } {
+    let f = parse_function(signature)?
+    let values = f.parse_args(args) catch { e => fail no("the arguments do not fit `${f.signature()}`: $e") }
+    f.encode_call(values) catch { e => fail no("the arguments do not fit `${f.signature()}`: $e") }
+}

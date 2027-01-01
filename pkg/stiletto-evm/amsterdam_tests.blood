@@ -1,0 +1,200 @@
+namespace stiletto.evm
+
+// Conservation of ether under Amsterdam's two kinds of gas. Drives
+// `Machine.apply` with crafted transactions that stress state gas (EIP-8037): new-slot
+// SSTOREs, slot clearing (refund + credit_state), reverts (restore_state), nested calls
+// (lend_state/repay_state) and account creation, across gas limits that span the
+// MAX_TX_GAS reservoir boundary. With base_fee = 0 nothing is burned, so total ETH over
+// every touched account is invariant. Reaching the assertion at all proves none of the
+// gas subtractions trapped.
+
+priv const FROM: u64 = 0xf0
+priv const BENE: u64 = 0xbe
+// Every account any test can move ether between; the sum over these is conserved.
+priv const ACCOUNTS: [u64; 11] = [0xf0, 0xbe, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xdd, 0x99]
+
+priv fn ams_env() -> BlockEnv {
+    BlockEnv {
+        fork: .Amsterdam, chain_id: 1, number: 1, timestamp: 1
+        beneficiary: who(BENE), gas_limit: 4_000_000_000, base_fee: uint.U256.ZERO
+        slot: 1
+    }
+}
+
+priv fn p8(mut code: Vec<u8>, v: u64) {
+    code.push(0x67)
+    code.push_u64_be(v)
+}
+
+/// Writes slots 0..set to 1, then slots 0..clear back to 0, then STOP (or REVERT).
+priv fn sstore_churn(set: u64, clear: u64, revert: bool) -> Vec<u8> {
+    let c: Vec<u8> = []
+    for i in 0..set { p8(mut c, 1); p8(mut c, i); c.push(0x55) }
+    for i in 0..clear { p8(mut c, 0); p8(mut c, i); c.push(0x55) }
+    if revert { p8(mut c, 0); p8(mut c, 0); c.push(0xfd) } else { c.push(0x00) }
+    c
+}
+
+/// Outer: CALL inner with `fwd` wei and all forwardable gas, then SSTORE a new slot, STOP.
+priv fn nested_caller(inner: u64, fwd: u64) -> Vec<u8> {
+    let c: Vec<u8> = []
+    p8(mut c, 0); p8(mut c, 0); p8(mut c, 0); p8(mut c, 0)  // out_len, out_at, in_len, in_at
+    p8(mut c, fwd)     // value
+    p8(mut c, inner)   // to
+    c.push(0x5a)       // GAS
+    c.push(0xf1)       // CALL
+    c.push(0x50)       // POP
+    p8(mut c, 7); p8(mut c, 50); c.push(0x55) // SSTORE new slot
+    c.push(0x00)
+    c
+}
+
+priv fn tx_to(to: u64, gas_limit: u64, value: u64) -> stiletto.codec.Transaction {
+    stiletto.codec.Transaction {
+        ty: 0, chain_id: .None, nonce: 0, max_fee: uint.U256.ONE, priority_fee: uint.U256.ONE
+        gas_limit, to: .Some(who(to)), value: uint.U256.from_u64(value), data: []
+        access_list: [], max_blob_fee: uint.U256.ZERO, blob_hashes: [], authorizations: []
+        y_parity: 0, r: uint.U256.ZERO, s: uint.U256.ZERO
+    }
+}
+
+priv fn ams_setup(contracts: Vec<(u64, Vec<u8>)>) -> Machine needs { StateAccess } fails { StateError } {
+    let m = Machine.new(KEY)
+    m.world.set_balance(who(FROM), uint.U256.ONE.shl(100))?
+    for c in contracts { m.world.set_code(who(c.0), c.1)? }
+    let _ = m.world.finish_tx()
+    m
+}
+
+priv fn total(mut m: Machine) -> uint.U256 needs { StateAccess } fails { StateError } {
+    let sum = uint.U256.ZERO
+    for a in ACCOUNTS { sum = sum.wrapping_add(m.world.balance(who(a))?) }
+    sum
+}
+
+/// Runs one tx; checks no trap (reaching here), gas_used in range, and ETH conserved.
+priv fn check_apply(mut m: Machine, tx: stiletto.codec.Transaction) -> Applied
+    needs { StateAccess } fails { StateError }
+{
+    let before = total(mut m)?
+    let blind = Blind {}
+    let a = match m.apply(ams_env(), tx, who(FROM), mut blind)? {
+        .Ok(x) => x
+        .Err(_) => { assert false; fail StateError { what: "refused" } }
+    }
+    assert a.gas_used <= tx.gas_limit
+    assert total(mut m)? == before
+    a
+}
+
+// gas_limit values spanning the MAX_TX_GAS (16,777,216) reservoir boundary.
+priv const BELOW: u64 = 10_000_000       // reservoir = 0
+priv const AT: u64 = 16_777_216          // reservoir = 0, exactly at the cap
+priv const JUST: u64 = 16_777_316        // reservoir = 100: state gas must spill to ordinary gas
+priv const BIG: u64 = 2_000_000_000      // large reservoir
+
+test "Amsterdam gas: new-slot churn conserves across the reservoir boundary" {
+    for gl in [BELOW, AT, JUST, BIG] {
+        provide { StateAccess.Empty } {
+            let m = ams_setup([(0xc0, sstore_churn(40, 20, false))])?
+            let a = check_apply(mut m, tx_to(0xc0, gl, 0))?
+            assert a.status is .Success
+            assert a.block_gas > 0
+        }
+    }
+}
+
+test "Amsterdam gas: revert after many SSTOREs restores state gas without trapping" {
+    for gl in [JUST, BIG] {
+        provide { StateAccess.Empty } {
+            let m = ams_setup([(0xc1, sstore_churn(50, 0, true))])?
+            let a = check_apply(mut m, tx_to(0xc1, gl, 0))?
+            assert a.status is .Reverted
+        }
+    }
+}
+
+test "Amsterdam gas: nested call lends and repays state gas, conserves" {
+    for gl in [JUST, BIG] {
+        provide { StateAccess.Empty } {
+            let m = ams_setup([(0xc2, nested_caller(0xc3, 0)), (0xc3, sstore_churn(30, 10, false))])?
+            let a = check_apply(mut m, tx_to(0xc2, gl, 0))?
+            assert a.status is .Success
+        }
+    }
+}
+
+test "Amsterdam gas: value call that creates an account, and the same when the child reverts" {
+    provide { StateAccess.Empty } {
+        let m = ams_setup([(0xc4, nested_caller(0xdd, 5))])?
+        let a = check_apply(mut m, tx_to(0xc4, JUST, 10))?
+        assert a.status is .Success
+    }
+    provide { StateAccess.Empty } {
+        let m = ams_setup([(0xc6, nested_caller(0xc5, 5)), (0xc5, sstore_churn(5, 0, true))])?
+        let a = check_apply(mut m, tx_to(0xc6, JUST, 10))?
+        assert a.status is .Success
+    }
+}
+
+// base_fee > 0: the burn leaves the system, so total ETH drops by exactly gas_used * base_fee.
+priv fn ams_env_fee(bf: u64) -> BlockEnv {
+    let e = ams_env()
+    e.base_fee = uint.U256.from_u64(bf)
+    e
+}
+
+test "Amsterdam gas: burn accounting with base_fee > 0 is exact" {
+    for gl in [JUST, BIG] {
+        provide { StateAccess.Empty } {
+            let m = ams_setup([(0xc0, sstore_churn(40, 20, false))])?
+            // price (max_fee) = 100 >= base_fee 40, so the tx is valid; tip = used*(100-40).
+            let tx = stiletto.codec.Transaction {
+                ty: 0, chain_id: .None, nonce: 0, max_fee: uint.U256.from_u64(100), priority_fee: uint.U256.from_u64(100)
+                gas_limit: gl, to: .Some(who(0xc0)), value: uint.U256.ZERO, data: []
+                access_list: [], max_blob_fee: uint.U256.ZERO, blob_hashes: [], authorizations: []
+                y_parity: 0, r: uint.U256.ZERO, s: uint.U256.ZERO
+            }
+            let env = ams_env_fee(40)
+            let before = total(mut m)?
+            let blind = Blind {}
+            let a = match m.apply(env, tx, who(FROM), mut blind)? {
+                .Ok(x) => x
+                .Err(_) => { assert false; fail StateError { what: "refused" } }
+            }
+            let burned = uint.U256.from_u64(a.gas_used).wrapping_mul(uint.U256.from_u64(40))
+            assert total(mut m)?.wrapping_add(burned) == before
+        }
+    }
+}
+
+test "state gas returns to where it came from" {
+    let gas: u64 = 1000
+    let s = StateGas { left: 300, base: 300 }
+    assert charge_state(mut gas, mut s, 500) && gas == 800 && s.left == 0 && s.spilled == 200
+    assert !charge_state(mut gas, mut s, 801) && gas == 800
+    credit_state(mut gas, mut s, 250)
+    assert gas == 1000 && s.left == 50 && s.spilled == 0
+    assert charge_state(mut gas, mut s, 100) && gas == 950
+    restore_state(mut gas, mut s)
+    assert gas == 1000 && s.left == 300 && s.spilled == 0
+}
+
+test "a transfer makes an account, leaves a log and can be taken back" {
+    provide { StateAccess.Empty } {
+        let m = ams_setup([])?
+        let s = m.world.snapshot()
+        for _ in 0..2 {
+            let t = CallTracer.new()
+            let .Ok(a) = m.apply(ams_env(), tx_to(0xdd, 21000 + NEW_ACCOUNT, 5), who(FROM), mut t)? else { fail StateError { what: "refused" } }
+            assert a.status is .Success && a.gas_used == 21000 + NEW_ACCOUNT && a.block_gas == NEW_ACCOUNT
+            assert a.logs.len() == 1 && a.logs[0].address == SYSTEM && t.calls[0].events.len() == 1
+            m.world.restore(s)
+            assert m.world.balance(who(0xdd))?.is_zero()
+        }
+        // Without the gas for a new account it fails, and is still charged.
+        let t = CallTracer.new()
+        let .Ok(poor) = m.apply(ams_env(), tx_to(0xdd, 21000, 5), who(FROM), mut t)? else { fail StateError { what: "refused" } }
+        assert poor.status == Status.Halted(.OutOfGas) && poor.gas_used == 21000 && t.calls.len() == 1
+    }
+}

@@ -1,0 +1,409 @@
+namespace stiletto.crypto
+
+priv fn hx(s: str) -> Vec<u8> { stiletto.codec.from_hex(s) ?? [] }
+priv fn word(s: str) -> uint.U256 { uint.U256.parse_hex(s) ?? uint.U256.ZERO }
+
+priv fn secp_g() -> Point<SecpFe> {
+    Point<SecpFe> {
+        x: SecpFe { v: SECP_GX }
+        y: SecpFe { v: SECP_GY }
+        z: Field.one()
+    }
+}
+
+// The signature in EIP-155's worked example, made with the key 0x4646...46.
+test "secp256k1 recovers and signs the EIP-155 example" {
+    let hash = stiletto.codec.b256_from_hex("0xdaf5a779ae972f972197303d7b574746c7ef83eadac0f2791ad23db92e4c8e53")?
+    let key = word("4646464646464646464646464646464646464646464646464646464646464646")
+    let sig = sign(hash, key)?
+    assert sig.r == word("28ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276")
+    assert sig.s == word("67cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83")
+    assert sig.y_parity == 0
+    assert recover_address(hash, sig) == .Some(stiletto.codec.address_from_hex("0x9d8a62f656a8d1615c1294fd71e9cfb3e4855a4f")?)
+    assert recover(hash, sig) == .Some(public_key(key)?)
+}
+
+test "secp256k1 refuses out-of-range values" {
+    let hash = stiletto.codec.B256.ZERO
+    assert recover(hash, Signature { r: uint.U256.ZERO, s: uint.U256.ONE, y_parity: 0 }) is .None
+    assert recover(hash, Signature { r: uint.U256.ONE, s: secp_order(), y_parity: 0 }) is .None
+    assert (try { public_key(secp_order())? }) is .Err(.InvalidSecret)
+    assert (try { ecdh(uint.U256.ONE, PublicKey { bytes: [1; 64] })? }) is .Err(.InvalidPoint)
+}
+
+test "compressed keys come back whole" {
+    for n in 1..40u64 {
+        let k = public_key(uint.U256.from_u64(n))?
+        assert decompress(k.compress())? == k
+    }
+    let g = public_key(uint.U256.ONE)?.compress()
+    assert g[0] == 2 && g[1..33] == hx("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
+    g[0] = 4
+    assert (try { decompress(g)? }) is .Err(.InvalidPoint) && (try { decompress([])? }) is .Err(.InvalidPoint)
+    // 5 is not the x of any point, and the last value is not below the field's modulus.
+    let bad: [u8; 33] = [0; 33]
+    bad[0] = 2
+    bad[32] = 5
+    assert (try { decompress(bad)? }) is .Err(.InvalidPoint)
+    assert (try { decompress([255; 33])? }) is .Err(.InvalidPoint)
+    let high: [u8; 33] = [255; 33]
+    high[0] = 3
+    assert (try { decompress(high)? }) is .Err(.InvalidPoint)
+}
+
+test "signatures are verified without a recovery id" {
+    let hash = stiletto.codec.keccak(b"record")
+    let key = uint.U256.from_u64(77)
+    let sig = sign(hash, key)?
+    let k = public_key(key)?
+    assert verify(hash, sig.r, sig.s, k) && !verify(stiletto.codec.B256.ZERO, sig.r, sig.s, k)
+    assert !verify(hash, sig.r, sig.s, public_key(uint.U256.ONE)?) && !verify(hash, sig.r, secp_order().wrapping_sub(sig.s), k)
+    assert !verify(hash, uint.U256.ZERO, uint.U256.ZERO, k)
+}
+
+// x coordinates that only the curve's twist has, of points with order 3, 13 and 3319 there. The
+// multiplication starts before the root shows this, and meets equal points and infinity on the way.
+test "recovery refuses an x that is not on the curve" {
+    for x in ["7cf24bd3b5eb4f5a53f61dce2f38b063567891e6053a6049f631b90fdc6cbb93", "4b11c45cc1bb2c2f82db5d12c7814abd58c342fcbda0040e9303a3a65b6dba66", "29b5939a897c52667541de172467aba5b2afb4b9175aa7054493f69436b931f7"] {
+        for s in [uint.U256.ONE, word("67cbe9d8997f761aecb703304b3800ccf555c9f3dc64214b297fb1966a3b6d83")] {
+            assert recover(stiletto.codec.B256.from_word(word(x)), Signature { r: word(x), s, y_parity: 1 }) is .None
+        }
+    }
+}
+
+test "ECDH agrees from both sides" {
+    let a = uint.U256.from_u64(0x1234567)
+    let b = word("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
+    assert ecdh(a, public_key(b)?)? == ecdh(b, public_key(a)?)?
+}
+
+// The vectors that Bitcoin and Trezor implementations share for RFC 6979 on this curve.
+test "signatures use the RFC 6979 nonce" {
+    let n = secp_order()
+    let cases = [
+        (uint.U256.ONE, "Satoshi Nakamoto", "934b1ea10a4b3c1757e2b0c017d0b6143ce3c9a7e6a4a49860d7a6ab210ee3d8", "2442ce9d2b916064108014783e923ec36b49743e2ffa1c4496f01a512aafd9e5")
+        (uint.U256.ONE, "All those moments will be lost in time, like tears in rain. Time to die...", "8600dbd41e348fe5c9465ab92d23e3db8b98b873beecd930736488696438cb6b", "547fe64427496db33bf66019dacbf0039c04199abb0122918601db38a72cfc21")
+        (n.wrapping_sub(uint.U256.ONE), "Satoshi Nakamoto", "fd567d121db66e382991534ada77a6bd3106f0a1098c231e47993447cd6af2d0", "6b39cd0eb1bc8603e159ef5c20a5c8ad685a45b06ce9bebed3f153d10d93bed5")
+        (word("f8b8af8ce3c7cca5e300d33939540c10d45ce001b8f252bfbc57ba0342904181"), "Alan Turing", "7063ae83e7f62bbb171798131b4a0564b956930092b33b07b395615d9ec7e15c", "58dfcc1e00a35e1572f366ffe34ba0fc47db1e7189759b9fb233c5b05ab388ea")
+    ]
+    for c in cases {
+        let hash = stiletto.codec.B256 { bytes: std.crypto.sha256(std.bytes.of_str(c.1)) }
+        let sig = sign(hash, c.0)?
+        assert sig.r == word(c.2) && sig.s == word(c.3)
+        assert recover(hash, sig) == .Some(public_key(c.0)?)
+    }
+}
+
+test "secret multiplication agrees with plain windows, at the edges too" {
+    let n = secp_order()
+    let zero: SecpFe = Field.zero()
+    let ks: Vec<uint.U256> = [uint.U256.ONE, uint.U256.from_u64(2), uint.U256.from_u64(16), uint.U256.from_limbs([0x1111_1111_1111_1111; 4]), n.shr(1), n.shr(1).wrapping_add(uint.U256.ONE), n.wrapping_sub(uint.U256.from_u64(2)), n.wrapping_sub(uint.U256.ONE)]
+    for i in 0..24 { ks.push(uint.U256.from_be_bytes(std.crypto.keccak256([i.to_u8(), 3])).shr(i * 10 + 1)) }
+    let q = secp_g().mul([987654321], zero)
+    let parities: u64 = 0
+    for k in ks {
+        assert public_key(k)? == export_point(secp_g().mul(k.to_limbs(), zero))
+        // A peer's key and its negation differ in parity alone, which an x coordinate does not show.
+        let shared = secp_word(q.mul(k.to_limbs(), zero).to_affine().x)
+        for y in [q.y, neg(q.y)] {
+            let peer = export_point(Point<SecpFe> { x: q.x, y, z: q.z })
+            parities |= 1u64 << (peer.bytes[63] & 1).to_u64()
+            assert ecdh(k, peer)? == stiletto.codec.B256.from_word(shared)
+        }
+        q = q.double(zero)
+    }
+    assert parities == 3
+}
+
+test "secrets outside 1..n are refused" {
+    let peer = public_key(uint.U256.ONE)?
+    for k in [uint.U256.ZERO, secp_order(), secp_order().wrapping_add(uint.U256.ONE), uint.U256.from_limbs([std.u64.MAX; 4])] {
+        assert (try { public_key(k)? }) is .Err(.InvalidSecret)
+        assert (try { ecdh(k, peer)? }) is .Err(.InvalidSecret)
+        assert (try { sign(stiletto.codec.B256.ZERO, k)? }) is .Err(.InvalidSecret)
+    }
+}
+
+priv fn check_hidden<M: Mod4>() -> bool {
+    let m = Fp4.modulus<M>()
+    let values: Vec<uint.U256> = [uint.U256.ZERO, uint.U256.ONE, m.shr(1), m.shr(1).wrapping_add(uint.U256.ONE), m.wrapping_sub(uint.U256.ONE), m, uint.U256.from_limbs([std.u64.MAX; 4])]
+    for i in 0..20 { values.push(uint.U256.from_be_bytes(std.crypto.keccak256([i.to_u8(), 4])).shr(i * 12)) }
+    for x in values {
+        let (a, c) = (hide<M>(x), Fp4.from_word_reduced<M>(x))
+        if reveal(Field.inv(a)) != Field.inv(c).to_word() || reveal(sqr(a)) != sqr(c).to_word() { return false }
+        for y in values {
+            let (b, d) = (hide<M>(y), Fp4.from_word_reduced<M>(y))
+            if reveal(Field.mul(a, b)) != Field.mul(c, d).to_word() { return false }
+            if reveal(Field.add(a, b)) != Field.add(c, d).to_word() { return false }
+            if reveal(Field.sub(a, b)) != Field.sub(c, d).to_word() { return false }
+        }
+    }
+    true
+}
+
+test "masked arithmetic agrees with Montgomery arithmetic" { assert check_hidden<SecpP>() && check_hidden<SecpN>() }
+
+test "a high s is flipped and a low one kept" {
+    let half = uint.U256.from_limbs(SECP_HALF_N)
+    for s in [uint.U256.ONE, half, half.wrapping_add(uint.U256.ONE), half.wrapping_add(uint.U256.ONE.shl(64)), half.wrapping_sub(uint.U256.ONE.shl(64)), secp_order().wrapping_sub(uint.U256.ONE)] {
+        let (low, flipped) = low_s(s)
+        assert low == if is_high_s(s) { secp_order().wrapping_sub(s) } else { s }
+        assert (flipped == 1) == is_high_s(s)
+    }
+}
+
+test "RIPEMD-160 vectors" {
+    assert stiletto.codec.to_hex(ripemd160(b"")) == "0x9c1185a5c5e9fc54612808977ee8f548b2258d31"
+    assert stiletto.codec.to_hex(ripemd160(b"abc")) == "0x8eb208f7e05d987a9b044a8e98c6b087f15a0bfc"
+    assert stiletto.codec.to_hex(ripemd160(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")) == "0x12a053384a9c0c88e405a06c27dcf49ada62eb2b"
+}
+
+test "BLAKE2f hashes abc like BLAKE2b-512" {
+    let h = BLAKE_IV
+    h[0] ^= 0x01010040
+    let m: [u64; 16] = [0; 16]
+    m[0] = 0x636261
+    let out = blake2f(12, h, m, 3, 0, true)
+    let want = std.crypto.blake2b_512(b"abc")
+    for i in 0..64 { assert (out[i / 8] >> (i % 8 * 8)).to_u8() == want[i] }
+}
+
+priv fn check_modexp(b: str, e: str, m: str, want: str) -> bool {
+    stiletto.codec.to_hex(modexp(hx(b), hx(e), hx(m))) == want
+}
+
+test "modexp with odd, even and power-of-two moduli" {
+    assert check_modexp("0x29a8e9146513270e269e0d37", "0x0034128b2f330c5c7fd0", "0xf2a74de452e6b439", "0xd8c97303716b7f4f")
+    assert check_modexp("0x1b2b52898d116ece1738f7d93d9c172411e20b8f6b0d549b6f03675a1600a35a099950d8", "0x0024d3ac94af0f21ddb6", "0xb6f675cc81e74ef5e8e25d940ed904759531985d5d9dc9f81818e811892f902b", "0x93f2c9d213bff6ac915967a814c76dc69f41d8ea1f3374d4bdb49733ed7f3d9c")
+    assert check_modexp("0x002f301850c5a38fd547923a736994e3bf911a61dbe22e44158bae97ba94d0eda82f8f6d05584ef8aa38922766581e27a1c08a6a63ec24ede6a46b4cb2424a23d5962217bead", "0x002d8c38fb2918f135d2", "0x01b78e81973e0becd7b03898d190f9ebdacc0cb1e29c658cda1495e60af593bd04cf0fd630f1f29d0da9953f48f1a09f76b5a170b33839263059f28c105d1fb17c23", "0x01a94c66bffdac69cd6867ff99fac59c0ae83a842fd6e150f97487271f74904e96ec37bd7e71074ffe7002c89c24ff0cf8db38db98db81de4bb4d9256ebb35d36bc0")
+    assert check_modexp("0x132f61eb5c90a9587403e430ec66a78795e761d17731af10506bf2efc6f877186d76b07e", "0x000bcb5c74273f98e277", "0x881ed162ae2eb1547f15052434b9b5df9e7769b10f4205b4907a70c31012f036", "0x6a26a178ac98954c091bf225c5535d4465378463d7d487bc167730525eaeb056")
+    assert check_modexp("0x03072a3af4d46b0a18e8830e07bc1e398f1012bd4acefaecbd389be4bcfc49b64a0872e6cc3ababced20", "0x003b26e875555790f82e", "0x0d7ee00902c77ebff206867347214cdd2055930d6eaf14f4733f3e7d1bfbc7a2ea20b2f14c94", "0x0bba9aecfa757ca9492bbcc971cf53fb207d1141c5a96e78d6450288dbe87077ce9f56f4116c")
+    assert check_modexp("0x02acb34ce315128862c33a4fb774eb5248db40af72158370d269a9a5ae658f33fe3b890b93f448b3a5aa3c814f426dcbb394fb36bb2d420f0f88080b10a3d6b2aa05e11ab2715945795e8229451abd81f1d69ed617f5e837d70820fe", "0x003c05c6af0758d5563d", "0x0919a72d74c9df6acc011cdd9474031b7f26144b98289fcd59a54a7bb1fee08f571242425051c1ccd17f9acae01f5057ca02135e92b1d3f28ede0d7ac3baea9e13deef86ab1031d400000000000000000000000000000000", "0x090c7a8d1b32860d6b80e75a149a77871f4765a8abec7d427d98f2cf774a75dd862ec4c36680f288dae43eafd47a3b65ab7e5ffe4563b33f321ce5bfa6319a52505cc6e0efc7ef0800000000000000000000000000000000")
+    assert check_modexp("0x1965dc9f503f63af83bd0561e6211c70cf49952399c4aaeac137dc76fb", "0x001fdf1582b0eab477d2", "0x80000000000000000000000000000000000000000000000000", "0x5e289da1b96a9523464987e338d18a494a779dbfd22aa32cd9")
+    assert check_modexp("0x191cbc688f2c6ec8cc4169a3ae3a2b7fdfe01893f3aed0b6c7ac1491def88334e647cb8f74e69a5d0dd27a65bd628881ad1b72dba7abe1c29e1a8ef4f341e07a83f73f16dbf4a8b2b0c4312d20203626f3fe39c0519088f590fbbd119c1caaf75e8766ed88daf4016b4013ef254b0c4e010c4759482c9cbc43435cc52eae05cf96d0cc5f", "0x001966237a0465e7e423", "0xd4c28c2e7c26847f0316909e3bbbe9eaa8948c893b61867626bb7dbd2d1c9af0153e7c2a26a2c0bd3b1287fff52ddf5d616499c9e25a7605aec6f0245bd86d40fc891b4a6a50df4db4d66a3a47469a4d8cdb305fdd2e16096e36aab0d1bc52d9230d977ee22571594720771f8ca8181166d2287672fdf2022a96fb1a14a0f9e7", "0x5e6d03030e8e628109020733250b634c60d8958d20d6aca85312bcc32abe9b90d138981ec997b4858e278c5f5fb6dfd8060e9f2de8ebddc4b9dcc63f5a9e13ac590e2fa3278ad7aa657be3c7f04d0d540cc6471a5ba0a57f5ae3a007ee33781518aca96ccc0a67d764c5a3aab7df9d09ac27da67e67c7784931ee6e434fbbb33")
+    assert check_modexp("0x05", "0x", "0x07", "0x01")
+    assert check_modexp("0x", "0x", "0x07", "0x01")
+    assert check_modexp("0x05", "0x02", "0x0000", "0x0000")
+    assert check_modexp("0x05", "0x", "0x01", "0x00")
+    assert check_modexp("0x03", "0x02", "", "0x")
+}
+
+// RFC 6979 A.2.5, message "sample" with SHA-256.
+test "P-256 verifies and refuses a changed hash" {
+    let hash = uint.U256.from_be_bytes(std.crypto.sha256(b"sample"))
+    let r = word("EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716")
+    let s = word("F7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8")
+    let x = word("60FED4BA255A9D31C961EB74C6356D68C049B8923B61FA6CE669622E60F29FB6")
+    let y = word("7903FE1008B8BC99A41AE9E95628BC64F2F1B20C2D7E9F5177A3C294D4462299")
+    assert p256_verify(hash, r, s, x, y)
+    assert !p256_verify(hash.wrapping_add(uint.U256.ONE), r, s, x, y)
+    assert !p256_verify(hash, r, s, y, x)
+}
+
+test "the fast field agrees with Montgomery arithmetic, near the modulus too" {
+    let top = uint.U256.from_limbs(SECP_M).wrapping_sub(uint.U256.ONE)
+    let values: Vec<uint.U256> = [uint.U256.ZERO, uint.U256.ONE, top, top.wrapping_sub(uint.U256.from_u64(5)), word("79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798")]
+    for i in 0..40 { values.push(uint.U256.from_be_bytes(std.crypto.keccak256([i.to_u8()]))) }
+    for x in values {
+        for y in values {
+            let (a, b) = (secp_from(x) ?? Field.one(), secp_from(y) ?? Field.one())
+            let (c, d) = (Fp4.from_word<SecpP>(x) ?? Field.one(), Fp4.from_word<SecpP>(y) ?? Field.one())
+            assert secp_word(Field.mul(a, b)) == Field.mul(c, d).to_word()
+            assert secp_word(Field.sub(a, b)) == Field.sub(c, d).to_word()
+            assert secp_word(Field.add(a, b)) == Field.add(c, d).to_word()
+        }
+        let a = secp_from(x) ?? Field.one()
+        assert same(Field.square(a), Field.mul(a, a))
+        assert x.is_zero() || same(Field.mul(a, Field.inv(a)), Field.one())
+    }
+}
+
+test "GLV multiplication agrees with plain windows for edge and random scalars" {
+    let top = secp_order().wrapping_sub(uint.U256.ONE)
+    let ks: Vec<uint.U256> = [uint.U256.ZERO, uint.U256.ONE, uint.U256.from_u64(2), top, top.shr(1), uint.U256.ONE.shl(128)]
+    for i in 0..12 { ks.push(uint.U256.from_be_bytes(std.crypto.keccak256([i.to_u8(), 1])).shr(1)) }
+    let zero: SecpFe = Field.zero()
+    let q = secp_g().mul([12345], zero).to_affine().to_point()
+    for j in ks {
+        for k in ks {
+            let .Some(fast) = mul_g_and(j, q.x, (secp_canonical(q.y)[0] & 1).to_u8(), k) else { assert false; return }
+            let fast = fast.to_affine()
+            let slow = mul_pair(secp_g(), j.to_limbs(), q, k.to_limbs(), zero).to_affine()
+            assert fast.inf == slow.inf && same(fast.x, slow.x) && same(fast.y, slow.y)
+        }
+    }
+}
+
+test "the generator table holds the multiples it says" {
+    let zero: SecpFe = Field.zero()
+    let base = secp_g()
+    for w in 0..16 {
+        let p = base
+        for d in 0..(if w == 15 { 256u64 } else { 128u64 }) {
+            let t = G_WINDOWS[w + d / 128][d % 128]
+            // The same point without an inversion: x z^2 and y z^3.
+            assert same(Field.mul(t.x, sqr(p.z)), p.x) && same(Field.mul(t.y, Field.mul(sqr(p.z), p.z)), p.y)
+            p = p.add(base, zero)
+        }
+        for _ in 0..8 { base = base.double(zero) }
+    }
+}
+
+priv fn check_inverse<M: Mod4>() -> bool {
+    let m = Fp4.modulus<M>()
+    let values: Vec<uint.U256> = [uint.U256.ONE, uint.U256.from_u64(2), m.wrapping_sub(uint.U256.ONE), m.shr(1), uint.U256.ONE.shl(255).wrapping_sub(uint.U256.ONE).rem(m) ?? uint.U256.ONE]
+    for i in 0..60 { values.push(uint.U256.from_be_bytes(std.crypto.keccak256([i.to_u8(), 2])).shr(i * 4).rem(m) ?? uint.U256.ONE) }
+    for i in 0..64 { values.push(uint.U256.ONE.shl(i * 4).rem(m) ?? uint.U256.ONE) }
+    for x in values {
+        let y = uint.U256.from_limbs(invert4(x.to_limbs(), M.m(), M.n0()))
+        if x.is_zero() { if !y.is_zero() { return false } }
+        else if y.ge(m) || !(x.mul_wide(y).rem(m.to_u512()) ?? uint.U512.ZERO).is_one() { return false }
+    }
+    true
+}
+
+test "binary GCD inverts for every modulus" {
+    assert check_inverse<SecpP>() && check_inverse<SecpN>()
+    assert check_inverse<P256P>() && check_inverse<P256N>() && check_inverse<BnP>()
+}
+
+// Carries that random values never reach: limbs of all ones or zeros next to each other.
+test "the fast field survives every rare carry" {
+    let edge: [u64; 6] = [0, 1, SECP_C, SECP_M[0], 0u64.wrapping_sub(SECP_C), std.u64.MAX]
+    let values: Vec<SecpFe> = []
+    for a in edge { for b in [0u64, std.u64.MAX] { for c in [0u64, std.u64.MAX] { for d in [0u64, 1, std.u64.MAX] { values.push(SecpFe { v: [a, b, c, d] }) } } } }
+    let m = uint.U256.from_limbs(SECP_M).to_u512()
+    for x in values {
+        let a = uint.U256.from_limbs(x.v)
+        assert secp_word(Field.square(x)) == modulo(a.mul_wide(a), m)
+        assert Field.is_zero(x) == modulo(a.to_u512(), m).is_zero()
+        for y in values {
+            let b = uint.U256.from_limbs(y.v)
+            assert secp_word(Field.mul(x, y)) == modulo(a.mul_wide(b), m)
+            assert secp_word(Field.add(x, y)) == modulo(a.to_u512().wrapping_add(b.to_u512()), m)
+            assert secp_word(Field.sub(x, y)) == modulo(a.to_u512().wrapping_add(m).wrapping_add(m).wrapping_sub(b.to_u512()), m)
+        }
+    }
+}
+
+priv fn modulo(x: uint.U512, m: uint.U512) -> uint.U256 { (x.rem(m) ?? uint.U512.ZERO).low_u256() }
+
+test "the short doubling formula gives the same point" {
+    let zero: SecpFe = Field.zero()
+    let p = secp_g()
+    for _ in 0..40 {
+        let fast = double_fast(p).to_affine()
+        let slow = p.double(zero).to_affine()
+        assert same(fast.x, slow.x) && same(fast.y, slow.y)
+        p = double_fast(p).add(secp_g(), zero)
+    }
+    for v in [0u64, 1, 2, SECP_M[0], std.u64.MAX] {
+        for w in [0u64, std.u64.MAX] {
+            let a = SecpFe { v: [v, w, w, w] }
+            assert same(Field.add(half_of(a), half_of(a)), a)
+        }
+    }
+}
+
+test "the interleaved point formulas agree with the plain ones, for equal and opposite points too" {
+    let zero: SecpFe = Field.zero()
+    let p = secp_g().mul([777], zero)
+    let a = p.to_affine()
+    let b = secp_g().mul([31337], zero).to_affine()
+    for t in [TablePoint { x: a.x, y: a.y }, TablePoint { x: a.x, y: neg(a.y) }, TablePoint { x: b.x, y: b.y }] {
+        let want = p.add_affine(t.x, t.y, zero)
+        let root = root_of(seven())
+        let r = p
+        let _ = add_beside(mut r, t, mut root)
+        assert equal(r, want)
+        let g = p
+        r = p
+        double_beside_add(mut r, mut g, t)
+        assert equal(g, want) && equal(r, p.double(zero))
+        double_beside(mut r, mut root)
+        assert equal(r, p.double(zero).double(zero))
+    }
+}
+
+priv fn equal(p: Point<SecpFe>, q: Point<SecpFe>) -> bool {
+    let (a, b) = (p.to_affine(), q.to_affine())
+    a.inf == b.inf && same(a.x, b.x) && same(a.y, b.y)
+}
+
+test "the interleaved root is a^((p + 1) / 4)" {
+    for v in [2u64, 7, 8, 1234567] {
+        let a = SecpFe { v: [v, v, v, v] }
+        let root = root_of(a)
+        let turns: u64 = 0
+        while root.left > 0 {
+            advance(mut root)
+            turns += 1
+        }
+        assert turns == 253
+        assert same(root.r, pow(a, [0xffffffffbfffff0c, std.u64.MAX, std.u64.MAX, 0x3fffffffffffffff]))
+    }
+}
+
+// Shapes that stress long division: quotient digits at their limits, moduli barely over a limb.
+test "modexp survives long-division corner cases" {
+    assert check_modexp("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "0x010001", "0xffffffffffffffffffffffffffffffff", "0x00000000000000000000000000000000")
+    assert check_modexp("0x000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000", "0x010001", "0xffffffffffffffffffffffffffffffff", "0x00000000000000000000000000000001")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000ffffffffffffffff00000000000000000000000000000000", "0x010001", "0xffffffffffffffffffffffffffffffff", "0x0000000000000000ffffffffffffffff")
+    assert check_modexp("0x0000000000000000000000000000000000000000000000000000000000000000fffffffffffffffffffffffffffffffe", "0x000002", "0xffffffffffffffffffffffffffffffff", "0x00000000000000000000000000000001")
+    assert check_modexp("0x0000000000000000000000000000000000000000000000000000000000000000ffffffffffffffffffffffffffffffff", "0x000002", "0xffffffffffffffffffffffffffffffff", "0x00000000000000000000000000000000")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000", "0x010001", "0xffffffffffffffffffffffffffffffff", "0x00000000000000000000000000000001")
+    assert check_modexp("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "0x000002", "0x0100000000000000000000000000000001", "0x0000000000000000000000000000000004")
+    assert check_modexp("0x000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000", "0x000001", "0x0100000000000000000000000000000001", "0x0000000000000000000000000000000001")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000ffffffffffffffff00000000000000000000000000000000", "0x010001", "0x0100000000000000000000000000000001", "0x00ffffffffffffffff0000000000000002")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000", "0x000003", "0x0100000000000000000000000000000001", "0x0100000000000000000000000000000000")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000001", "0x000002", "0x0100000000000000000000000000000001", "0x0000000000000000000000000000000000")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000002", "0x000001", "0x0100000000000000000000000000000001", "0x0000000000000000000000000000000001")
+    assert check_modexp("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "0x000001", "0x80000000000000000000000000000001", "0x7ffffffffffffffffffffffffffffff8")
+    assert check_modexp("0x000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000", "0x010001", "0x80000000000000000000000000000001", "0x00000000000000000000000000000400")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000ffffffffffffffff00000000000000000000000000000000", "0x010001", "0x80000000000000000000000000000001", "0x730e0082c899010b789e36b3de02ef5b")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000000000000000000080000000000000000000000000000000", "0x000002", "0x80000000000000000000000000000001", "0x00000000000000000000000000000001")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000000000000000000080000000000000000000000000000001", "0x000001", "0x80000000000000000000000000000001", "0x00000000000000000000000000000000")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000000000000000000080000000000000000000000000000002", "0x000001", "0x80000000000000000000000000000001", "0x00000000000000000000000000000001")
+    assert check_modexp("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "0x000001", "0xfffffffffffffffffffffffffffffffeffffffffffffffff", "0x000000000000000100000000000000020000000000000000")
+    assert check_modexp("0x000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000", "0x000001", "0xfffffffffffffffffffffffffffffffeffffffffffffffff", "0x000000000000000100000000000000010000000000000000")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000ffffffffffffffff00000000000000000000000000000000", "0x000002", "0xfffffffffffffffffffffffffffffffeffffffffffffffff", "0x00000000000000000000000000000000ffffffffffffffff")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000fffffffffffffffffffffffffffffffefffffffffffffffe", "0x000002", "0xfffffffffffffffffffffffffffffffeffffffffffffffff", "0x000000000000000000000000000000000000000000000001")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000fffffffffffffffffffffffffffffffeffffffffffffffff", "0x000001", "0xfffffffffffffffffffffffffffffffeffffffffffffffff", "0x000000000000000000000000000000000000000000000000")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000ffffffffffffffffffffffffffffffff0000000000000000", "0x010001", "0xfffffffffffffffffffffffffffffffeffffffffffffffff", "0x000000000000000000000000000000000000000000000001")
+    assert check_modexp("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "0x000003", "0xffffffffffffffff0000000000000001", "0x00000000000000000000000000000000")
+    assert check_modexp("0x000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000", "0x010001", "0xffffffffffffffff0000000000000001", "0x0000000000000000ffffffffffffffff")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000ffffffffffffffff00000000000000000000000000000000", "0x000002", "0xffffffffffffffff0000000000000001", "0x0000000000000000ffffffffffffffff")
+    assert check_modexp("0x0000000000000000000000000000000000000000000000000000000000000000ffffffffffffffff0000000000000000", "0x000002", "0xffffffffffffffff0000000000000001", "0x00000000000000000000000000000001")
+    assert check_modexp("0x0000000000000000000000000000000000000000000000000000000000000000ffffffffffffffff0000000000000001", "0x000003", "0xffffffffffffffff0000000000000001", "0x00000000000000000000000000000000")
+    assert check_modexp("0x0000000000000000000000000000000000000000000000000000000000000000ffffffffffffffff0000000000000002", "0x010001", "0xffffffffffffffff0000000000000001", "0x00000000000000000000000000000001")
+    assert check_modexp("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "0x000001", "0x8000000000000000ffffffffffffffff", "0x7fffffffffffff890000000000000056")
+    assert check_modexp("0x000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000", "0x000001", "0x8000000000000000ffffffffffffffff", "0x7ffffffffffffff1000000000000000b")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000ffffffffffffffff00000000000000000000000000000000", "0x010001", "0x8000000000000000ffffffffffffffff", "0x3bce2768540d9934492d35fb53e45803")
+    assert check_modexp("0x00000000000000000000000000000000000000000000000000000000000000008000000000000000fffffffffffffffe", "0x000003", "0x8000000000000000ffffffffffffffff", "0x8000000000000000fffffffffffffffe")
+    assert check_modexp("0x00000000000000000000000000000000000000000000000000000000000000008000000000000000ffffffffffffffff", "0x010001", "0x8000000000000000ffffffffffffffff", "0x00000000000000000000000000000000")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000000000000000000080000000000000010000000000000000", "0x000001", "0x8000000000000000ffffffffffffffff", "0x00000000000000000000000000000001")
+    assert check_modexp("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "0x000003", "0xffffffffffffffff0000000000000000000000000000000000000000000000000000000000000001", "0x000000000000001200000000000000070000000000000002fffffffffffffffafffffffffffffff4")
+    assert check_modexp("0x000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000", "0x000003", "0xffffffffffffffff0000000000000000000000000000000000000000000000000000000000000001", "0xfffffffffffffffbffffffffffffffff000000000000000000000000000000010000000000000003")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000ffffffffffffffff00000000000000000000000000000000", "0x000002", "0xffffffffffffffff0000000000000000000000000000000000000000000000000000000000000001", "0xfffffffffffffffeffffffffffffffffffffffffffffffffffffffffffffffff0000000000000002")
+    assert check_modexp("0x0000000000000000ffffffffffffffff0000000000000000000000000000000000000000000000000000000000000000", "0x000003", "0xffffffffffffffff0000000000000000000000000000000000000000000000000000000000000001", "0xffffffffffffffff0000000000000000000000000000000000000000000000000000000000000000")
+    assert check_modexp("0x0000000000000000ffffffffffffffff0000000000000000000000000000000000000000000000000000000000000001", "0x000001", "0xffffffffffffffff0000000000000000000000000000000000000000000000000000000000000001", "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    assert check_modexp("0x0000000000000000ffffffffffffffff0000000000000000000000000000000000000000000000000000000000000002", "0x000001", "0xffffffffffffffff0000000000000000000000000000000000000000000000000000000000000001", "0x00000000000000000000000000000000000000000000000000000000000000000000000000000001")
+    assert check_modexp("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "0x000001", "0x03", "0x00")
+    assert check_modexp("0x000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000", "0x010001", "0x03", "0x01")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000ffffffffffffffff00000000000000000000000000000000", "0x000001", "0x03", "0x00")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002", "0x000003", "0x03", "0x02")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003", "0x010001", "0x03", "0x00")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004", "0x000001", "0x03", "0x01")
+    assert check_modexp("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "0x000001", "0xffffffffffffffc5", "0x00000009d227dd88")
+    assert check_modexp("0x000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000", "0x000001", "0xffffffffffffffc5", "0x0000000000b8e571")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000ffffffffffffffff00000000000000000000000000000000", "0x000002", "0xffffffffffffffc5", "0x000000097da700e4")
+    assert check_modexp("0x00000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffffffffffc4", "0x000002", "0xffffffffffffffc5", "0x0000000000000001")
+    assert check_modexp("0x00000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffffffffffc5", "0x000001", "0xffffffffffffffc5", "0x0000000000000000")
+    assert check_modexp("0x00000000000000000000000000000000000000000000000000000000000000000000000000000000ffffffffffffffc6", "0x010001", "0xffffffffffffffc5", "0x0000000000000001")
+    assert check_modexp("0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", "0x010001", "0x8000000000000000000000000000000000000000000000000000000000000001", "0x3b76112ea8189c66ed5ae489de73b76e05b7de76f3e4fab4d914840a7b3f35ae")
+    assert check_modexp("0x000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000", "0x010001", "0x8000000000000000000000000000000000000000000000000000000000000001", "0x0000000000000000000000000000000000000000000000000000000000000004")
+    assert check_modexp("0x000000000000000000000000000000000000000000000000ffffffffffffffff00000000000000000000000000000000", "0x010001", "0x8000000000000000000000000000000000000000000000000000000000000001", "0x70471957b5eebb4d082f6aa26cf12db93a067396e54e66d49199e43cbf5186b7")
+    assert check_modexp("0x000000000000000000000000000000008000000000000000000000000000000000000000000000000000000000000000", "0x000001", "0x8000000000000000000000000000000000000000000000000000000000000001", "0x8000000000000000000000000000000000000000000000000000000000000000")
+    assert check_modexp("0x000000000000000000000000000000008000000000000000000000000000000000000000000000000000000000000001", "0x000002", "0x8000000000000000000000000000000000000000000000000000000000000001", "0x0000000000000000000000000000000000000000000000000000000000000000")
+    assert check_modexp("0x000000000000000000000000000000008000000000000000000000000000000000000000000000000000000000000002", "0x000003", "0x8000000000000000000000000000000000000000000000000000000000000001", "0x0000000000000000000000000000000000000000000000000000000000000001")
+}

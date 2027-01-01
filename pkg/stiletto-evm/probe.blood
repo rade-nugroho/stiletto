@@ -1,0 +1,58 @@
+namespace stiletto.evm
+
+/// How a frame was entered.
+@derive(Copy, Eq, Show)
+pub enum CallKind { Call, CallCode, DelegateCall, StaticCall, Create, Create2, SelfDestruct }
+
+pub fn CallKind.name(k: CallKind) -> str {
+    match k {
+        .Call => "CALL"
+        .CallCode => "CALLCODE"
+        .DelegateCall => "DELEGATECALL"
+        .StaticCall => "STATICCALL"
+        .Create => "CREATE"
+        .Create2 => "CREATE2"
+        .SelfDestruct => "SELFDESTRUCT"
+    }
+}
+
+/// A frame about to run.
+@derive(Copy)
+pub struct Entering {
+    pub kind: CallKind
+    pub from: stiletto.codec.Address
+    /// Whose storage the frame uses.
+    pub to: stiletto.codec.Address
+    /// Whose code runs; differs from `to` for DELEGATECALL, CALLCODE and delegated accounts.
+    pub code_from: stiletto.codec.Address
+    pub value: uint.U256
+    pub gas: u64
+    pub input: [u8]
+    /// 0 for the transaction's own call.
+    pub depth: u64
+}
+
+/// Watches execution. The interpreter is compiled once for each probe, so an event a probe ignores costs nothing.
+pub trait Probe {
+    /// Whether `step` is wanted. Must be constant.
+    fn wants_steps() -> bool;
+    /// Before the opcode `op` at `pc` runs and is paid for.
+    fn step(mut p: Self, f: Frame, pc: u64, op: u8, gas: u64, depth: u64);
+    fn enter(mut p: Self, e: Entering);
+    fn leave(mut p: Self, o: Outcome);
+    fn log(mut p: Self, l: stiletto.codec.Log);
+    fn write(mut p: Self, account: stiletto.codec.Address, slot: uint.U256, old: uint.U256, new: uint.U256);
+}
+
+/// Watches nothing.
+@derive(Copy)
+pub struct Blind {}
+
+impl Probe for Blind {
+    fn wants_steps() -> bool { false }
+    fn step(mut _p: Self, _f: Frame, _pc: u64, _op: u8, _gas: u64, _depth: u64) {}
+    fn enter(mut _p: Self, _e: Entering) {}
+    fn leave(mut _p: Self, _o: Outcome) {}
+    fn log(mut _p: Self, _l: stiletto.codec.Log) {}
+    fn write(mut _p: Self, _account: stiletto.codec.Address, _slot: uint.U256, _old: uint.U256, _new: uint.U256) {}
+}

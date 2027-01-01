@@ -1,0 +1,72 @@
+namespace stiletto.fork
+
+// Chain reads kept in SQLite. Keys begin with the hash of the block they were read at, so an entry never goes stale
+// when the chain is reorganised.
+
+/// Reads not yet written, and the database.
+priv linear struct Cache { db: bsqlite.Database, pending: Vec<(Vec<u8>, Vec<u8>)> }
+
+/// Written together, since every transaction waits for the disk.
+priv const FLUSH_AT: u64 = 512
+
+priv fn prepared(move db: bsqlite.Database) -> Result<Cache, bsqlite.Error> needs { std.sys.Fs } {
+    let done = try {
+        let _ = db.exec("PRAGMA journal_mode=WAL")?
+        let _ = db.exec("CREATE TABLE IF NOT EXISTS reads(key BLOB PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID")?
+    }
+    if done is .Err(e) {
+        bsqlite.Database.close(move db)
+        return .Err(e)
+    }
+    .Ok(Cache { db, pending: [] })
+}
+
+/// Opens the file, or keeps reads in memory when there is none or it cannot be used: a cache is never worth failing for.
+priv fn open_cache(path: Option<str>) -> Shared<Mutex<Cache>> needs { std.sys.Fs } fails { stiletto.evm.StateError } {
+    if path is .Some(p) {
+        let opened = try { bsqlite.Database.open_rw_trusted(p)? }
+        if move opened is .Ok(db) {
+            let made = prepared(move db)
+            if move made is .Ok(c) { return Shared.new_mutex(c) }
+        }
+    }
+    let db = bsqlite.Database.open_memory_rw() catch { _ => fail stiletto.evm.StateError { what: "no memory for the read cache" } }
+    match move prepared(move db) {
+        .Ok(c) => Shared.new_mutex(c)
+        .Err(_) => fail stiletto.evm.StateError { what: "the read cache cannot be set up" }
+    }
+}
+
+priv fn close_cache(move c: Shared<Mutex<Cache>>) needs { std.sys.Fs } {
+    Shared.release_mutex_with(move c) { move c =>
+        flush(mut c)
+        let Cache { db, pending: _ } = move c
+        bsqlite.Database.close(move db)
+    }
+}
+
+/// Another process may hold the file; then these reads are only lost to the cache.
+priv fn flush(mut c: Cache) needs { std.sys.Fs } {
+    let rows = std.mem.take(mut c.pending)
+    if rows.is_empty() { return }
+    let written = try {
+        c.db.transaction_immediate() { mut db =>
+            for r in rows {
+                let _ = db.exec_params("INSERT OR REPLACE INTO reads VALUES(?, ?)", [bsqlite.OwnedVal.blob(r.0), bsqlite.OwnedVal.blob(r.1)])?
+            }
+        }?
+    }
+    if written is .Err(_) { return }
+}
+
+priv fn cached(mut c: Cache, key: Vec<u8>) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let rows = c.db.query_params("SELECT value FROM reads WHERE key = ?", [bsqlite.OwnedVal.blob(key)]) catch { _ => return .None }
+    let .Some(v) = rows.cell(0, 0) else { return .None }
+    let .Some(b) = v.as_blob() else { return .None }
+    .Some(b.to_vec())
+}
+
+priv fn keep(mut c: Cache, move key: Vec<u8>, value: Vec<u8>) needs { std.sys.Fs } {
+    c.pending.push((key, value.clone()))
+    if c.pending.len() >= FLUSH_AT { flush(mut c) }
+}

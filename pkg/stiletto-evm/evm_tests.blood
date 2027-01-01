@@ -1,0 +1,204 @@
+namespace stiletto.evm
+
+priv const KEY: std.crypto.SipKey = std.crypto.SipKey.from_bytes([3; 16])
+
+priv fn who(n: u64) -> stiletto.codec.Address { stiletto.codec.Address.from_low_u64(n) }
+priv fn num(n: u64) -> uint.U256 { uint.U256.from_u64(n) }
+
+/// A machine with `code` at address 0x100 and a rich account at 0x1.
+priv fn with_code(code: str) -> Machine needs { StateAccess } fails { StateError, std.Malformed } {
+    let m = Machine.new(KEY)
+    m.world.set_code(who(0x1000), stiletto.codec.from_hex(code)?)?
+    m.world.set_balance(who(1), num(1_000_000))?
+    let _ = m.world.finish_tx()
+    m
+}
+
+priv fn call(mut m: Machine, data: Vec<u8>, value: u64) -> Applied needs { StateAccess } fails { StateError } {
+    let p = Blind {}
+    m.send(BlockEnv {}, Call { from: who(1), to: .Some(who(0x1000)), value: num(value), data: data.clone() }, mut p)?
+}
+
+test "arithmetic returns a word" {
+    provide { StateAccess.Empty } {
+        // (3 + 4) * 6
+        let m = with_code("600360040160060260005260206000f3")?
+        let out = call(mut m, [], 0)?
+        assert out.status is .Success
+        assert uint.U256.from_be_slice(out.output)? == num(42)
+        // 6 pushes, ADD, MUL, MSTORE, RETURN and one word of memory.
+        assert out.gas_used == 6 * 3 + 3 + 5 + 3 + 3
+    }
+}
+
+test "halts burn all gas and name their reason" {
+    provide { StateAccess.Empty } {
+        for c in [("01", Halt.StackUnderflow), ("fe", Halt.InvalidOpcode), ("600056", Halt.InvalidJump), ("5b600056", Halt.OutOfGas)] {
+            let m = with_code(c.0)?
+            let p = Blind {}
+            let out = m.send(BlockEnv {}, Call { from: who(1), to: .Some(who(0x1000)), gas: 10_000 }, mut p)?
+            assert out.status == Status.Halted(c.1)
+            assert out.gas_used == 10_000
+        }
+    }
+}
+
+test "a snapshot takes back storage, balances, destruction and originals across transactions" {
+    provide { StateAccess.Empty } {
+        // slot 0 += 1, and with call data: SELFDESTRUCT to 0x2
+        let m = with_code("36600e57600054600101600055005b6002ff")?
+        let first = call(mut m, [], 5)?
+        assert first.status is .Success
+        let s = m.world.snapshot()
+        let warm_cost = call(mut m, [], 7)?.gas_used
+        assert m.world.storage(who(0x1000), num(0))? == num(2)
+        let env = BlockEnv { fork: .Shanghai }
+        let p = Blind {}
+        let gone = m.send(env, Call { from: who(1), to: .Some(who(0x1000)), data: [1] }, mut p)?
+        assert gone.status is .Success
+        assert m.world.code(who(0x1000))?.bytes.is_empty()
+        assert m.world.storage(who(0x1000), num(0))?.is_zero()
+        assert m.world.balance(who(2))? == num(12)
+        for _ in 0..3 {
+            m.world.restore(s)
+            assert m.world.storage(who(0x1000), num(0))? == num(1)
+            assert m.world.balance(who(0x1000))? == num(5)
+            assert m.world.balance(who(2))?.is_zero()
+            // The same price means the slot's original value came back too.
+            assert call(mut m, [], 7)?.gas_used == warm_cost
+        }
+    }
+}
+
+test "from Cancun only a contract made in the same transaction is destroyed" {
+    provide { StateAccess.Empty } {
+        let m = with_code("6002ff")?
+        let out = call(mut m, [], 9)?
+        assert out.status is .Success
+        assert !m.world.code(who(0x1000))?.bytes.is_empty()
+        assert m.world.balance(who(2))? == num(9)
+    }
+}
+
+test "creation deploys code, and a reverting one leaves nothing" {
+    provide { StateAccess.Empty } {
+        let m = with_code("")?
+        let p = Blind {}
+        // Returns one byte, 0x00, as the code.
+        let made = m.send(BlockEnv {}, Call { from: who(1), to: .None, value: num(3), data: stiletto.codec.from_hex("60016000f3")? }, mut p)?
+        let .Some(a) = made.created else { fail std.Malformed { at: 0 } }
+        assert a == stiletto.crypto.create_address(who(1), 0)
+        assert m.world.code(a)?.bytes == [0]
+        assert m.world.nonce(a)? == 1 && m.world.balance(a)? == num(3)
+        let bad = m.send(BlockEnv {}, Call { from: who(1), to: .None, value: num(3), data: stiletto.codec.from_hex("60006000fd")? }, mut p)?
+        assert bad.status is .Reverted
+        assert m.world.is_empty(stiletto.crypto.create_address(who(1), 1))?
+        assert m.world.balance(who(1))? == num(1_000_000 - 3)
+    }
+}
+
+test "calls: value, return data, static protection and unaffordable value" {
+    provide { StateAccess.Empty } {
+        // STATICCALL to 0x2000, which tries SSTORE; then returns success flag.
+        let m = with_code("60006000600060006120005afa60005260206000f3")?
+        m.world.set_code(who(0x2000), stiletto.codec.from_hex("6001600055")?)?
+        let _ = m.world.finish_tx()
+        let out = call(mut m, [], 0)?
+        assert out.status is .Success && uint.U256.from_be_slice(out.output)?.is_zero()
+        // CALL with more value than the contract has fails without running, and the caller goes on.
+        m.world.set_code(who(0x1000), stiletto.codec.from_hex("6000600060006000606361020061fffff160005260206000f3")?)?
+        let _ = m.world.finish_tx()
+        let poor = call(mut m, [], 0)?
+        assert poor.status is .Success && uint.U256.from_be_slice(poor.output)?.is_zero()
+        let rich = call(mut m, [], 0x63)?
+        assert rich.status is .Success && uint.U256.from_be_slice(rich.output)?.is_one()
+    }
+}
+
+test "transactions: fees, nonce and refused ones" {
+    provide { StateAccess.Empty } {
+        let m = with_code("600160005500")?
+        m.world.set_balance(who(1), num(10_000_000))?
+        let _ = m.world.finish_tx()
+        let env = BlockEnv { base_fee: num(7), beneficiary: who(9) }
+        let tx = stiletto.codec.Transaction {
+            ty: 2, chain_id: .Some(1), nonce: 0, max_fee: num(10), priority_fee: num(2), gas_limit: 100_000, to: .Some(who(0x1000)), value: num(1)
+            data: [], access_list: [], max_blob_fee: num(0), blob_hashes: [], authorizations: [], y_parity: 0, r: num(0), s: num(0)
+        }
+        let p = Blind {}
+        let .Ok(done) = m.apply(env, tx, who(1), mut p)? else { fail std.Malformed { at: 1 } }
+        assert done.status is .Success
+        assert done.gas_used == 21000 + 3 + 3 + 22100
+        assert m.world.balance(who(9))? == num(2 * done.gas_used)
+        assert m.world.balance(who(1))? == num(10_000_000 - 1 - 9 * done.gas_used)
+        assert m.apply(env, tx, who(1), mut p)? is .Err(.NonceTooLow)
+        tx.nonce = 1
+        tx.gas_limit = 20_000
+        assert m.apply(env, tx, who(1), mut p)? is .Err(.IntrinsicGas)
+    }
+}
+
+test "simulate changes nothing" {
+    provide { StateAccess.Empty } {
+        let m = with_code("600160005500")?
+        let p = Blind {}
+        let out = m.simulate(BlockEnv {}, Call { from: who(1), to: .Some(who(0x1000)), value: num(5) }, mut p)?
+        assert out.status is .Success
+        assert m.world.storage(who(0x1000), num(0))?.is_zero()
+        assert m.world.balance(who(1))? == num(1_000_000)
+        assert m.world.nonce(who(1))? == 0
+    }
+}
+
+/// SSTORE(0, 1), then SLOAD(9), at an address whose storage is not known to be empty.
+priv struct Reader { code: Vec<u8> }
+
+priv layer Unreadable(r: Reader): StateAccess {
+    fn account(address: stiletto.codec.Address) -> Account { if address == who(0x1000) { Account { code: r.code.clone() } } else { Account {} } }
+    fn storage(_address: stiletto.codec.Address, slot: uint.U256) -> uint.U256 fails { StateError } {
+        if slot == num(9) { fail StateError { what: "gone" } }
+        uint.U256.ZERO
+    }
+    fn block_hash(_number: u64) -> stiletto.codec.B256 { stiletto.codec.B256.ZERO }
+}
+
+test "a chain that cannot be read in the middle of a transaction leaves nothing of it" {
+    let r = Reader { code: stiletto.codec.from_hex("600160005560095400")? }
+    provide { Unreadable(r) } {
+        let m = Machine.new(KEY)
+        m.world.set_balance(who(1), num(10_000_000))?
+        let _ = m.world.finish_tx()
+        let tx = stiletto.codec.Transaction {
+            ty: 2, chain_id: .Some(1), nonce: 0, max_fee: num(10), priority_fee: num(2), gas_limit: 100_000, to: .Some(who(0x1000)), value: num(1)
+            data: [], access_list: [], max_blob_fee: num(0), blob_hashes: [], authorizations: [], y_parity: 0, r: num(0), s: num(0)
+        }
+        let p = Blind {}
+        for _ in 0..2 {
+            assert (try m.apply(BlockEnv {}, tx, who(1), mut p)) is .Err(_)
+            assert (try m.send(BlockEnv {}, Call { from: who(1), to: .Some(who(0x1000)), value: num(5) }, mut p)) is .Err(_)
+            assert m.world.nonce(who(1))? == 0 && m.world.balance(who(1))? == num(10_000_000)
+            assert m.world.balance(who(0x1000))?.is_zero() && m.world.storage(who(0x1000), num(0))?.is_zero()
+        }
+        // The next one runs as if nothing had happened.
+        m.world.set_code(who(0x1000), stiletto.codec.from_hex("600160005500")?)?
+        let _ = m.world.finish_tx()
+        let .Ok(done) = m.apply(BlockEnv {}, tx, who(1), mut p)? else { fail std.Malformed { at: 0 } }
+        assert done.gas_used == 21000 + 6 + 22100
+    }
+}
+
+/// An account whose delegation was taken back after it wrote slot 0.
+priv layer Undelegated: StateAccess {
+    fn account(address: stiletto.codec.Address) -> Account { if address == who(7) { Account { nonce: 2 } } else { Account {} } }
+    fn storage(address: stiletto.codec.Address, _slot: uint.U256) -> uint.U256 { if address == who(7) { num(5) } else { num(9) } }
+    fn block_hash(_number: u64) -> stiletto.codec.B256 { stiletto.codec.B256.ZERO }
+}
+
+test "an account without code may still have storage" {
+    provide { Undelegated } {
+        let m = Machine.new(KEY)
+        assert m.world.storage(who(7), num(0))? == num(5)
+        // One that was never used has none, and is not asked about.
+        assert m.world.storage(who(8), num(0))?.is_zero()
+    }
+}

@@ -1,0 +1,33 @@
+namespace stiletto.crypto
+
+priv fn check4<M: Mod4>() -> bool {
+    let x = uint.U256.from_u64(0xdead_beef_1234_5678).shl(100).wrapping_add(uint.U256.from_u64(77))
+    let a = Fp4.from_word<M>(x) ?? Field.zero()
+    let one: Fp4<M> = Field.one()
+    let top = Fp4.modulus<M>().wrapping_sub(uint.U256.ONE)
+    let minus_one = Fp4.from_word<M>(top) ?? one
+    a.to_word() == x && one.to_word().is_one() && same(Field.mul(a, Field.inv(a)), one)
+        && same(Field.mul(minus_one, minus_one), one) && Field.is_zero(Field.add(minus_one, one))
+        && Fp4.from_word<M>(Fp4.modulus<M>()) is .None
+}
+
+test "Montgomery constants match every four-limb modulus" {
+    assert check4<SecpP>()
+    assert check4<SecpN>()
+    assert check4<P256P>()
+    assert check4<P256N>()
+    assert check4<BnP>()
+    assert check4<BlsR>()
+}
+
+test "BLS12-381 base field" {
+    let x: [u64; 6] = [5, 6, 7, 8, 9, 10]
+    let a = Fp6L.from_limbs<BlsP>(x) ?? Field.zero()
+    let one: Fp6L<BlsP> = Field.one()
+    let back = a.to_limbs()
+    assert back[0] == 5 && back[5] == 10
+    assert same(Field.mul(a, Field.inv(a)), one)
+    assert Fp6L.from_limbs<BlsP>(BlsP.m()) is .None
+    let i = Fp2<Fp6L<BlsP>> { a, b: one }
+    assert same(Field.mul(i, Field.inv(i)), Field.one())
+}
