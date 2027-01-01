@@ -1,0 +1,75 @@
+namespace stiletto.evm
+
+// Creation code of three contracts from solc 0.8.30 with the optimizer.
+//
+// Staged breaks `invariant_not_broken` only after open(0xdeadbeefcafe1234567890), then add(x) until the sum passes 1e12
+// with x % 7 == 3, then finish(msg.sender, true).
+priv const STAGED: str = "0x6080604052348015600e575f5ffd5b5061036a8061001c5f395ff3fe608060405234801561000f575f5ffd5b5060043610610085575f3560e01c8063b930c94711610058578063b930c947146100ea578063c040e6b8146100f6578063d3480cf7146100fe578063e8f723ca14610110575f5ffd5b8063690e7c09146100895780637b8811961461009e5780637fb1ad62146100b1578063853255cc146100d3575b5f5ffd5b61009c6100973660046101db565b610123565b005b61009c6100ac3660046101f2565b61013d565b6002546100be9060ff1681565b60405190151581526020015b60405180910390f35b6100dc60015481565b6040519081526020016100ca565b60025460ff16156100be565b6100dc5f5481565b61009c61010c366004610220565b5050565b61009c61011e36600461028e565b6101a0565b806adeadbeefcafe12345678900361013a5760015f555b50565b5f5460011461014a575f5ffd5b8067ffffffffffffffff1660015f82825461016591906102d4565b909155505060015464e8d4a5100010801561019457506101866007826102f9565b67ffffffffffffffff166003145b1561013a5760025f5550565b5f5460021480156101ae5750805b80156101c257506001600160a01b03821633145b6101ca575f5ffd5b50506002805460ff19166001179055565b5f602082840312156101eb575f5ffd5b5035919050565b5f60208284031215610202575f5ffd5b813567ffffffffffffffff81168114610219575f5ffd5b9392505050565b5f5f60208385031215610231575f5ffd5b823567ffffffffffffffff811115610247575f5ffd5b8301601f81018513610257575f5ffd5b803567ffffffffffffffff81111561026d575f5ffd5b85602082840101111561027e575f5ffd5b6020919091019590945092505050565b5f5f6040838503121561029f575f5ffd5b82356001600160a01b03811681146102b5575f5ffd5b9150602083013580151581146102c9575f5ffd5b809150509250929050565b808201808211156102f357634e487b7160e01b5f52601160045260245ffd5b92915050565b5f67ffffffffffffffff83168061031e57634e487b7160e01b5f52601260045260245ffd5b8067ffffffffffffffff8416069150509291505056fea26469706673582212208afd4839bce6ac41021fc4d89ee5ffdc66845098a046e1779f5be90af734acaf64736f6c634300081e0033"
+priv const STAGED_ABI: str = r#"[{"inputs":[{"internalType":"uint64","name":"x","type":"uint64"}],"name":"add","outputs":[],"stateMutability":"nonpayable","type":"function"},{"inputs":[],"name":"broken","outputs":[{"internalType":"bool","name":"","type":"bool"}],"stateMutability":"view","type":"function"},{"inputs":[{"internalType":"address","name":"a","type":"address"},{"internalType":"bool","name":"b","type":"bool"}],"name":"finish","outputs":[],"stateMutability":"nonpayable","type":"function"},{"inputs":[],"name":"invariant_not_broken","outputs":[{"internalType":"bool","name":"","type":"bool"}],"stateMutability":"view","type":"function"},{"inputs":[{"internalType":"bytes","name":"b","type":"bytes"}],"name":"noise","outputs":[],"stateMutability":"nonpayable","type":"function"},{"inputs":[{"internalType":"uint256","name":"key","type":"uint256"}],"name":"open","outputs":[],"stateMutability":"nonpayable","type":"function"},{"inputs":[],"name":"stage","outputs":[{"internalType":"uint256","name":"","type":"uint256"}],"stateMutability":"view","type":"function"},{"inputs":[],"name":"sum","outputs":[{"internalType":"uint256","name":"","type":"uint256"}],"stateMutability":"view","type":"function"}]"#
+// Bank pays anyone up to an ether from refund(uint256), and check(77777777777) fails an assertion.
+priv const BANK: str = "0x6080604052610278806100115f395ff3fe608060405260043610610049575f3560e01c8063278ecde11461004d57806327e235e31461006e5780632e1a7d4d146100ab5780635f72f450146100ca578063d0e30db0146100e9575b5f5ffd5b348015610058575f5ffd5b5061006c6100673660046101c5565b6100f1565b005b348015610079575f5ffd5b506100996100883660046101dc565b5f6020819052908152604090205481565b60405190815260200160405180910390f35b3480156100b6575f5ffd5b5061006c6100c53660046101c5565b610133565b3480156100d5575f5ffd5b5061006c6100e43660046101c5565b610189565b61006c6101a0565b670de0b6b3a7640000811115610105575f5ffd5b604051339082156108fc029083905f818181858888f1935050505015801561012f573d5f5f3e3d5ffd5b5050565b335f9081526020819052604090205481111561014d575f5ffd5b335f81815260208190526040808220805485900390555183156108fc0291849190818181858888f1935050505015801561012f573d5f5f3e3d5ffd5b8064121beab4710361019d5761019d610209565b50565b335f90815260208190526040812080543492906101be90849061021d565b9091555050565b5f602082840312156101d5575f5ffd5b5035919050565b5f602082840312156101ec575f5ffd5b81356001600160a01b0381168114610202575f5ffd5b9392505050565b634e487b7160e01b5f52600160045260245ffd5b8082018082111561023c57634e487b7160e01b5f52601160045260245ffd5b9291505056fea2646970667358221220fc89adbc7403d13ea2d7353eeb18aad579773abdf3b70e9388ce63398153943664736f6c634300081e0033"
+priv const BANK_ABI: str = r#"[{"inputs":[],"stateMutability":"payable","type":"constructor"},{"inputs":[{"internalType":"address","name":"","type":"address"}],"name":"balances","outputs":[{"internalType":"uint256","name":"","type":"uint256"}],"stateMutability":"view","type":"function"},{"inputs":[{"internalType":"uint256","name":"a","type":"uint256"}],"name":"check","outputs":[],"stateMutability":"pure","type":"function"},{"inputs":[],"name":"deposit","outputs":[],"stateMutability":"payable","type":"function"},{"inputs":[{"internalType":"uint256","name":"n","type":"uint256"}],"name":"refund","outputs":[],"stateMutability":"nonpayable","type":"function"},{"inputs":[{"internalType":"uint256","name":"n","type":"uint256"}],"name":"withdraw","outputs":[],"stateMutability":"nonpayable","type":"function"}]"#
+// Sound has no fault; its kill() is for the deployer only.
+priv const SOUND: str = "0x6080604052600280546001600160a01b0319163317905561028e806100235f395ff3fe608060405260043610610054575f3560e01c806327e235e3146100585780632ddbd13a146100965780632e1a7d4d146100ab57806341c0e1b5146100cc5780634c976409146100e0578063d0e30db014610102575b5f5ffd5b348015610063575f5ffd5b506100836100723660046101d4565b5f6020819052908152604090205481565b6040519081526020015b60405180910390f35b3480156100a1575f5ffd5b5061008360015481565b3480156100b6575f5ffd5b506100ca6100c5366004610201565b61010a565b005b3480156100d7575f5ffd5b506100ca610173565b3480156100eb575f5ffd5b50600154471015604051901515815260200161008d565b6100ca610197565b335f908152602081905260408120805483929061012890849061022c565b925050819055508060015f828254610140919061022c565b9091555050604051339082156108fc029083905f818181858888f1935050505015801561016f573d5f5f3e3d5ffd5b5050565b6002546001600160a01b03163314610189575f5ffd5b6002546001600160a01b0316ff5b335f90815260208190526040812080543492906101b5908490610245565b925050819055503460015f8282546101cd9190610245565b9091555050565b5f602082840312156101e4575f5ffd5b81356001600160a01b03811681146101fa575f5ffd5b9392505050565b5f60208284031215610211575f5ffd5b5035919050565b634e487b7160e01b5f52601160045260245ffd5b8181038181111561023f5761023f610218565b92915050565b8082018082111561023f5761023f61021856fea26469706673582212207d63b8fd412717c81c575d8acd6d48a5e4d7e24c701b48490cee8c5a06a911f064736f6c634300081e0033"
+priv const SOUND_ABI: str = r#"[{"inputs":[],"stateMutability":"payable","type":"constructor"},{"inputs":[{"internalType":"address","name":"","type":"address"}],"name":"balances","outputs":[{"internalType":"uint256","name":"","type":"uint256"}],"stateMutability":"view","type":"function"},{"inputs":[],"name":"deposit","outputs":[],"stateMutability":"payable","type":"function"},{"inputs":[],"name":"invariant_solvent","outputs":[{"internalType":"bool","name":"","type":"bool"}],"stateMutability":"view","type":"function"},{"inputs":[],"name":"kill","outputs":[],"stateMutability":"nonpayable","type":"function"},{"inputs":[],"name":"total","outputs":[{"internalType":"uint256","name":"","type":"uint256"}],"stateMutability":"view","type":"function"},{"inputs":[{"internalType":"uint256","name":"n","type":"uint256"}],"name":"withdraw","outputs":[],"stateMutability":"nonpayable","type":"function"}]"#
+
+/// Deploys `code` with ten ether and fuzzes what its ABI can change.
+priv fn hunt(code: str, abi: str, runs: u64, seed: u64) -> (FuzzReport, FuzzTarget) needs { StateAccess } fails { StateError, std.Malformed, std.json.Bad, stiletto.codec.abi.Error } {
+    let m = Machine.new(KEY)
+    m.world.set_balance(who(1), uint.U256.ONE.shl(80))?
+    let p = Blind {}
+    let made = m.send(BlockEnv {}, Call { from: who(1), to: .None, value: num(10_000_000_000_000_000_000), data: stiletto.codec.from_hex(code)? }, mut p)?
+    // Contracts without a payable constructor refuse the ether.
+    if !made.status.is_success() { made = m.send(BlockEnv {}, Call { from: who(1), to: .None, data: stiletto.codec.from_hex(code)? }, mut p)? }
+    let .Some(address) = made.created else { fail std.Malformed { at: 0 } }
+    let target = target_of(address, stiletto.codec.abi.methods(std.json.Cursor.new(abi))?)
+    let balance = m.world.balance(address)?
+    let report = m.fuzz(BlockEnv {}, target.clone(), FuzzConfig { runs, seed })?
+    assert m.world.balance(address)? == balance
+    (report, target)
+}
+
+priv fn found(r: FuzzReport, kind: str) -> Option<FuzzFailure> {
+    for f in r.failures { if f.kind == kind { return .Some(f.clone()) } }
+    .None
+}
+
+test "a fault three dependent calls deep is found and shrunk" {
+    provide { StateAccess.Empty } {
+        let (r, t) = hunt(STAGED, STAGED_ABI, 1_000, 3)?
+        let .Some(f) = found(r, "property") else { fail std.Malformed { at: r.edges } }
+        assert f.what == "invariant_not_broken()"
+        let names: Vec<str> = []
+        for s in f.steps { names.push(t.methods[s.method].label.clone()) }
+        assert names == ["open(uint256)", "add(uint64)", "finish(address,bool)"]
+    }
+}
+
+test "theft and a failed assertion are found" {
+    provide { StateAccess.Empty } {
+        let (r, t) = hunt(BANK, BANK_ABI, 1_000, 2)?
+        let .Some(theft) = found(r, "profit") else { fail std.Malformed { at: 0 } }
+        assert theft.steps.len() == 1 && t.methods[theft.steps[0].method].label == "refund(uint256)"
+        // withdraw() after refund() gains too, but says nothing new.
+        let thefts: u64 = 0
+        for f in r.failures { if f.kind == "profit" { thefts += 1 } }
+        assert thefts == 1
+        let .Some(panic) = found(r, "assertion") else { fail std.Malformed { at: 1 } }
+        assert t.calldata(panic.steps[0]) == stiletto.codec.abi.Function.parse("check(uint256)")?.encode_call(.Tuple([.Uint(num(77777777777))]))?
+    }
+}
+
+test "a sound contract gives no findings" {
+    provide { StateAccess.Empty } {
+        let (r, _) = hunt(SOUND, SOUND_ABI, 1_000, 3)?
+        assert r.failures.is_empty() && r.runs == 1_000 && r.corpus > 0
+    }
+}
+
+test "the same seed gives the same run" {
+    provide { StateAccess.Empty } {
+        let (a, _) = hunt(SOUND, SOUND_ABI, 300, 9)?
+        let (b, _) = hunt(SOUND, SOUND_ABI, 300, 9)?
+        assert a.calls == b.calls && a.edges == b.edges && a.corpus == b.corpus
+    }
+}

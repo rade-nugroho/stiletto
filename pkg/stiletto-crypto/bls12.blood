@@ -1,0 +1,293 @@
+namespace stiletto.crypto
+
+// EIP-2537 encodings and operations. Every function returns `None` for input the EIP rejects.
+
+/// A finite field whose square roots hash-to-curve needs.
+priv trait RootField {
+    fn sqrt(a: Self) -> Option<Self>
+    /// RFC 9380's `sgn0`.
+    fn sign(a: Self) -> bool
+}
+
+impl RootField for Fp6L<BlsP> {
+    fn sqrt(a: Self) -> Option<Self> {
+        let r = pow(a, BLS_SQRT)
+        if same(sqr(r), a) { .Some(r) } else { .None }
+    }
+    fn sign(a: Self) -> bool { a.to_limbs()[0] & 1 == 1 }
+}
+
+impl RootField for Fp2<Fp6L<BlsP>> {
+    fn sqrt(x: Self) -> Option<Self> {
+        let zero: Fp6L<BlsP> = Field.zero()
+        if Field.is_zero(x.b) {
+            if RootField.sqrt(x.a) is .Some(r) { return .Some(Fp2<Fp6L<BlsP>> { a: r, b: zero }) }
+            if RootField.sqrt(neg(x.a)) is .Some(r) { return .Some(Fp2<Fp6L<BlsP>> { a: zero, b: r }) }
+            return .None
+        }
+        let .Some(norm) = RootField.sqrt(Field.add(sqr(x.a), sqr(x.b))) else { return .None }
+        let one: Fp6L<BlsP> = Field.one()
+        let half: Fp6L<BlsP> = Field.inv(dbl(one))
+        let re = RootField.sqrt(Field.mul(Field.add(x.a, norm), half))
+        if re is .None { re = RootField.sqrt(Field.mul(Field.sub(x.a, norm), half)) }
+        let .Some(re) = re else { return .None }
+        .Some(Fp2<Fp6L<BlsP>> { a: re, b: Field.mul(x.b, Field.inv(dbl(re))) })
+    }
+    fn sign(x: Self) -> bool { if Field.is_zero(x.a) { RootField.sign(x.b) } else { RootField.sign(x.a) } }
+}
+
+priv fn raw1(v: [u64; 6]) -> Fp6L<BlsP> { Fp6L<BlsP> { v } }
+priv fn raw2(v: [[u64; 6]; 2]) -> Fp2<Fp6L<BlsP>> { Fp2<Fp6L<BlsP>> { a: raw1(v[0]), b: raw1(v[1]) } }
+priv fn small(n: u64) -> Fp6L<BlsP> { Fp6L.from_limbs<BlsP>([n, 0, 0, 0, 0, 0]) ?? Field.zero() }
+
+/// b = 4 on G1 and 4(1 + u) on its twist.
+priv fn b1() -> Fp6L<BlsP> { small(4) }
+priv fn b2() -> Fp2<Fp6L<BlsP>> { Fp2<Fp6L<BlsP>> { a: small(4), b: small(4) } }
+
+/// 48 big-endian bytes.
+priv fn read_fp48(b: [u8]) -> Option<Fp6L<BlsP>> requires b.len() == 48 {
+    let v: [u64; 6] = [0; 6]
+    for i in 0..48 { v[5 - i / 8] = v[5 - i / 8] << 8 | b[i].to_u64() }
+    Fp6L.from_limbs(v)
+}
+
+/// 64 bytes whose top 16 must be zero.
+priv fn read_fp(b: [u8]) -> Option<Fp6L<BlsP>> requires b.len() == 64 {
+    for i in 0..16 { if b[i] != 0 { return .None } }
+    read_fp48(b[16..64])
+}
+
+priv fn read_fp2(b: [u8]) -> Option<Fp2<Fp6L<BlsP>>> requires b.len() == 128 {
+    let .Some(a) = read_fp(b[0..64]) else { return .None }
+    let .Some(c) = read_fp(b[64..128]) else { return .None }
+    .Some(Fp2<Fp6L<BlsP>> { a, b: c })
+}
+
+priv fn check_point<F: Field + Copy>(x: F, y: F, b: F) -> Option<Affine<F>> {
+    if Field.is_zero(x) && Field.is_zero(y) { return .Some(Affine.infinity()) }
+    let p = Affine<F> { x, y, inf: false }
+    if on_curve(p, Field.zero(), b) { .Some(p) } else { .None }
+}
+
+priv fn read_g1(b: [u8]) -> Option<Affine<Fp6L<BlsP>>> requires b.len() == 128 {
+    let .Some(x) = read_fp(b[0..64]) else { return .None }
+    let .Some(y) = read_fp(b[64..128]) else { return .None }
+    check_point(x, y, b1())
+}
+
+priv fn read_g2(b: [u8]) -> Option<Affine<Fp2<Fp6L<BlsP>>>> requires b.len() == 256 {
+    let .Some(x) = read_fp2(b[0..128]) else { return .None }
+    let .Some(y) = read_fp2(b[128..256]) else { return .None }
+    check_point(x, y, b2())
+}
+
+priv fn in_subgroup<F: Field + Copy>(p: Affine<F>) -> bool { p.to_point().mul(BLS_R, Field.zero()).is_infinity() }
+
+priv fn put_fp(mut out: Vec<u8>, x: Fp6L<BlsP>) {
+    let v = x.to_limbs()
+    for _ in 0..16 { out.push(0) }
+    for i in 0..6 { out.push_u64_be(v[5 - i]) }
+}
+
+/// Infinity is all zeros, which is what its affine form already holds.
+priv fn write_g1(p: Point<Fp6L<BlsP>>) -> Vec<u8> {
+    let a = p.to_affine()
+    let out: Vec<u8> = []
+    put_fp(mut out, a.x)
+    put_fp(mut out, a.y)
+    out
+}
+
+priv fn write_g2(p: Point<Fp2<Fp6L<BlsP>>>) -> Vec<u8> {
+    let a = p.to_affine()
+    let out: Vec<u8> = []
+    put_fp(mut out, a.x.a)
+    put_fp(mut out, a.x.b)
+    put_fp(mut out, a.y.a)
+    put_fp(mut out, a.y.b)
+    out
+}
+
+pub fn bls_g1_add(input: [u8]) -> Option<Vec<u8>> {
+    if input.len() != 256 { return .None }
+    let .Some(p) = read_g1(input[0..128]) else { return .None }
+    let .Some(q) = read_g1(input[128..256]) else { return .None }
+    .Some(write_g1(p.to_point().add(q.to_point(), Field.zero())))
+}
+
+pub fn bls_g2_add(input: [u8]) -> Option<Vec<u8>> {
+    if input.len() != 512 { return .None }
+    let .Some(p) = read_g2(input[0..256]) else { return .None }
+    let .Some(q) = read_g2(input[256..512]) else { return .None }
+    .Some(write_g2(p.to_point().add(q.to_point(), Field.zero())))
+}
+
+priv fn scalar(b: [u8]) -> [u64; 4] { (uint.U256.from_be_slice(b) ?? uint.U256.ZERO).to_limbs() }
+
+pub fn bls_g1_msm(input: [u8]) -> Option<Vec<u8>> {
+    if input.is_empty() || input.len() % 160 != 0 { return .None }
+    let points: Vec<Point<Fp6L<BlsP>>> = []
+    let scalars: Vec<[u64; 4]> = []
+    for i in 0..input.len() / 160 {
+        let item = input[i * 160..(i + 1) * 160]
+        let .Some(p) = read_g1(item[0..128]) else { return .None }
+        if !in_subgroup(p) { return .None }
+        points.push(p.to_point())
+        scalars.push(scalar(item[128..160]))
+    }
+    .Some(write_g1(msm(points, scalars, Field.zero())))
+}
+
+pub fn bls_g2_msm(input: [u8]) -> Option<Vec<u8>> {
+    if input.is_empty() || input.len() % 288 != 0 { return .None }
+    let points: Vec<Point<Fp2<Fp6L<BlsP>>>> = []
+    let scalars: Vec<[u64; 4]> = []
+    for i in 0..input.len() / 288 {
+        let item = input[i * 288..(i + 1) * 288]
+        let .Some(p) = read_g2(item[0..256]) else { return .None }
+        if !in_subgroup(p) { return .None }
+        points.push(p.to_point())
+        scalars.push(scalar(item[256..288]))
+    }
+    .Some(write_g2(msm(points, scalars, Field.zero())))
+}
+
+/// Whether the encoded pairs multiply to one.
+pub fn bls_pairing(input: [u8]) -> Option<bool> {
+    if input.is_empty() || input.len() % 384 != 0 { return .None }
+    let pairs: Vec<Pair<Fp6L<BlsP>>> = []
+    for i in 0..input.len() / 384 {
+        let item = input[i * 384..(i + 1) * 384]
+        let .Some(p) = read_g1(item[0..128]) else { return .None }
+        let .Some(q) = read_g2(item[128..384]) else { return .None }
+        if !in_subgroup(p) || !in_subgroup(q) { return .None }
+        if !p.inf && !q.inf { pairs.push(Pair<Fp6L<BlsP>> { p, q }) }
+    }
+    .Some(bls_pairing_is_one(pairs))
+}
+
+/// Simplified SWU onto the isogenous curve y^2 = x^3 + a x + b.
+priv fn sswu<F: Field + RootField + Copy>(u: F, a: F, b: F, z: F) -> Affine<F> {
+    let zu2 = Field.mul(z, sqr(u))
+    let t = Field.add(sqr(zu2), zu2)
+    let x = if Field.is_zero(t) {
+        Field.mul(b, Field.inv(Field.mul(z, a)))
+    } else {
+        Field.mul(Field.mul(neg(b), Field.inv(a)), Field.add(Field.one<F>(), Field.inv(t)))
+    }
+    let gx = Field.add(Field.mul(Field.add(sqr(x), a), x), b)
+    let y = RootField.sqrt(gx)
+    if y is .None {
+        x = Field.mul(zu2, x)
+        y = RootField.sqrt(Field.add(Field.mul(Field.add(sqr(x), a), x), b))
+    }
+    // One of the two candidates is always a square.
+    let r = y ?? Field.zero<F>()
+    if RootField.sign(u) != RootField.sign(r) { r = neg(r) }
+    Affine<F> { x, y: r, inf: false }
+}
+
+priv fn horner1(k: [[u64; 6]], x: Fp6L<BlsP>) -> Fp6L<BlsP> {
+    let r = raw1(k[k.len() - 1])
+    for i in 1..k.len() { r = Field.add(Field.mul(r, x), raw1(k[k.len() - 1 - i])) }
+    r
+}
+
+priv fn horner2(k: [[[u64; 6]; 2]], x: Fp2<Fp6L<BlsP>>) -> Fp2<Fp6L<BlsP>> {
+    let r = raw2(k[k.len() - 1])
+    for i in 1..k.len() { r = Field.add(Field.mul(r, x), raw2(k[k.len() - 1 - i])) }
+    r
+}
+
+/// `x = xn / xd`, `y = p.y * yn / yd`; a zero denominator means the isogeny's kernel, so infinity.
+priv fn from_fractions<F: Field + Copy>(p: Affine<F>, xn: F, xd: F, yn: F, yd: F) -> Point<F> {
+    if Field.is_zero(xd) || Field.is_zero(yd) { return Point.infinity() }
+    let k = Field.inv(Field.mul(xd, yd))
+    Affine<F> {
+        x: Field.mul(xn, Field.mul(k, yd))
+        y: Field.mul(Field.mul(p.y, yn), Field.mul(k, xd))
+        inf: false
+    }.to_point()
+}
+
+pub fn bls_map_fp_to_g1(input: [u8]) -> Option<Vec<u8>> {
+    if input.len() != 64 { return .None }
+    let .Some(u) = read_fp(input) else { return .None }
+    let p = sswu(u, raw1(SSWU1_A), raw1(SSWU1_B), small(11))
+    let q = from_fractions(p, horner1(ISO1_1, p.x), horner1(ISO1_2, p.x), horner1(ISO1_3, p.x), horner1(ISO1_4, p.x))
+    .Some(write_g1(q.mul([BLS_X + 1], Field.zero())))
+}
+
+pub fn bls_map_fp2_to_g2(input: [u8]) -> Option<Vec<u8>> {
+    if input.len() != 128 { return .None }
+    let .Some(u) = read_fp2(input) else { return .None }
+    let a = Fp2<Fp6L<BlsP>> { a: Field.zero(), b: small(240) }
+    let b = Fp2<Fp6L<BlsP>> { a: small(1012), b: small(1012) }
+    let z = Fp2<Fp6L<BlsP>> { a: neg(small(2)), b: neg(small(1)) }
+    let p = sswu(u, a, b, z)
+    let q = from_fractions(p, horner2(ISO2_1, p.x), horner2(ISO2_2, p.x), horner2(ISO2_3, p.x), horner2(ISO2_4, p.x))
+    .Some(write_g2(q.mul(H_EFF_G2, Field.zero())))
+}
+
+/// `a > b` over little-endian limbs.
+priv fn limbs_gt(a: [u64; 6], b: [u64; 6]) -> bool {
+    for i in 0..6 { if a[5 - i] != b[5 - i] { return a[5 - i] > b[5 - i] } }
+    false
+}
+
+/// A 48-byte compressed G1 point in the prime-order subgroup.
+priv fn decompress_g1(b: [u8]) -> Option<Affine<Fp6L<BlsP>>> {
+    if b.len() != 48 || b[0] & 0x80 == 0 { return .None }
+    let body: Vec<u8> = b.to_vec()
+    body[0] &= 0x1f
+    let .Some(x) = read_fp48(body) else { return .None }
+    let largest = b[0] & 0x20 != 0
+    if b[0] & 0x40 != 0 { return if Field.is_zero(x) && !largest { .Some(Affine.infinity()) } else { .None } }
+    let .Some(y) = RootField.sqrt(Field.add(Field.mul(sqr(x), x), b1())) else { return .None }
+    if limbs_gt(y.to_limbs(), neg(y).to_limbs()) != largest { y = neg(y) }
+    let p = Affine<Fp6L<BlsP>> { x, y, inf: false }
+    if in_g1(p) { .Some(p) } else { .None }
+}
+
+/// `in_subgroup` for a finite point on the G1 curve, three times faster. The curve's endomorphism `(x, y) -> (BLS_BETA x, y)`
+/// multiplies the subgroup by `-BLS_X^2`, and no point outside it, because `BLS_X^4 - BLS_X^2 + 1` is the group order
+/// (Scott, eprint 2021/1130).
+priv fn in_g1(p: Affine<Fp6L<BlsP>>) -> bool {
+    let zero: Fp6L<BlsP> = Field.zero()
+    let q = p.to_point()
+    for _ in 0..2 {
+        let base = q
+        for i in 1..64 {
+            q = q.double(zero)
+            if BLS_X >> (63 - i) & 1 == 1 { q = q.add(base, zero) }
+        }
+    }
+    let zz = sqr(q.z)
+    !q.is_infinity() && same(q.x, Field.mul(Field.mul(raw1(BLS_BETA), p.x), zz)) && same(q.y, neg(Field.mul(p.y, Field.mul(zz, q.z))))
+}
+
+priv fn g1_generator() -> Affine<Fp6L<BlsP>> { Affine<Fp6L<BlsP>> { x: raw1(BLS_G1_X), y: raw1(BLS_G1_Y), inf: false } }
+priv fn kzg_tau() -> Affine<Fp2<Fp6L<BlsP>>> { Affine<Fp2<Fp6L<BlsP>>> { x: raw2(KZG_TAU_X), y: raw2(KZG_TAU_Y), inf: false } }
+
+/// Whether `e(p, G2) == e(q, s)`.
+priv fn kzg_balances(p: Point<Fp6L<BlsP>>, q: Point<Fp6L<BlsP>>, s: Affine<Fp2<Fp6L<BlsP>>>) -> bool {
+    let g2 = Affine<Fp2<Fp6L<BlsP>>> { x: raw2(BLS_G2_X), y: raw2(BLS_G2_Y), inf: false }
+    let left = p.to_affine()
+    let right = q.to_affine()
+    let pairs: Vec<Pair<Fp6L<BlsP>>> = []
+    if !left.inf { pairs.push(Pair<Fp6L<BlsP>> { p: left, q: g2 }) }
+    if !right.inf { pairs.push(Pair<Fp6L<BlsP>> { p: right.neg(), q: s }) }
+    bls_pairing_is_one(pairs)
+}
+
+/// EIP-4844's `verify_kzg_proof` against the mainnet trusted setup: the committed polynomial is `y` at `z`.
+pub fn kzg_verify(commitment: [u8], z: uint.U256, y: uint.U256, proof: [u8]) -> bool {
+    let order = uint.U256.from_limbs(BLS_R)
+    if z.ge(order) || y.ge(order) { return false }
+    let .Some(c) = decompress_g1(commitment) else { return false }
+    let .Some(pi) = decompress_g1(proof) else { return false }
+    let zero: Fp6L<BlsP> = Field.zero()
+    // e(C - y G1 + z pi, G2) == e(pi, tau G2)
+    let rest = mul_pair(g1_generator().neg().to_point(), y.to_limbs(), pi.to_point(), z.to_limbs(), zero)
+    kzg_balances(c.to_point().add(rest, zero), pi.to_point(), kzg_tau())
+}

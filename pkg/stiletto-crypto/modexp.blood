@@ -1,0 +1,296 @@
+namespace stiletto.crypto
+
+/// Big-endian bytes to little-endian limbs without leading zero limbs.
+priv fn to_limbs(b: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled((b.len() + 7) / 8, 0)
+    for i in 0..b.len() { out[i / 8] |= b[b.len() - 1 - i].to_u64() << (i % 8 * 8) }
+    trim(mut out)
+    out
+}
+
+priv fn trim(mut v: Vec<u64>) {
+    let n = v.len()
+    while n > 0 && v[n - 1] == 0 { n -= 1 }
+    v.truncate(n)
+}
+
+priv fn from_limbs(v: Vec<u64>, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(len, 0)
+    for i in 0..len {
+        if i / 8 < v.len() { out[len - 1 - i] = (v[i / 8] >> (i % 8 * 8)).to_u8() }
+    }
+    out
+}
+
+/// `t[0..n+1] >= m`
+priv fn at_least(t: [u64], m: [u64]) -> bool {
+    let n = m.len()
+    if t[n] != 0 { return true }
+    for i in 0..n {
+        let j = n - 1 - i
+        if t[j] != m[j] { return t[j] > m[j] }
+    }
+    true
+}
+
+priv fn sub_in_place(mut t: [u64], m: [u64]) {
+    let b: u64 = 0
+    for i in 0..m.len() {
+        let (x, next) = std.u64.sub_borrow(t[i], m[i], b)
+        t[i] = x
+        b = next
+    }
+    t[m.len()] = t[m.len()].wrapping_sub(b)
+}
+
+/// `a * b / 2^(64n) mod m` into `t[0..n]`; `t` has `n + 2` limbs.
+@overflow(wrap)
+priv fn mont_mul(a: [u64], b: [u64], m: [u64], n0: u64, mut t: [u64])
+    requires a.len() == m.len() && b.len() == m.len() && t.len() == m.len() + 2
+{
+    let n = m.len()
+    for i in 0..n + 2 { t[i] = 0 }
+    for i in 0..n {
+        let x = a[i]
+        let c: u64 = 0
+        for j in 0..n {
+            let (lo, hi) = mac(x, b[j], t[j], c)
+            t[j] = lo
+            c = hi
+        }
+        let (s, over) = std.u64.add_carry(t[n], c, 0)
+        t[n] = s
+        t[n + 1] = over
+        let k = t[0] * n0
+        let (_, d) = mac(k, m[0], t[0], 0)
+        for j in 1..n {
+            let (lo, hi) = mac(k, m[j], t[j], d)
+            t[j - 1] = lo
+            d = hi
+        }
+        let (s, over) = std.u64.add_carry(t[n], d, 0)
+        t[n - 1] = s
+        t[n] = t[n + 1] + over
+    }
+    if at_least(t, m) { sub_in_place(mut t, m) }
+}
+
+/// `v * 2^(64 * extra_zero_limbs + sh)`.
+priv fn shifted(v: [u64], extra_zero_limbs: u64, sh: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(extra_zero_limbs + v.len() + 1, 0)
+    for i in 0..v.len() {
+        out[extra_zero_limbs + i] |= v[i] << sh
+        if sh != 0 { out[extra_zero_limbs + i + 1] = v[i] >> (64 - sh) }
+    }
+    out
+}
+
+/// `x * 2^(64 * extra_zero_limbs) mod m` by long division (Knuth's algorithm D), as `m.len()` limbs.
+/// The top limb of `m` is not zero.
+@overflow(wrap)
+priv fn reduce(x: [u64], extra_zero_limbs: u64, m: [u64]) -> Vec<u64> {
+    let n = m.len()
+    let sh = m[n - 1].leading_zeros()
+    let u = shifted(x, extra_zero_limbs, sh)
+    let d = shifted(m, 0, sh)
+    let top = d[n - 1]
+    let next: u64 = if n > 1 { d[n - 2] } else { 0 }
+    let steps: u64 = if u.len() > n { u.len() - n } else { 0 }
+    for k in 0..steps {
+        let j = steps - 1 - k
+        // Guess a quotient digit from the top limbs; it is at most two too large before the fix-ups.
+        let q = std.u64.MAX
+        if u[j + n] < top {
+            let (guess, r) = std.u64.div_rem_wide(std.u64.Wide { hi: u[j + n], lo: u[j + n - 1] }, top) ?? (0, 0)
+            q = guess
+            let low: u64 = if n > 1 { u[j + n - 2] } else { 0 }
+            while true {
+                let p = std.u64.mul_wide(q, next)
+                if p.hi < r || (p.hi == r && p.lo <= low) { break }
+                q -= 1
+                r += top
+                if r < top { break }
+            }
+        }
+        if q == 0 { continue }
+        let carry: u64 = 0
+        let borrow: u64 = 0
+        for i in 0..n {
+            let (lo, hi) = mac(q, d[i], carry, 0)
+            carry = hi
+            let (t, b) = std.u64.sub_borrow(u[j + i], lo, borrow)
+            u[j + i] = t
+            borrow = b
+        }
+        let (t, b) = std.u64.sub_borrow(u[j + n], carry, borrow)
+        u[j + n] = t
+        // Still too large by one: put the divisor back until the remainder is not negative.
+        let negative = b
+        while negative != 0 {
+            let c: u64 = 0
+            for i in 0..n {
+                let (s, over) = std.u64.add_carry(u[j + i], d[i], c)
+                u[j + i] = s
+                c = over
+            }
+            let (s, over) = std.u64.add_carry(u[j + n], 0, c)
+            u[j + n] = s
+            negative -= over
+        }
+    }
+    let out: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..n {
+        let lo: u64 = if i < u.len() { u[i] } else { 0 }
+        let hi: u64 = if i + 1 < n && i + 1 < u.len() { u[i + 1] } else { 0 }
+        out[i] = lo >> sh | if sh != 0 { hi << (64 - sh) } else { 0 }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn neg_inv64(m: u64) -> u64 {
+    let x: u64 = 1
+    for _ in 0..6 { x = x * (2 - m * x) }
+    0 - x
+}
+
+priv fn bit_at(e: [u8], i: u64) -> bool { e[i / 8] >> (7 - i % 8).to_u8() & 1 == 1 }
+
+/// `base^exp mod m` for odd `m`, by Montgomery multiplication.
+priv fn pow_odd(base: Vec<u64>, exp: [u8], m: Vec<u64>) -> Vec<u64> {
+    let n = m.len()
+    let n0 = neg_inv64(m[0])
+    let one: Vec<u64> = [1]
+    let acc = reduce(one, n, m)
+    let b = reduce(base, n, m)
+    let t: Vec<u64> = Vec.filled(n + 2, 0)
+    let started = false
+    for i in 0..exp.len() * 8 {
+        if started {
+            mont_mul(acc, acc, m, n0, mut t.view_of_mut())
+            for j in 0..n { acc[j] = t[j] }
+        }
+        if bit_at(exp, i) {
+            mont_mul(acc, b, m, n0, mut t.view_of_mut())
+            for j in 0..n { acc[j] = t[j] }
+            started = true
+        }
+    }
+    let unit: Vec<u64> = Vec.filled(n, 0)
+    unit[0] = 1
+    mont_mul(acc, unit, m, n0, mut t.view_of_mut())
+    t.truncate(n)
+    t
+}
+
+/// The low `n` limbs of `a * b`.
+@overflow(wrap)
+priv fn mul_low(a: [u64], b: [u64], n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..std.num.min(a.len(), n) {
+        let c: u64 = 0
+        for j in 0..n - i {
+            let y: u64 = if j < b.len() { b[j] } else { 0 }
+            let (lo, hi) = mac(a[i], y, out[i + j], c)
+            out[i + j] = lo
+            c = hi
+        }
+    }
+    out
+}
+
+priv fn mask_bits(mut v: Vec<u64>, bits: u64) {
+    if bits % 64 != 0 { v[bits / 64] &= (1u64 << (bits % 64)) - 1 }
+}
+
+/// `base^exp mod 2^bits`.
+priv fn pow_two(base: Vec<u64>, exp: [u8], bits: u64) -> Vec<u64> {
+    let n = (bits + 63) / 64
+    let acc: Vec<u64> = Vec.filled(n, 0)
+    acc[0] = 1
+    let started = false
+    for i in 0..exp.len() * 8 {
+        if started { acc = mul_low(acc, acc, n) }
+        if bit_at(exp, i) {
+            acc = mul_low(acc, base, n)
+            started = true
+        }
+    }
+    mask_bits(mut acc, bits)
+    acc
+}
+
+/// EIP-198 modular exponentiation. The result has `modulus.len()` bytes; a zero modulus gives zeros.
+pub fn modexp(base: [u8], exp: [u8], modulus: [u8]) -> Vec<u8> {
+    let len = modulus.len()
+    let m = to_limbs(modulus)
+    if m.is_empty() || (m.len() == 1 && m[0] == 1) { return Vec.filled(len, 0) }
+    let b = to_limbs(base)
+    // Leading zero exponent bytes would only cost squarings of one.
+    let skip: u64 = 0
+    while skip < exp.len() && exp[skip] == 0 { skip += 1 }
+    let e: [u8] = exp[skip..]
+
+    let twos: u64 = 0
+    while m[twos / 64] >> (twos % 64) & 1 == 0 { twos += 1 }
+    if twos == 0 { return from_limbs(pow_odd(b, e, m), len) }
+
+    // m = q * 2^twos: solve modulo each factor, then join with x = xq + q * ((x2 - xq) / q mod 2^twos).
+    let q = shift_right(m, twos)
+    let x2 = pow_two(b, e, twos)
+    if q.len() == 1 && q[0] == 1 { return from_limbs(x2, len) }
+    let xq = pow_odd(b, e, q)
+    let n = x2.len()
+    let inv: Vec<u64> = [neg_inv64(q[0]).wrapping_neg()]
+    let have: u64 = 1
+    while have < n {
+        have = std.num.min(have * 2, n)
+        // Newton: inv = inv * (2 - q * inv)
+        let t = mul_low(q, inv, have)
+        negate(mut t)
+        let two: Vec<u64> = [2]
+        add_low(mut t, two)
+        inv = mul_low(inv, t, have)
+    }
+    let d = mul_low(xq, one_limb(), n)
+    negate(mut d)
+    add_low(mut d, x2)
+    let h = mul_low(d, inv, n)
+    mask_bits(mut h, twos)
+    let out = mul_low(q, h, m.len())
+    add_low(mut out, xq)
+    from_limbs(out, len)
+}
+
+priv fn one_limb() -> Vec<u64> { [1] }
+
+priv fn negate(mut v: Vec<u64>) {
+    let c: u64 = 1
+    for i in 0..v.len() {
+        let (x, next) = std.u64.add_carry(~v[i], c, 0)
+        v[i] = x
+        c = next
+    }
+}
+
+/// `v += x` modulo `2^(64 * v.len())`.
+priv fn add_low(mut v: Vec<u64>, x: Vec<u64>) {
+    let c: u64 = 0
+    for i in 0..v.len() {
+        let (s, next) = std.u64.add_carry(v[i], if i < x.len() { x[i] } else { 0 }, c)
+        v[i] = s
+        c = next
+    }
+}
+
+priv fn shift_right(v: Vec<u64>, bits: u64) -> Vec<u64> {
+    let words = bits / 64
+    let sh = bits % 64
+    let out: Vec<u64> = []
+    for i in words..v.len() {
+        let hi: u64 = if i + 1 < v.len() && sh != 0 { v[i + 1] << (64 - sh) } else { 0 }
+        out.push(v[i] >> sh | hi)
+    }
+    trim(mut out)
+    out
+}

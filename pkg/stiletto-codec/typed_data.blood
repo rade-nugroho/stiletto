@@ -1,0 +1,125 @@
+namespace stiletto.codec
+
+/// Why EIP-712 typed data was refused; `what` names the type or field.
+@derive(Show)
+pub struct BadTypedData { pub what: str }
+
+priv const MAX_STRUCT_DEPTH: u64 = 64
+
+/// One `{name, type}` member.
+priv struct Member { name: str, ty: str }
+
+priv fn bad(what: str) -> BadTypedData { BadTypedData { what: what.clone() } }
+
+priv fn members(types: std.json.Value, name: str) -> Vec<Member> fails { BadTypedData } {
+    let .Some(list) = types.get_view(name) else { fail bad(name) }
+    let out: Vec<Member> = []
+    for i in 0..list.len() {
+        let .Some(m) = list.at_view(i) else { fail bad(name) }
+        let field = if m.get_view("name") is .Some(v) { v.as_str() } else { Option<str>.None }
+        let ty = if m.get_view("type") is .Some(v) { v.as_str() } else { Option<str>.None }
+        out.push(Member { name: field ?? fail bad(name), ty: ty ?? fail bad(name) })
+    }
+    out
+}
+
+/// The type without its array suffixes.
+priv fn base_of(ty: str) -> str { ty[0..ty.find("[") ?? ty.len()].clone() }
+
+/// Adds the structs `name` refers to, itself included, each once.
+priv fn collect(types: std.json.Value, name: str, mut seen: Vec<str>) fails { BadTypedData } {
+    if seen.contains(name) || types.get_view(name) is .None { return }
+    seen.push(name.clone())
+    for m in members(types, name)? { collect(types, base_of(m.ty), mut seen)? }
+}
+
+/// `Mail(Person from,string contents)Person(string name)`: the type itself, then the rest by name.
+priv fn encode_type(types: std.json.Value, name: str) -> str fails { BadTypedData } {
+    let seen: Vec<str> = []
+    collect(types, name, mut seen)?
+    let rest: Vec<str> = []
+    for s in seen { if s != name { rest.push(s.clone()) } }
+    rest.sort()
+    let out = ""
+    push_struct(types, name, mut out)?
+    for s in rest { push_struct(types, s, mut out)? }
+    out
+}
+
+priv fn push_struct(types: std.json.Value, name: str, mut out: str) fails { BadTypedData } {
+    out.push("$name(")
+    let list = members(types, name)?
+    for i in 0..list.len() {
+        if i > 0 { out.push(",") }
+        out.push("${list[i].ty} ${list[i].name}")
+    }
+    out.push(")")
+}
+
+priv fn hash_struct(types: std.json.Value, name: str, data: std.json.Value, depth: u64) -> B256 fails { BadTypedData } {
+    if depth > MAX_STRUCT_DEPTH { fail bad(name) }
+    let b: Vec<u8> = keccak(encode_type(types, name)?).bytes.to_vec()
+    for m in members(types, name)? {
+        let .Some(v) = data.get_view(m.name) else { fail bad(m.name) }
+        b.push_bytes(field_word(types, m.ty, v, depth)?)
+    }
+    keccak(b)
+}
+
+/// The 32 bytes that stand for one value inside its struct or array.
+priv fn field_word(types: std.json.Value, ty: str, v: std.json.Value, depth: u64) -> [u8; 32] fails { BadTypedData } {
+    if ty.ends_with("]") {
+        let open = ty.len() - 1
+        while open > 0 && ty.byte(open) != '[' { open -= 1 }
+        let count: str = ty[open + 1..ty.len() - 1]
+        if !v.is_array() || (!count.is_empty() && "${v.len()}" != count) { fail bad(ty) }
+        let b: Vec<u8> = []
+        let item: str = ty[0..open].clone()
+        for i in 0..v.len() {
+            let .Some(x) = v.at_view(i) else { fail bad(ty) }
+            b.push_bytes(field_word(types, item, x, depth + 1)?)
+        }
+        return keccak(b).bytes
+    }
+    if types.get_view(ty) is .Some(_) { return hash_struct(types, ty, v, depth + 1)?.bytes }
+    let text: str = match v {
+        .Str(s) => s.clone()
+        .Number(n) => n.text.clone()
+        .Bool(b) => if b { "true" } else { "false" }
+        _ => fail bad(ty)
+    }
+    if ty == "string" { return keccak(text).bytes }
+    let t = stiletto.codec.abi.Type.parse(ty) catch { _ => fail bad(ty) }
+    let value = stiletto.codec.abi.Value.parse(t, text) catch { _ => fail bad(ty) }
+    if value is .Bytes(b) && t is .Bytes { return keccak(b).bytes }
+    let word = stiletto.codec.abi.encode(t, value) catch { _ => fail bad(ty) }
+    B256.from_slice(word).bytes
+}
+
+/// The hashes of an `eth_signTypedData_v4` document.
+@derive(Copy)
+pub struct TypedHashes { pub domain: B256, pub message: B256, pub digest: B256 }
+
+/// EIP-712: `digest` is what the account signs.
+pub fn typed_data_hash(json: str) -> TypedHashes fails { BadTypedData } {
+    let doc = std.json.Value.parse(json) catch { _ => fail bad("JSON") }
+    let .Some(types) = doc.get_view("types") else { fail bad("types") }
+    let .Some(domain) = doc.get_view("domain") else { fail bad("domain") }
+    let .Some(message) = doc.get_view("message") else { fail bad("message") }
+    let primary = if doc.get_view("primaryType") is .Some(v) { v.as_str() } else { Option<str>.None }
+    let name = primary ?? fail bad("primaryType")
+    let d = hash_struct(types, "EIP712Domain", domain, 0)?
+    let b: Vec<u8> = [0x19, 0x01]
+    b.push_bytes(d.bytes)
+    // Signing only a domain leaves the message part out.
+    if name == "EIP712Domain" { return TypedHashes { domain: d, message: d, digest: keccak(b) } }
+    let m = hash_struct(types, name, message, 0)?
+    b.push_bytes(m.bytes)
+    TypedHashes { domain: d, message: m, digest: keccak(b) }
+}
+
+test "the Mail example of EIP-712" {
+    let h = typed_data_hash(r#"{"types":{"EIP712Domain":[{"name":"name","type":"string"},{"name":"version","type":"string"},{"name":"chainId","type":"uint256"},{"name":"verifyingContract","type":"address"}],"Person":[{"name":"name","type":"string"},{"name":"wallet","type":"address"}],"Mail":[{"name":"from","type":"Person"},{"name":"to","type":"Person"},{"name":"contents","type":"string"}]},"primaryType":"Mail","domain":{"name":"Ether Mail","version":"1","chainId":1,"verifyingContract":"0xCcCCccccCCCCcCCCCCCcCcCccCcCCCcCcccccccC"},"message":{"from":{"name":"Cow","wallet":"0xCD2a3d9F938E13CD947Ec05AbC7FE734Df8DD826"},"to":{"name":"Bob","wallet":"0xbBbBBBBbbBBBbbbBbbBbbbbBBbBbbbbBbBbbBBbB"},"contents":"Hello, Bob!"}}"#)?
+    assert h.domain.hex() == "0xf2cee375fa42b42143804025fc449deafd50cc031ca257e0b194a650a912090f"
+    assert h.digest.hex() == "0xbe609aee343fb3c4b28e1df9e632fca64fcfaede20f02e86244efddf30957bd2"
+}

@@ -1,0 +1,8 @@
+/// `stiletto.bench`: interpreter speed, for `blood build stiletto.bench.main`.
+Package {
+    name: "stiletto-evm.bench"
+    src: "."
+    entry: "stiletto.bench.main"
+    caps: [.Env, .Stdio]
+    deps: [Dep { name: "stiletto-codec" }, Dep { name: "stiletto-evm" }, Dep { name: "uint", source: .Blood }]
+}

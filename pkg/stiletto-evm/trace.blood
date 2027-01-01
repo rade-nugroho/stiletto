@@ -1,0 +1,239 @@
+namespace stiletto.evm
+
+// Probes that record: the tree of calls, and every step.
+
+@derive(Copy)
+pub struct SlotWrite { pub slot: uint.U256, pub old: uint.U256, pub new: uint.U256 }
+
+/// What happened inside a call, in order.
+pub enum Event {
+    /// Position in `CallTracer.calls`.
+    Child(u64)
+    Log(stiletto.codec.Log)
+    Write(SlotWrite)
+}
+
+pub struct TracedCall {
+    pub kind: CallKind
+    pub from: stiletto.codec.Address
+    pub to: stiletto.codec.Address
+    pub code_from: stiletto.codec.Address
+    pub value: uint.U256
+    /// Gas the call started with, and what it used.
+    pub gas: u64
+    pub gas_used: u64 = 0
+    pub input: Vec<u8>
+    pub output: Vec<u8> = []
+    pub status: Status = .Success
+    pub depth: u64
+    pub events: Vec<Event> = []
+}
+
+/// Records every call with its logs and storage writes, including those that were reverted later.
+pub struct CallTracer {
+    /// In the order they started; the first is the transaction's own.
+    pub calls: Vec<TracedCall> = []
+    priv open: Vec<u64> = []
+}
+
+pub fn CallTracer.new() -> CallTracer { CallTracer {} }
+
+impl Probe for CallTracer {
+    fn wants_steps() -> bool { false }
+    fn step(mut _p: Self, _f: Frame, _pc: u64, _op: u8, _gas: u64, _depth: u64) {}
+    fn enter(mut p: Self, e: Entering) {
+        let at = p.calls.len()
+        if p.open.len() > 0 { p.calls[p.open[p.open.len() - 1]].events.push(.Child(at)) }
+        p.calls.push(TracedCall {
+            kind: e.kind, from: e.from, to: e.to, code_from: e.code_from, value: e.value, gas: e.gas, input: e.input.to_vec(), depth: e.depth
+        })
+        p.open.push(at)
+    }
+    fn leave(mut p: Self, o: Outcome) {
+        let .Some(at) = p.open.try_pop() else { return }
+        p.calls[at].gas_used = p.calls[at].gas.saturating_sub(o.gas_left)
+        p.calls[at].output = o.output.clone()
+        p.calls[at].status = o.status
+    }
+    fn log(mut p: Self, l: stiletto.codec.Log) {
+        if p.open.len() > 0 { p.calls[p.open[p.open.len() - 1]].events.push(.Log(l.clone())) }
+    }
+    fn write(mut p: Self, _account: stiletto.codec.Address, slot: uint.U256, old: uint.U256, new: uint.U256) {
+        if p.open.len() > 0 { p.calls[p.open[p.open.len() - 1]].events.push(.Write(SlotWrite { slot, old, new })) }
+    }
+}
+
+priv fn status_name(s: Status) -> str {
+    match s {
+        .Success => "success"
+        .Reverted => "reverted"
+        .Halted(why) => "$why"
+    }
+}
+
+/// The geth `callTracer` form, with each call's storage writes added.
+pub fn CallTracer.write(t: CallTracer, mut w: std.json.Writer) { if t.calls.is_empty() { w.null() } else { write_call(t, 0, mut w) } }
+
+priv fn write_call(t: CallTracer, at: u64, mut w: std.json.Writer) {
+    let c = t.calls[at]
+    w.begin_object()
+    w.field_str("type", c.kind.name())
+    w.field_str("from", c.from.hex())
+    w.field_str("to", c.to.hex())
+    if c.code_from != c.to { w.field_str("codeFrom", c.code_from.hex()) }
+    if !c.value.is_zero() { w.field_str("value", stiletto.codec.quantity(c.value)) }
+    w.field_str("gas", stiletto.codec.quantity_u64(c.gas))
+    w.field_str("gasUsed", stiletto.codec.quantity_u64(c.gas_used))
+    w.field_str("input", stiletto.codec.to_hex(c.input))
+    if !c.output.is_empty() { w.field_str("output", stiletto.codec.to_hex(c.output)) }
+    if !(c.status is .Success) {
+        w.field_str("error", status_name(c.status))
+        if c.status is .Reverted { w.field_str("revertReason", stiletto.codec.revert_reason(c.output)) }
+    }
+    let logs = false
+    let writes = false
+    let children = false
+    for e in c.events {
+        match e {
+            .Child(_) => children = true
+            .Log(_) => logs = true
+            .Write(_) => writes = true
+        }
+    }
+    if logs {
+        w.key("logs")
+        w.begin_array()
+        for e in c.events { if e is .Log(l) { write_log(l, mut w) } }
+        w.end_array()
+    }
+    if writes {
+        w.key("writes")
+        w.begin_array()
+        for e in c.events {
+            if e is .Write(x) {
+                w.begin_object()
+                w.field_str("slot", stiletto.codec.quantity(x.slot))
+                w.field_str("old", stiletto.codec.quantity(x.old))
+                w.field_str("new", stiletto.codec.quantity(x.new))
+                w.end_object()
+            }
+        }
+        w.end_array()
+    }
+    if children {
+        w.key("calls")
+        w.begin_array()
+        for e in c.events { if e is .Child(k) { write_call(t, k, mut w) } }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+pub fn write_log(l: stiletto.codec.Log, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_str("address", l.address.hex())
+    w.key("topics")
+    w.begin_array()
+    for t in l.topics { w.str(t.hex()) }
+    w.end_array()
+    w.field_str("data", stiletto.codec.to_hex(l.data))
+    w.end_object()
+}
+
+/// The tree as indented text, one line for each call, log and write.
+pub fn CallTracer.text(t: CallTracer) -> str {
+    let out = ""
+    if !t.calls.is_empty() { text_call(t, 0, mut out) }
+    out
+}
+
+priv fn short(b: [u8], most: u64) -> str {
+    if b.len() <= most { stiletto.codec.to_hex(b) } else { "${stiletto.codec.to_hex(b[0..most])}..(${b.len()} bytes)" }
+}
+
+priv fn text_call(t: CallTracer, at: u64, mut out: str) {
+    let c = t.calls[at]
+    let pad = ""
+    for _ in 0..c.depth { pad.push("  ") }
+    out.push("$pad[${c.gas_used}] ${c.kind.name()} ${c.to.checksum()}")
+    if c.code_from != c.to { out.push(" code ${c.code_from.checksum()}") }
+    if !c.value.is_zero() { out.push(" value ${stiletto.codec.to_decimal(c.value, 18)} ether") }
+    if !c.input.is_empty() { out.push(" ${short(c.input, 68)}") }
+    out.push("\n")
+    for e in c.events {
+        match e {
+            .Child(k) => text_call(t, k, mut out)
+            .Log(l) => {
+                out.push("$pad  log ${if l.topics.is_empty() { "anonymous" } else { l.topics[0].hex() }}")
+                for i in 1..std.num.max(l.topics.len(), 1) { out.push(" ${stiletto.codec.quantity(l.topics[i].to_word())}") }
+                out.push(" ${short(l.data, 64)}\n")
+            }
+            .Write(x) => out.push("$pad  store ${stiletto.codec.quantity(x.slot)}: ${stiletto.codec.quantity(x.old)} -> ${stiletto.codec.quantity(x.new)}\n")
+        }
+    }
+    match c.status {
+        .Success => if !c.output.is_empty() { out.push("$pad  return ${short(c.output, 64)}\n") }
+        .Reverted => out.push("$pad  revert ${stiletto.codec.revert_reason(c.output)}\n")
+        .Halted(why) => out.push("$pad  halt $why\n")
+    }
+}
+
+/// One opcode as it was about to run.
+pub struct TracedStep {
+    pub pc: u64
+    pub op: u8
+    pub gas: u64
+    /// Gas until the next step of the same frame, so a call's cost includes what it called.
+    pub cost: u64 = 0
+    pub depth: u64
+    pub memory: u64
+    /// Bottom first.
+    pub stack: Vec<uint.U256>
+}
+
+/// Records up to `limit` steps, then only counts.
+pub struct StepTracer {
+    pub steps: Vec<TracedStep> = []
+    pub total: u64 = 0
+    priv limit: u64
+    /// The last step of each open frame that was recorded.
+    priv last: Vec<Option<u64>> = []
+}
+
+pub fn StepTracer.new(limit: u64) -> StepTracer { StepTracer { limit } }
+
+impl Probe for StepTracer {
+    fn wants_steps() -> bool { true }
+    fn step(mut p: Self, f: Frame, pc: u64, op: u8, gas: u64, depth: u64) {
+        p.total += 1
+        let top = p.last.len() - 1
+        if p.last[top] is .Some(i) { p.steps[i].cost = p.steps[i].gas.saturating_sub(gas) }
+        p.last[top] = .None
+        if p.steps.len() >= p.limit { return }
+        p.last[top] = .Some(p.steps.len())
+        p.steps.push(TracedStep { pc, op, gas, depth: depth + 1, memory: f.memory.len(), stack: f.stack.clone() })
+    }
+    fn enter(mut p: Self, _e: Entering) { p.last.push(.None) }
+    fn leave(mut p: Self, o: Outcome) {
+        if p.last.try_pop() is .Some(.Some(i)) { p.steps[i].cost = p.steps[i].gas.saturating_sub(o.gas_left) }
+    }
+    fn log(mut _p: Self, _l: stiletto.codec.Log) {}
+    fn write(mut _p: Self, _account: stiletto.codec.Address, _slot: uint.U256, _old: uint.U256, _new: uint.U256) {}
+}
+
+/// One line of EIP-3155.
+pub fn TracedStep.write(s: TracedStep, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("pc", s.pc)
+    w.field_u64("op", s.op.to_u64())
+    w.field_str("gas", stiletto.codec.quantity_u64(s.gas))
+    w.field_str("gasCost", stiletto.codec.quantity_u64(s.cost))
+    w.field_u64("memSize", s.memory)
+    w.key("stack")
+    w.begin_array()
+    for x in s.stack { w.str(stiletto.codec.quantity(x)) }
+    w.end_array()
+    w.field_u64("depth", s.depth)
+    w.field_str("opName", stiletto.bytecode.op_name(s.op))
+    w.end_object()
+}

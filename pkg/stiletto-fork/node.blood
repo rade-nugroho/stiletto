@@ -1,0 +1,657 @@
+namespace stiletto.fork
+
+// A local chain that answers JSON-RPC: empty, or on top of a remote block. Every transaction is mined at once in a block
+// of its own, and any account may send.
+
+/// Foundry's and Hardhat's development accounts, whose private keys are public.
+priv const DEV_ACCOUNTS: [str; 10] = [
+    "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266", "0x70997970c51812dc3a010c7d01b50e0d17dc79c8", "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc"
+    "0x90f79bf6eb2c4f870365e785982e1f101e93b906", "0x15d34aaf54267db7d7c367839aaf71a00a2c6a65", "0x9965507d1a55bcc2695c58ba16fb37d819b0a4dc"
+    "0x976ea74026e726554db657fa54763abd0c3a0aa9", "0x14dc79964da2c08b23698b3d3cc7ca32193d9955", "0x23618e81e3f5cdf7f54c3d65f7fbc0abf5b21e8f"
+    "0xa0ee7a142d267c1f36714e4a8f75612f20a79720"
+]
+
+priv struct Mined {
+    tx: stiletto.codec.Transaction
+    from: stiletto.codec.Address
+    hash: stiletto.codec.B256
+    price: uint.U256
+    applied: stiletto.evm.Applied
+    trace: stiletto.evm.CallTracer
+}
+
+/// A block made here; transaction `i` of the node is in block `i`.
+@derive(Copy)
+priv struct LocalBlock {
+    number: u64, hash: stiletto.codec.B256, parent: stiletto.codec.B256, time: u64, base_fee: uint.U256, tx: Option<u64>
+}
+
+priv struct Saved { state: stiletto.evm.Snapshot, blocks: u64, txs: u64, env: stiletto.evm.BlockEnv, used: u64 }
+
+pub struct Node {
+    priv m: stiletto.evm.Machine
+    /// The newest block's, and the gas used in it.
+    priv env: stiletto.evm.BlockEnv
+    priv used: u64
+    /// The remote block this grows from, and the node to ask about older ones.
+    priv base: Pin
+    priv base_env: stiletto.evm.BlockEnv
+    priv upstream: Option<str>
+    priv blocks: Vec<LocalBlock>
+    priv txs: Vec<Mined>
+    /// Ids count from 1, as Ganache's do.
+    priv saved: Vec<Saved>
+    /// Set for the next block only.
+    priv next_time: Option<u64>
+}
+
+pub fn Node.new(key: std.crypto.SipKey, env: stiletto.evm.BlockEnv, used: u64, base: Pin, upstream: Option<str>) -> Node
+    needs { stiletto.evm.StateAccess } fails { stiletto.evm.StateError }
+{
+    let m = stiletto.evm.Machine.new(key)
+    m.any_sender = true
+    for a in DEV_ACCOUNTS {
+        let address = stiletto.codec.address_from_hex(a) ?? stiletto.codec.Address.ZERO
+        m.world.set_balance(address, uint.U256.from_u64(10_000).wrapping_mul(uint.U256.from_u64(1_000_000_000_000_000_000)))?
+        // On public chains these accounts are delegated to sweepers.
+        m.world.set_code(address, [])?
+    }
+    let _ = m.world.finish_tx()
+    Node { m, env, used, base, base_env: env, upstream: upstream.clone(), blocks: [], txs: [], saved: [], next_time: .None }
+}
+
+// ---- errors and parameters ----
+
+priv struct Fault { code: i64, message: str, data: Option<Vec<u8>> }
+
+priv fn fault(code: i64, message: str) -> Fault { Fault { code, message: message.clone(), data: .None } }
+priv fn bad_params(what: str) -> Fault { fault(-32602, "bad $what") }
+
+priv fn param(c: std.json.Cursor, i: u64) -> Option<std.json.Cursor> {
+    let p = c.index(i) catch { _ => return .None }
+    if (p.kind() catch { _ => return .None }) is .Null { .None } else { .Some(p) }
+}
+
+priv fn address_at(c: std.json.Cursor, i: u64) -> stiletto.codec.Address fails { Fault } {
+    let .Some(p) = param(c, i) else { fail bad_params("address") }
+    stiletto.codec.read_address(p, "address") catch { _ => fail bad_params("address") }
+}
+
+priv fn word_at(c: std.json.Cursor, i: u64, what: str) -> uint.U256 fails { Fault } {
+    let .Some(p) = param(c, i) else { fail bad_params(what) }
+    // Tools send plain numbers to the evm_ methods.
+    let plain: Option<u64> = try p.as_u64()
+    if plain is .Some(n) { return uint.U256.from_u64(n) }
+    stiletto.codec.read_u256(p, what) catch { _ => fail bad_params(what) }
+}
+
+priv fn hash_at(c: std.json.Cursor, i: u64) -> stiletto.codec.B256 fails { Fault } {
+    let .Some(p) = param(c, i) else { fail bad_params("hash") }
+    stiletto.codec.read_b256(p, "hash") catch { _ => fail bad_params("hash") }
+}
+
+/// The transaction object of `eth_call` and its like.
+priv struct Asked {
+    from: stiletto.codec.Address, to: Option<stiletto.codec.Address>, value: uint.U256, data: Vec<u8>
+    gas: Option<u64>, price: Option<uint.U256>, nonce: Option<u64>
+}
+
+priv fn read_asked(c: std.json.Cursor) -> Asked fails { Fault } {
+    let .Some(t) = param(c, 0) else { fail bad_params("transaction") }
+    try {
+        let data: Vec<u8> = []
+        if stiletto.codec.maybe(t, "input")? is .Some(v) { data = stiletto.codec.read_data(v, "input")? } else if stiletto.codec.maybe(t, "data")? is .Some(v) { data = stiletto.codec.read_data(v, "data")? }
+        Asked {
+            from: if stiletto.codec.maybe(t, "from")? is .Some(v) { stiletto.codec.read_address(v, "from")? } else { stiletto.codec.Address.ZERO }
+            to: if stiletto.codec.maybe(t, "to")? is .Some(v) { .Some(stiletto.codec.read_address(v, "to")?) } else { .None }
+            value: if stiletto.codec.maybe(t, "value")? is .Some(v) { stiletto.codec.read_u256(v, "value")? } else { uint.U256.ZERO }
+            data
+            gas: if stiletto.codec.maybe(t, "gas")? is .Some(v) { .Some(stiletto.codec.read_u64(v, "gas")?) } else { .None }
+            price: if stiletto.codec.maybe(t, "maxFeePerGas")? is .Some(v) { .Some(stiletto.codec.read_u256(v, "maxFeePerGas")?) }
+                else if stiletto.codec.maybe(t, "gasPrice")? is .Some(v) { .Some(stiletto.codec.read_u256(v, "gasPrice")?) } else { .None }
+            nonce: if stiletto.codec.maybe(t, "nonce")? is .Some(v) { .Some(stiletto.codec.read_u64(v, "nonce")?) } else { .None }
+        }
+    } catch { e => fail bad_params(e.what) }
+}
+
+// ---- mining ----
+
+priv fn head_hash(n: Node) -> stiletto.codec.B256 { if n.blocks.is_empty() { n.base.hash } else { n.blocks[n.blocks.len() - 1].hash } }
+
+/// The block a transaction sent now would be in.
+priv fn next_env(n: Node) -> stiletto.evm.BlockEnv {
+    let e = n.env
+    e.number += 1
+    e.timestamp = n.next_time ?? (n.env.timestamp + 1)
+    e.base_fee = stiletto.evm.next_base_fee(n.env, n.used)
+    e
+}
+
+/// Adds a block holding `tx`. Its hash stands for the block here and is not the hash of an RLP header.
+priv fn seal(mut n: Node, env: stiletto.evm.BlockEnv, tx: Option<u64>) {
+    let parent = head_hash(n)
+    let b: Vec<u8> = parent.bytes.to_vec()
+    b.push_u64_be(env.number)
+    b.push_u64_be(env.timestamp)
+    if tx is .Some(i) { b.push_bytes(n.txs[i].hash.bytes) }
+    let hash = stiletto.codec.keccak(b)
+    n.blocks.push(LocalBlock { number: env.number, hash, parent, time: env.timestamp, base_fee: env.base_fee, tx })
+    n.used = if tx is .Some(i) { n.txs[i].applied.gas_used } else { 0 }
+    n.m.world.set_block_hash(env.number, hash)
+    n.env = env
+    n.next_time = .None
+}
+
+priv fn run_mined(mut n: Node, tx: stiletto.codec.Transaction, from: stiletto.codec.Address, hash: stiletto.codec.B256) -> stiletto.codec.B256
+    needs { stiletto.evm.StateAccess } fails { Fault, stiletto.evm.StateError }
+{
+    let env = next_env(n)
+    let t = stiletto.evm.CallTracer.new()
+    match n.m.apply(env, tx, from, mut t)? {
+        .Err(why) => fail fault(-32003, "transaction refused: $why")
+        .Ok(applied) => {
+            n.txs.push(Mined { tx: tx.clone(), from, hash, price: stiletto.evm.effective_gas_price(tx, env.base_fee), applied: applied.clone(), trace: t })
+            seal(mut n, env, .Some(n.txs.len() - 1))
+            hash
+        }
+    }
+}
+
+priv fn send_asked(mut n: Node, a: Asked) -> stiletto.codec.B256 needs { stiletto.evm.StateAccess } fails { Fault, stiletto.evm.StateError } {
+    let nonce = a.nonce ?? n.m.world.nonce(a.from)?
+    let gas = if a.gas is .Some(g) { g } else { estimate(mut n, a)? }
+    let fee = next_env(n).base_fee
+    let price = (a.price ?? fee).max(fee)
+    let tx = stiletto.codec.Transaction {
+        ty: 2, chain_id: .Some(n.env.chain_id), nonce, max_fee: price, priority_fee: uint.U256.ZERO, gas_limit: gas, to: a.to, value: a.value, data: a.data.clone()
+        access_list: [], max_blob_fee: uint.U256.ZERO, blob_hashes: [], authorizations: [], y_parity: 0, r: uint.U256.ZERO, s: uint.U256.ZERO
+    }
+    // Nobody signed it, so the sender goes into the hash to keep two senders' equal transactions apart.
+    let b: Vec<u8> = stiletto.codec.rlp.encode_tx(tx)
+    b.push_bytes(a.from.bytes)
+    run_mined(mut n, tx, a.from, stiletto.codec.keccak(b))?
+}
+
+priv fn call_of(a: Asked, gas: u64) -> stiletto.evm.Call { stiletto.evm.Call { from: a.from, to: a.to, value: a.value, data: a.data.clone(), gas } }
+
+priv fn reverted(a: stiletto.evm.Applied) -> Fault {
+    match a.status {
+        .Reverted => Fault { code: 3, message: "execution reverted: ${stiletto.codec.revert_reason(a.output)}", data: .Some(a.output.clone()) }
+        s => fault(-32000, "execution failed: $s")
+    }
+}
+
+/// The smallest gas limit that succeeds, by bisection.
+priv fn estimate(mut n: Node, a: Asked) -> u64 needs { stiletto.evm.StateAccess } fails { Fault, stiletto.evm.StateError } {
+    let env = next_env(n)
+    let blind = stiletto.evm.Blind {}
+    let shape = stiletto.codec.Transaction {
+        max_fee: uint.U256.ZERO, priority_fee: uint.U256.ZERO, gas_limit: 0, to: a.to, value: a.value, data: a.data.clone(), access_list: []
+        max_blob_fee: uint.U256.ZERO, blob_hashes: [], authorizations: [], y_parity: 0, r: uint.U256.ZERO, s: uint.U256.ZERO
+    }
+    let (intrinsic, floor) = stiletto.evm.intrinsic_gas(shape, env.fork)
+    let most = stiletto.evm.MAX_TX_GAS - std.num.min(intrinsic, stiletto.evm.MAX_TX_GAS)
+    let whole = n.m.simulate(env, call_of(a, most), mut blind)?
+    if !whole.status.is_success() { fail reverted(whole) }
+    let low = whole.gas_used
+    let high = most
+    if n.m.simulate(env, call_of(a, low), mut blind)?.status.is_success() { high = low }
+    while low < high {
+        let middle = low + (high - low) / 2
+        if n.m.simulate(env, call_of(a, middle), mut blind)?.status.is_success() { high = middle } else { low = middle + 1 }
+    }
+    std.num.max(high + intrinsic, floor)
+}
+
+// ---- output ----
+
+priv const ZERO_HASH: str = "0x0000000000000000000000000000000000000000000000000000000000000000"
+
+priv fn field_num(mut w: std.json.Writer, name: str, x: u64) { w.field_str(name, stiletto.codec.quantity_u64(x)) }
+
+priv fn write_tx(n: Node, i: u64, mut w: std.json.Writer) {
+    let t = n.txs[i]
+    let b = block_of(n, i)
+    w.begin_object()
+    field_num(mut w, "type", t.tx.ty.to_u64())
+    field_num(mut w, "chainId", t.tx.chain_id ?? n.env.chain_id)
+    w.field_str("hash", t.hash.hex())
+    w.field_str("blockHash", b.hash.hex())
+    field_num(mut w, "blockNumber", b.number)
+    field_num(mut w, "transactionIndex", 0)
+    w.field_str("from", t.from.hex())
+    if t.tx.to is .Some(to) { w.field_str("to", to.hex()) } else { w.field_null("to") }
+    field_num(mut w, "nonce", t.tx.nonce)
+    field_num(mut w, "gas", t.tx.gas_limit)
+    w.field_str("gasPrice", stiletto.codec.quantity(t.price))
+    if t.tx.ty >= 2 {
+        w.field_str("maxFeePerGas", stiletto.codec.quantity(t.tx.max_fee))
+        w.field_str("maxPriorityFeePerGas", stiletto.codec.quantity(t.tx.priority_fee))
+    }
+    w.field_str("value", stiletto.codec.quantity(t.tx.value))
+    w.field_str("input", stiletto.codec.to_hex(t.tx.data))
+    if t.tx.ty >= 1 {
+        w.key("accessList")
+        w.begin_array()
+        for item in t.tx.access_list {
+            w.begin_object()
+            w.field_str("address", item.address.hex())
+            w.key("storageKeys")
+            w.begin_array()
+            for k in item.keys { w.str(stiletto.codec.B256.from_word(k).hex()) }
+            w.end_array()
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.field_str("v", stiletto.codec.quantity(stiletto.codec.rlp.signature_v(t.tx)))
+    w.field_str("r", stiletto.codec.quantity(t.tx.r))
+    w.field_str("s", stiletto.codec.quantity(t.tx.s))
+    w.end_object()
+}
+
+priv fn block_of(n: Node, tx: u64) -> LocalBlock {
+    for b in n.blocks { if b.tx == .Some(tx) { return b } }
+    n.blocks[0]
+}
+
+priv fn write_mined_log(n: Node, i: u64, k: u64, mut w: std.json.Writer) {
+    let l = n.txs[i].applied.logs[k]
+    let b = block_of(n, i)
+    w.begin_object()
+    w.field_str("address", l.address.hex())
+    w.key("topics")
+    w.begin_array()
+    for t in l.topics { w.str(t.hex()) }
+    w.end_array()
+    w.field_str("data", stiletto.codec.to_hex(l.data))
+    w.field_str("blockHash", b.hash.hex())
+    field_num(mut w, "blockNumber", b.number)
+    w.field_str("transactionHash", n.txs[i].hash.hex())
+    field_num(mut w, "transactionIndex", 0)
+    field_num(mut w, "logIndex", k)
+    w.field_bool("removed", false)
+    w.end_object()
+}
+
+priv fn write_receipt(n: Node, i: u64, mut w: std.json.Writer) {
+    let t = n.txs[i]
+    let b = block_of(n, i)
+    w.begin_object()
+    field_num(mut w, "type", t.tx.ty.to_u64())
+    field_num(mut w, "status", if t.applied.status.is_success() { 1 } else { 0 })
+    w.field_str("transactionHash", t.hash.hex())
+    field_num(mut w, "transactionIndex", 0)
+    w.field_str("blockHash", b.hash.hex())
+    field_num(mut w, "blockNumber", b.number)
+    w.field_str("from", t.from.hex())
+    if t.tx.to is .Some(to) { w.field_str("to", to.hex()) } else { w.field_null("to") }
+    if t.applied.created is .Some(a) { w.field_str("contractAddress", a.hex()) } else { w.field_null("contractAddress") }
+    field_num(mut w, "gasUsed", t.applied.gas_used)
+    field_num(mut w, "cumulativeGasUsed", t.applied.gas_used)
+    w.field_str("effectiveGasPrice", stiletto.codec.quantity(t.price))
+    w.field_str("logsBloom", stiletto.codec.to_hex(stiletto.codec.logs_bloom(t.applied.logs)))
+    w.key("logs")
+    w.begin_array()
+    for k in 0..t.applied.logs.len() { write_mined_log(n, i, k, mut w) }
+    w.end_array()
+    w.end_object()
+}
+
+/// Roots are zero: this chain keeps no trie.
+priv fn write_block(n: Node, b: LocalBlock, full: bool, mut w: std.json.Writer) {
+    let used: u64 = if b.tx is .Some(i) { n.txs[i].applied.gas_used } else { 0 }
+    let logs: Vec<stiletto.codec.Log> = if b.tx is .Some(i) { n.txs[i].applied.logs.clone() } else { [] }
+    w.begin_object()
+    field_num(mut w, "number", b.number)
+    w.field_str("hash", b.hash.hex())
+    w.field_str("parentHash", b.parent.hex())
+    w.field_str("sha3Uncles", "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347")
+    w.field_str("miner", n.env.beneficiary.hex())
+    for root in ["stateRoot", "transactionsRoot", "receiptsRoot"] { w.field_str(root, ZERO_HASH) }
+    w.field_str("logsBloom", stiletto.codec.to_hex(stiletto.codec.logs_bloom(logs)))
+    w.field_str("difficulty", "0x0")
+    field_num(mut w, "gasLimit", n.env.gas_limit)
+    field_num(mut w, "gasUsed", used)
+    field_num(mut w, "timestamp", b.time)
+    w.field_str("extraData", "0x")
+    w.field_str("mixHash", n.env.prev_randao.hex())
+    w.field_str("nonce", "0x0000000000000000")
+    w.field_str("baseFeePerGas", stiletto.codec.quantity(b.base_fee))
+    w.field_str("size", "0x0")
+    w.key("uncles")
+    w.begin_array()
+    w.end_array()
+    w.key("transactions")
+    w.begin_array()
+    if b.tx is .Some(i) { if full { write_tx(n, i, mut w) } else { w.str(n.txs[i].hash.hex()) } }
+    w.end_array()
+    w.end_object()
+}
+
+/// The block before the first local one, when there is no remote to ask.
+priv fn first_block(n: Node) -> LocalBlock {
+    LocalBlock { number: n.base.number, hash: n.base.hash, parent: stiletto.codec.B256.ZERO, time: n.base_env.timestamp, base_fee: n.base_env.base_fee, tx: .None }
+}
+
+// ---- methods ----
+
+priv enum Where { Head, Local(u64), Older }
+
+/// Which block a parameter names.
+priv fn where_of(n: Node, p: Option<std.json.Cursor>) -> Where fails { Fault } {
+    let .Some(c) = p else { return .Head }
+    let s = c.as_str() catch { _ => return .Head }
+    match s {
+        "latest" | "pending" | "safe" | "finalized" => return .Head
+        "earliest" => return .Older
+        _ => {}
+    }
+    let x = stiletto.codec.parse_word(s) catch { _ => fail bad_params("block") }
+    if s.len() == 66 {
+        for i in 0..n.blocks.len() { if n.blocks[i].hash.to_word() == x { return .Local(i) } }
+        return .Older
+    }
+    let number = x.to_u64_saturating()
+    if number == n.env.number { return .Head }
+    if number > n.env.number { fail fault(-32001, "no such block yet") }
+    if number > n.base.number { .Local(number - n.base.number - 1) } else { .Older }
+}
+
+priv fn find_tx(n: Node, hash: stiletto.codec.B256) -> Option<u64> {
+    for i in 0..n.txs.len() { if n.txs[i].hash == hash { return .Some(i) } }
+    .None
+}
+
+/// Passes a question about the past on, word for word.
+priv fn ask_upstream(n: Node, method: str, params: std.json.Cursor) -> str needs { http.Client, std.sys.Clock } fails { Fault } {
+    let .Some(url) = n.upstream else { return "null" }
+    let raw = params.raw() catch { _ => fail bad_params("parameters") }
+    ask(url, method, std.text.from_utf8_lossy(raw)) catch { e => fail fault(-32000, e.what) }
+}
+
+priv fn text_result(s: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(s)
+    move w.finish()
+}
+
+priv fn quantity_result(x: uint.U256) -> str { text_result(stiletto.codec.quantity(x)) }
+
+priv fn written(body: (mut std.json.Writer) -> ()) -> str {
+    let w = std.json.Writer.new()
+    body(mut w)
+    move w.finish()
+}
+
+/// The result of one method, as JSON.
+priv fn answer(mut n: Node, method: str, p: std.json.Cursor) -> str
+    needs { stiletto.evm.StateAccess, http.Client, std.sys.Clock } fails { Fault, stiletto.evm.StateError }
+{
+    match method {
+        "eth_chainId" => quantity_result(uint.U256.from_u64(n.env.chain_id))
+        "net_version" => text_result("${n.env.chain_id}")
+        "web3_clientVersion" => text_result("stiletto/0.1.0")
+        "eth_syncing" | "eth_mining" => "false"
+        "eth_blockNumber" => quantity_result(uint.U256.from_u64(n.env.number))
+        "eth_gasPrice" => quantity_result(next_env(n).base_fee)
+        "eth_maxPriorityFeePerGas" => text_result("0x0")
+        "eth_blobBaseFee" => quantity_result(n.env.blob_base_fee)
+        "eth_feeHistory" => {
+            let fee = stiletto.codec.quantity(n.env.base_fee)
+            let after = stiletto.codec.quantity(next_env(n).base_fee)
+            let ratio = n.used.to_f64() / std.num.max(n.env.gas_limit, 1).to_f64()
+            let rewards: u64 = if param(p, 2) is .Some(list) { counted(list) } else { 0 }
+            written() { mut w =>
+                w.begin_object()
+                field_num(mut w, "oldestBlock", n.env.number)
+                w.field_array("baseFeePerGas") { mut w => { w.str(fee); w.str(after) } }
+                w.field_array("gasUsedRatio") { mut w => w.f64(ratio) }
+                if rewards > 0 {
+                    w.field_array("reward") { mut w => {
+                        w.begin_array()
+                        for _ in 0..rewards { w.str("0x0") }
+                        w.end_array()
+                    } }
+                }
+                w.end_object()
+            }
+        }
+        "eth_accounts" => written() { mut w =>
+            w.begin_array()
+            for a in DEV_ACCOUNTS { w.str(a) }
+            w.end_array()
+        }
+        "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" | "eth_getStorageAt" => {
+            let at = where_of(n, param(p, if method == "eth_getStorageAt" { 2 } else { 1 }))?
+            if at is .Older && n.upstream is .Some(_) { return ask_upstream(n, method, p)? }
+            if at is .Local(_) { fail fault(-32000, "state is kept for the newest block only") }
+            let a = address_at(p, 0)?
+            match method {
+                "eth_getBalance" => quantity_result(n.m.world.balance(a)?)
+                "eth_getTransactionCount" => quantity_result(uint.U256.from_u64(n.m.world.nonce(a)?))
+                "eth_getCode" => text_result(stiletto.codec.to_hex(n.m.world.code(a)?.bytes))
+                _ => text_result(stiletto.codec.B256.from_word(n.m.world.storage(a, word_at(p, 1, "slot")?)?).hex())
+            }
+        }
+        "eth_call" => {
+            if where_of(n, param(p, 1))? is .Older && n.upstream is .Some(_) { return ask_upstream(n, method, p)? }
+            let a = read_asked(p)?
+            let blind = stiletto.evm.Blind {}
+            let out = n.m.simulate(n.env, call_of(a, a.gas ?? 30_000_000), mut blind)?
+            if !out.status.is_success() { fail reverted(out) }
+            text_result(stiletto.codec.to_hex(out.output))
+        }
+        "debug_traceCall" => {
+            let a = read_asked(p)?
+            let t = stiletto.evm.CallTracer.new()
+            let _ = n.m.simulate(n.env, call_of(a, a.gas ?? 30_000_000), mut t)?
+            written() { mut w => t.write(mut w) }
+        }
+        "eth_estimateGas" => quantity_result(uint.U256.from_u64(estimate(mut n, read_asked(p)?)?))
+        "eth_sendTransaction" | "eth_sendUnsignedTransaction" => text_result(send_asked(mut n, read_asked(p)?)?.hex())
+        "eth_sendRawTransaction" => {
+            let .Some(raw) = param(p, 0) else { fail bad_params("transaction") }
+            let bytes = stiletto.codec.read_data(raw, "transaction") catch { _ => fail bad_params("transaction") }
+            let tx = stiletto.codec.rlp.decode_tx(bytes) catch { e => fail fault(-32602, "transaction does not decode: $e") }
+            let .Some(from) = stiletto.crypto.sender(tx) else { fail fault(-32003, "bad signature") }
+            text_result(run_mined(mut n, tx, from, stiletto.codec.keccak(bytes))?.hex())
+        }
+        "eth_getTransactionReceipt" | "eth_getTransactionByHash" | "debug_traceTransaction" => {
+            let .Some(i) = find_tx(n, hash_at(p, 0)?) else { return ask_upstream(n, method, p)? }
+            match method {
+                "eth_getTransactionReceipt" => written() { mut w => write_receipt(n, i, mut w) }
+                "eth_getTransactionByHash" => written() { mut w => write_tx(n, i, mut w) }
+                _ => written() { mut w => n.txs[i].trace.write(mut w) }
+            }
+        }
+        "eth_getBlockByNumber" | "eth_getBlockByHash" => {
+            let full = if param(p, 1) is .Some(f) { f.as_bool() ?? false } else { false }
+            let b = match where_of(n, param(p, 0))? {
+                .Head => if n.blocks.is_empty() { Option<LocalBlock>.None } else { Option.Some(n.blocks[n.blocks.len() - 1]) }
+                .Local(i) => Option.Some(n.blocks[i])
+                .Older => Option<LocalBlock>.None
+            }
+            if b is .Some(local) { return written() { mut w => write_block(n, local, full, mut w) } }
+            if n.upstream is .None { return written() { mut w => write_block(n, first_block(n), full, mut w) } }
+            // The newest block is the remote one this grows from, whatever the remote has added since.
+            if where_of(n, param(p, 0))? is .Head {
+                let params = "[\"${stiletto.codec.quantity_u64(n.base.number)}\",$full]"
+                return ask_upstream(n, "eth_getBlockByNumber", std.json.Cursor.new(params))?
+            }
+            ask_upstream(n, method, p)?
+        }
+        "eth_getLogs" => local_logs(n, p)?
+        "evm_snapshot" => {
+            n.saved.push(Saved { state: n.m.world.snapshot(), blocks: n.blocks.len(), txs: n.txs.len(), env: n.env, used: n.used })
+            quantity_result(uint.U256.from_u64(n.saved.len()))
+        }
+        "evm_revert" => {
+            let id = word_at(p, 0, "snapshot id")?.to_u64_saturating()
+            if id == 0 || id > n.saved.len() { return "false" }
+            let s = n.saved[id - 1].clone()
+            n.m.world.restore(s.state)
+            n.blocks.truncate(s.blocks)
+            n.txs.truncate(s.txs)
+            n.env = s.env
+            n.used = s.used
+            n.saved.truncate(id - 1)
+            "true"
+        }
+        "evm_mine" | "anvil_mine" | "hardhat_mine" => {
+            if method == "evm_mine" && param(p, 0) is .Some(_) { n.next_time = .Some(word_at(p, 0, "timestamp")?.to_u64_saturating()) }
+            let count: u64 = if method != "evm_mine" && param(p, 0) is .Some(_) { word_at(p, 0, "block count")?.to_u64_saturating() } else { 1 }
+            if count > 100_000 { fail bad_params("block count") }
+            for _ in 0..count { seal(mut n, next_env(n), .None) }
+            if method == "evm_mine" { text_result("0x0") } else { "null" }
+        }
+        "evm_increaseTime" | "anvil_increaseTime" => {
+            let by = word_at(p, 0, "seconds")?.to_u64_saturating()
+            n.next_time = .Some(next_env(n).timestamp.saturating_add(by))
+            "$by"
+        }
+        "evm_setNextBlockTimestamp" | "anvil_setNextBlockTimestamp" => {
+            n.next_time = .Some(word_at(p, 0, "timestamp")?.to_u64_saturating())
+            "null"
+        }
+        "anvil_setBalance" | "hardhat_setBalance" => {
+            n.m.world.set_balance(address_at(p, 0)?, word_at(p, 1, "balance")?)?
+            let _ = n.m.world.finish_tx()
+            "null"
+        }
+        "anvil_setNonce" | "hardhat_setNonce" => {
+            n.m.world.set_nonce(address_at(p, 0)?, word_at(p, 1, "nonce")?.to_u64_saturating())?
+            let _ = n.m.world.finish_tx()
+            "null"
+        }
+        "anvil_setCode" | "hardhat_setCode" => {
+            let .Some(c) = param(p, 1) else { fail bad_params("code") }
+            n.m.world.set_code(address_at(p, 0)?, stiletto.codec.read_data(c, "code") catch { _ => fail bad_params("code") })?
+            let _ = n.m.world.finish_tx()
+            "null"
+        }
+        "anvil_setStorageAt" | "hardhat_setStorageAt" => {
+            n.m.world.set_storage(address_at(p, 0)?, word_at(p, 1, "slot")?, word_at(p, 2, "value")?)?
+            let _ = n.m.world.finish_tx()
+            "true"
+        }
+        // Any account may send already.
+        "anvil_impersonateAccount" | "hardhat_impersonateAccount" | "anvil_stopImpersonatingAccount" | "hardhat_stopImpersonatingAccount"
+            | "anvil_autoImpersonateAccount" => "null"
+        _ => fail fault(-32601, "no method $method")
+    }
+}
+
+priv fn counted(list: std.json.Cursor) -> u64 {
+    let c = list
+    let k: u64 = 0
+    while (c.next_elem() catch { _ => .None }) is .Some(_) { k += 1 }
+    k
+}
+
+/// `eth_getLogs` over the blocks made here, by address and first topic.
+priv fn local_logs(n: Node, p: std.json.Cursor) -> str fails { Fault } {
+    let .Some(f) = param(p, 0) else { fail bad_params("filter") }
+    let address: Option<stiletto.codec.Address> = .None
+    if (f.opt_field("address") ?? .None) is .Some(a) { address = .Some(stiletto.codec.read_address(a, "address") catch { _ => fail bad_params("address: one address is supported") }) }
+    let topic: Option<stiletto.codec.B256> = .None
+    if (f.opt_field("topics") ?? .None) is .Some(list) && param(list, 0) is .Some(t) { topic = .Some(stiletto.codec.read_b256(t, "topic") catch { _ => fail bad_params("topics: one value for the first topic is supported") }) }
+    let first = if (f.opt_field("fromBlock") ?? .None) is .Some(b) { where_of(n, .Some(b))? } else { Where.Head }
+    let from: u64 = match first {
+        .Head => n.env.number
+        .Local(i) => n.blocks[i].number
+        .Older => 0
+    }
+    let last = if (f.opt_field("toBlock") ?? .None) is .Some(b) { where_of(n, .Some(b))? } else { Where.Head }
+    let to: u64 = match last {
+        .Head => n.env.number
+        .Local(i) => n.blocks[i].number
+        .Older => 0
+    }
+    written() { mut w =>
+        w.begin_array()
+        for i in 0..n.txs.len() {
+            let at = block_of(n, i).number
+            if at < from || at > to { continue }
+            for k in 0..n.txs[i].applied.logs.len() {
+                let l = n.txs[i].applied.logs[k]
+                if address is .Some(a) && a != l.address { continue }
+                if topic is .Some(t) && (l.topics.is_empty() || l.topics[0] != t) { continue }
+                write_mined_log(n, i, k, mut w)
+            }
+        }
+        w.end_array()
+    }
+}
+
+priv fn put_answer(mut n: Node, c: std.json.Cursor, mut out: std.bytes.Bytes) needs { stiletto.evm.StateAccess, http.Client, std.sys.Clock } {
+    let id: str = if (c.get_field("id") ?? .None) is .Some(i) { std.text.from_utf8_lossy(i.raw() ?? b"null") } else { "null" }
+    let empty = std.json.Cursor.new("[]")
+    let params = (c.opt_field("params") ?? .None) ?? empty
+    let done = try {
+        let method = c.field("method") catch { _ => fail fault(-32600, "no method") }
+        answer(mut n, method.as_str() catch { _ => fail fault(-32600, "no method") }, params)?
+    } catch {
+        Fault { code, message, data } => {
+            out.push_str("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":")
+            std.json.push_str(mut out, message)
+            if data is .Some(d) { out.push_str(",\"data\":\"${stiletto.codec.to_hex(d)}\"") }
+            out.push_str("}}")
+            return
+        }
+        stiletto.evm.StateError { what } => {
+            out.push_str("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32000,\"message\":")
+            std.json.push_str(mut out, what)
+            out.push_str("}}")
+            return
+        }
+    }
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":")
+    out.push_str(done)
+    out.push_str("}")
+}
+
+/// Answers a JSON-RPC body, single or batch.
+pub fn Node.handle(mut n: Node, body: [u8]) -> std.bytes.Bytes needs { stiletto.evm.StateAccess, http.Client, std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    let c = std.json.Cursor.new(body)
+    match c.kind() catch { _ => {
+        out.push_str("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"not JSON\"}}")
+        return out
+    } } {
+        .Array => {
+            out.push_str("[")
+            let first = true
+            while (c.next_elem() catch { _ => .None }) is .Some(one) {
+                if !first { out.push_str(",") }
+                first = false
+                put_answer(mut n, one, mut out)
+            }
+            out.push_str("]")
+        }
+        _ => put_answer(mut n, c, mut out)
+    }
+    out
+}
+
+priv layer Desk(move node: Shared<Mutex<Node>>): http.App needs { stiletto.evm.StateAccess, http.Client, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/", 1)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        let body = Shared.with_mutex(node) { mut n => n.handle(req.body_bytes()) }
+        http.Response.bytes(200, body.view_of().to_vec()).with_content_type("application/json")
+    }
+}
+
+/// Serves the node on 127.0.0.1 until the program is stopped.
+pub fn serve(move node: Node, port: u16) needs { stiletto.evm.StateAccess, http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll }
+    fails { std.sys.IoError }
+{
+    provide { Desk(Shared.new_mutex(node)) } {
+        try { http.serve_with(port, http.ServeOptions { config: http.Config { max_body: 16 * 1024 * 1024 } }, { _ => .Continue })? } catch {
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path: path.clone() }
+            // There is one route, so none can conflict.
+            _ => ()
+        }
+    }
+}

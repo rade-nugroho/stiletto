@@ -1,0 +1,174 @@
+namespace stiletto.evm
+
+/// The precompile number at `a` in this fork.
+priv fn precompile_at(a: stiletto.codec.Address, fork: stiletto.codec.Fork) -> Option<u64> {
+    for i in 0..18 { if a.bytes[i] != 0 { return .None } }
+    let n = a.bytes[18].to_u64() << 8 | a.bytes[19].to_u64()
+    let last: u64 = if fork.at_least(.Prague) { 17 } else if fork.at_least(.Cancun) { 10 } else { 9 }
+    if (n >= 1 && n <= last) || (n == 256 && fork.at_least(.Osaka)) { .Some(n) } else { .None }
+}
+
+/// Gas used and output; `None` fails the call and burns its gas.
+priv struct Ran { gas: u64, output: Vec<u8> }
+
+/// `data[at..at+len]`, reading zeros past the end.
+priv fn padded(data: [u8], at: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(len, 0)
+    if at < data.len() {
+        let n = std.num.min(len, data.len() - at)
+        for i in 0..n { out[i] = data[at + i] }
+    }
+    out
+}
+
+/// The 32-byte word at `at`.
+@inline
+priv fn load_word(b: [u8], at: u64) -> uint.U256 requires at + 32 <= b.len() {
+    uint.U256.from_limbs([
+        std.bytes.load_u64_be(b, at + 24), std.bytes.load_u64_be(b, at + 16),
+        std.bytes.load_u64_be(b, at + 8), std.bytes.load_u64_be(b, at),
+    ])
+}
+
+/// The same, reading zeros past the end.
+priv fn word_at(data: [u8], at: u64) -> uint.U256 {
+    if data.len() >= 32 && at <= data.len() - 32 { return load_word(data, at) }
+    load_word(padded(data, at, 32), 0)
+}
+
+priv fn words(n: u64) -> u64 { (n + 31) / 32 }
+
+priv fn flag_word(b: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(32, 0)
+    if b { out[31] = 1 }
+    out
+}
+
+/// Runs `f` only when `gas` covers `cost`.
+priv fn priced(gas: u64, cost: u64, f: () -> Option<Vec<u8>>) -> Option<Ran> {
+    if gas < cost { return .None }
+    let .Some(output) = f() else { return .None }
+    .Some(Ran { gas: cost, output })
+}
+
+priv fn run_precompile(n: u64, d: [u8], gas: u64, fork: stiletto.codec.Fork) -> Option<Ran> {
+    match n {
+        1 => priced(gas, 3000) { => .Some(ec_recover(d)) }
+        2 => priced(gas, 60 + 12 * words(d.len())) { => .Some(std.crypto.sha256(d).to_vec()) }
+        3 => priced(gas, 600 + 120 * words(d.len())) { =>
+            let out: Vec<u8> = Vec.filled(12, 0)
+            out.push_bytes(stiletto.crypto.ripemd160(d))
+            .Some(out)
+        }
+        4 => priced(gas, 15 + 3 * words(d.len())) { => .Some(d.to_vec()) }
+        5 => run_modexp(d, gas, fork)
+        6 => priced(gas, 150) { => stiletto.crypto.bn_add(padded(d, 0, 128)) }
+        7 => priced(gas, 6000) { => stiletto.crypto.bn_mul(padded(d, 0, 96)) }
+        8 => priced(gas, 45000 + 34000 * (d.len() / 192)) { =>
+            if stiletto.crypto.bn_pairing(d) is .Some(ok) { .Some(flag_word(ok)) } else { .None }
+        }
+        9 => run_blake2f(d, gas)
+        10 => priced(gas, 50000) { => kzg_point_evaluation(d) }
+        11 => priced(gas, 375) { => stiletto.crypto.bls_g1_add(d) }
+        12 => priced(gas, msm_gas(d.len() / 160, 12000, G1_DISCOUNT)) { => stiletto.crypto.bls_g1_msm(d) }
+        13 => priced(gas, 600) { => stiletto.crypto.bls_g2_add(d) }
+        14 => priced(gas, msm_gas(d.len() / 288, 22500, G2_DISCOUNT)) { => stiletto.crypto.bls_g2_msm(d) }
+        15 => priced(gas, 37700 + 32600 * (d.len() / 384)) { =>
+            if stiletto.crypto.bls_pairing(d) is .Some(ok) { .Some(flag_word(ok)) } else { .None }
+        }
+        16 => priced(gas, 5500) { => stiletto.crypto.bls_map_fp_to_g1(d) }
+        17 => priced(gas, 23800) { => stiletto.crypto.bls_map_fp2_to_g2(d) }
+        256 => priced(gas, 6900) { =>
+            let ok = d.len() == 160
+                && stiletto.crypto.p256_verify(word_at(d, 0), word_at(d, 32), word_at(d, 64), word_at(d, 96), word_at(d, 128))
+            .Some(if ok { flag_word(true) } else { [] })
+        }
+        _ => .None
+    }
+}
+
+priv fn msm_gas(k: u64, each: u64, table: [u16; 128]) -> u64 {
+    if k == 0 { return 0 }
+    k * each * table[std.num.min(k, 128) - 1].to_u64() / 1000
+}
+
+priv fn ec_recover(d: [u8]) -> Vec<u8> {
+    let v = word_at(d, 32)
+    if v != uint.U256.from_u64(27) && v != uint.U256.from_u64(28) { return [] }
+    let sig = stiletto.crypto.Signature { r: word_at(d, 64), s: word_at(d, 96), y_parity: (v.low_u64() - 27).to_u8() }
+    let who = stiletto.crypto.recover_address(stiletto.codec.B256.from_word(word_at(d, 0)), sig)
+    if who is .Some(a) { a.to_word().to_be_bytes().to_vec() } else { [] }
+}
+
+/// EIP-2565 pricing, or EIP-7883 with EIP-7823's length limit from Osaka.
+priv fn run_modexp(d: [u8], gas: u64, fork: stiletto.codec.Fork) -> Option<Ran> {
+    let osaka = fork.at_least(.Osaka)
+    let base_len = word_at(d, 0)
+    let exp_len = word_at(d, 32)
+    let mod_len = word_at(d, 64)
+    let limit = uint.U256.from_u64(1024)
+    if osaka && (base_len.gt(limit) || exp_len.gt(limit) || mod_len.gt(limit)) { return .None }
+
+    let head = uint.U256.ZERO
+    if base_len.lt(uint.U256.from_u64(d.len())) {
+        let n = exp_len.min(uint.U256.from_u64(32)).low_u64()
+        head = uint.U256.from_be_slice(padded(d, 96 + base_len.low_u64(), n)) ?? uint.U256.ZERO
+    }
+    let extra = uint.U256.from_u64(std.num.max(head.bit_len(), 1) - 1)
+    let small = exp_len.le(uint.U256.from_u64(32))
+    let per_byte = uint.U256.from_u64(if osaka { 16 } else { 8 })
+    let rounds = if small { extra } else {
+        exp_len.saturating_sub(uint.U256.from_u64(32)).saturating_mul(per_byte).saturating_add(extra)
+    }
+    rounds = rounds.max(uint.U256.ONE)
+    let longest = base_len.max(mod_len)
+    let w = longest.saturating_add(uint.U256.from_u64(7)).shr(3)
+    let cost = w.saturating_mul(w)
+    if osaka { cost = if longest.le(uint.U256.from_u64(32)) { uint.U256.from_u64(16) } else { cost.saturating_mul(uint.U256.from_u64(2)) } }
+    cost = cost.saturating_mul(rounds)
+    if !osaka { cost = div(cost, uint.U256.from_u64(3)) }
+    cost = cost.max(uint.U256.from_u64(if osaka { 500 } else { 200 }))
+    if cost.gt(uint.U256.from_u64(gas)) { return .None }
+    let used = cost.low_u64()
+    if mod_len.is_zero() { return .Some(Ran { gas: used, output: [] }) }
+    // Paying for these lengths bounds them, so they fit in memory.
+    let b = base_len.low_u64()
+    let e = exp_len.low_u64()
+    let m = mod_len.low_u64()
+    let output = stiletto.crypto.modexp(padded(d, 96, b), padded(d, 96 + b, e), padded(d, 96 + b + e, m))
+    .Some(Ran { gas: used, output })
+}
+
+priv fn le64(d: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8 { v |= d[at + i].to_u64() << (8 * i) }
+    v
+}
+
+priv fn run_blake2f(d: [u8], gas: u64) -> Option<Ran> {
+    if d.len() != 213 || d[212] > 1 { return .None }
+    let rounds = d[0].to_u32() << 24 | d[1].to_u32() << 16 | d[2].to_u32() << 8 | d[3].to_u32()
+    priced(gas, rounds.to_u64()) { =>
+        let h: [u64; 8] = [0; 8]
+        for i in 0..8 { h[i] = le64(d, 4 + 8 * i) }
+        let m: [u64; 16] = [0; 16]
+        for i in 0..16 { m[i] = le64(d, 68 + 8 * i) }
+        let r = stiletto.crypto.blake2f(rounds, h, m, le64(d, 196), le64(d, 204), d[212] == 1)
+        let out: Vec<u8> = []
+        for x in r { out.push_u64_le(x) }
+        .Some(out)
+    }
+}
+
+/// EIP-4844: the output names the field-element count and the BLS12-381 order.
+priv fn kzg_point_evaluation(d: [u8]) -> Option<Vec<u8>> {
+    if d.len() != 192 { return .None }
+    let commitment = d[96..144]
+    let h = std.crypto.sha256(commitment)
+    h[0] = 1
+    if !std.slice.eq(h, d[0..32]) { return .None }
+    if !stiletto.crypto.kzg_verify(commitment, word_at(d, 32), word_at(d, 64), d[144..192]) { return .None }
+    let out: Vec<u8> = uint.U256.from_u64(4096).to_be_bytes().to_vec()
+    out.push_bytes(uint.U256.from_limbs([0xffffffff00000001, 0x53bda402fffe5bfe, 0x3339d80809a1d805, 0x73eda753299d7d48]).to_be_bytes())
+    .Some(out)
+}

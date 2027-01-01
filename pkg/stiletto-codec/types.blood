@@ -1,0 +1,92 @@
+namespace stiletto.codec
+
+/// A 20-byte account address.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Address { pub bytes: [u8; 20] }
+
+/// A 32-byte hash or opaque word.
+@derive(Copy, Eq, Ord, Hash)
+pub struct B256 { pub bytes: [u8; 32] }
+
+pub const Address.ZERO: Address = Address { bytes: [0; 20] }
+pub const B256.ZERO: B256 = B256 { bytes: [0; 32] }
+
+/// Takes the last 20 bytes of `b`, left-padding with zeros when it is shorter.
+pub fn Address.from_slice(b: [u8]) -> Address {
+    let out: [u8; 20] = [0; 20]
+    let n = std.num.min(b.len(), 20)
+    for i in 0..n { out[20 - n + i] = b[b.len() - n + i] }
+    Address { bytes: out }
+}
+
+/// The address whose number is `n`.
+pub fn Address.from_low_u64(n: u64) -> Address { Address.from_word(uint.U256.from_u64(n)) }
+
+pub fn Address.from_word(w: uint.U256) -> Address { Address.from_slice(w.to_be_bytes()) }
+
+pub fn Address.to_word(a: Address) -> uint.U256 {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..20 { out[12 + i] = a.bytes[i] }
+    uint.U256.from_be_bytes(out)
+}
+
+pub fn Address.hex(a: Address) -> str { to_hex(a.bytes) }
+
+/// Takes the last 32 bytes of `b`, left-padding with zeros when it is shorter.
+pub fn B256.from_slice(b: [u8]) -> B256 {
+    let out: [u8; 32] = [0; 32]
+    let n = std.num.min(b.len(), 32)
+    for i in 0..n { out[32 - n + i] = b[b.len() - n + i] }
+    B256 { bytes: out }
+}
+
+pub fn B256.from_word(w: uint.U256) -> B256 { B256 { bytes: w.to_be_bytes() } }
+pub fn B256.to_word(h: B256) -> uint.U256 { uint.U256.from_be_bytes(h.bytes) }
+pub fn B256.hex(h: B256) -> str { to_hex(h.bytes) }
+pub fn B256.is_zero(h: B256) -> bool { h == B256.ZERO }
+
+impl std.SipHash for Address {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { key.hash13(x.bytes) }
+}
+
+impl std.SipHash for B256 {
+    fn sip_hash(x: Self, key: std.crypto.SipKey) -> u64 { key.hash13(x.bytes) }
+}
+
+/// `0x`-prefixed lowercase hex.
+pub fn to_hex(b: [u8]) -> str {
+    let s = "0x"
+    std.enc.push_hex(mut s, b, b.len())
+    s
+}
+
+/// Reads hex bytes with an optional `0x` prefix. An odd digit count is malformed.
+pub fn from_hex(s: str) -> Vec<u8> fails { std.Malformed } {
+    let digits: view str = if s.starts_with("0x") { s[2..] } else { s[0..] }
+    std.enc.hex_decode_vec(digits)?
+}
+
+pub fn address_from_hex(s: str) -> Address fails { std.Malformed } {
+    let b = from_hex(s)?
+    if b.len() != 20 { fail std.Malformed { at: b.len() } }
+    Address.from_slice(b)
+}
+
+pub fn b256_from_hex(s: str) -> B256 fails { std.Malformed } {
+    let b = from_hex(s)?
+    if b.len() != 32 { fail std.Malformed { at: b.len() } }
+    B256.from_slice(b)
+}
+
+/// JSON-RPC quantity: `0x` then hex with no leading zeros.
+pub fn quantity(x: uint.U256) -> str {
+    let digits = x.to_hex_bytes_lower()
+    let from: u64 = 64 - std.num.max((x.bit_len() + 3) / 4, 1)
+    let s = "0x"
+    for i in from..64 { s.push(ascii(digits[i])) }
+    s
+}
+
+priv fn ascii(b: u8) -> str { std.text.from_utf8_slice([b]) ?? "" }
+
+pub fn quantity_u64(x: u64) -> str { quantity(uint.U256.from_u64(x)) }

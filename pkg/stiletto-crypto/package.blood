@@ -1,0 +1,7 @@
+/// `stiletto.crypto`: secp256k1, P-256, BN254, BLS12-381, KZG, modexp and Merkle proofs. Pure Blood, unaudited.
+Package {
+    name: "stiletto-crypto"
+    src: "."
+    caps: []
+    deps: [Dep { name: "stiletto-codec" }, Dep { name: "uint", source: .Blood }]
+}

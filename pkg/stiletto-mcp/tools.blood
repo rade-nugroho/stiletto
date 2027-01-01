@@ -1,0 +1,304 @@
+namespace stiletto.mcp
+
+// What both the command line and the MCP server offer. Results are compact JSON.
+
+priv fn written(body: (mut std.json.Writer) -> ()) -> str {
+    let w = std.json.Writer.new()
+    body(mut w)
+    move w.finish()
+}
+
+// ---- without a chain ----
+
+pub fn scan(s: Setup, target: str, block: str) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ToolError } {
+    let l = load(s, target, block)?
+    let code = runtime_of(l)?
+    let r = stiletto.bytecode.scan(code)
+    written() { mut w => r.write(mut w) }
+}
+
+/// Deployed code to read.
+pub fn runtime_of(l: Loaded) -> Vec<u8> fails { ToolError } {
+    if l.code.is_empty() { fail no("the artifact has no deployed code; is it an interface or an abstract contract?") }
+    l.code.clone()
+}
+
+/// Instructions `from` a place in the code on, at most `count`.
+pub fn disassembly(code: [u8], from: u64, count: u64) -> str {
+    let list = stiletto.bytecode.disassemble(code)
+    written() { mut w =>
+        w.begin_object()
+        w.field_u64("size", code.len())
+        w.key("instructions")
+        w.begin_array()
+        let left = count
+        for i in list {
+            if i.pc < from { continue }
+            if left == 0 { break }
+            left -= 1
+            w.str(i.text())
+        }
+        w.end_array()
+        if left == 0 { w.field_bool("more", true) }
+        w.end_object()
+    }
+}
+
+/// Reads call data, or with `output` a function's return data.
+pub fn decode(signature: str, data: [u8], output: bool) -> str fails { ToolError } {
+    // A bare tuple names no function.
+    if signature.trim_view().starts_with("(") {
+        let t = stiletto.codec.abi.Type.parse(signature.trim()) catch { e => fail no("bad type: $e") }
+        return decoded(t, data)?
+    }
+    let f = parse_function(signature)?
+    if output { return decoded(f.outputs, data)? }
+    if data.len() < 4 || !std.slice.eq(data[0..4], f.selector()) { fail no("the data does not begin with the selector of `${f.signature()}`, ${stiletto.codec.to_hex(f.selector())}") }
+    decoded(f.inputs, data[4..])?
+}
+
+priv fn decoded(t: stiletto.codec.abi.Type, data: [u8]) -> str fails { ToolError } {
+    let v = stiletto.codec.abi.decode(t, data) catch { e => fail no("the data does not decode as `${t.name()}`: $e") }
+    v.json()
+}
+
+/// A signed transaction's fields and who signed it.
+pub fn decode_transaction(raw: [u8]) -> str fails { ToolError } {
+    let tx = stiletto.codec.rlp.decode_tx(raw) catch { e => fail no("not a signed transaction: $e") }
+    let from = stiletto.crypto.sender(tx)
+    written() { mut w =>
+        w.begin_object()
+        w.field_str("hash", stiletto.codec.keccak(raw).hex())
+        w.field_u64("type", tx.ty.to_u64())
+        if from is .Some(a) { w.field_str("from", a.checksum()) } else { w.field_null("from") }
+        if tx.to is .Some(a) { w.field_str("to", a.checksum()) } else { w.field_null("to") }
+        if tx.chain_id is .Some(id) { w.field_u64("chainId", id) }
+        w.field_u64("nonce", tx.nonce)
+        w.field_str("value", "${tx.value}")
+        w.field_u64("gasLimit", tx.gas_limit)
+        w.field_str("maxFeePerGas", "${tx.max_fee}")
+        w.field_str("maxPriorityFeePerGas", "${tx.priority_fee}")
+        w.field_str("input", stiletto.codec.to_hex(tx.data))
+        if !tx.blob_hashes.is_empty() {
+            w.key("blobHashes")
+            w.begin_array()
+            for h in tx.blob_hashes { w.str(h.hex()) }
+            w.end_array()
+        }
+        if !tx.authorizations.is_empty() {
+            w.key("delegatesTo")
+            w.begin_array()
+            for a in tx.authorizations { w.str(a.address.checksum()) }
+            w.end_array()
+        }
+        w.end_object()
+    }
+}
+
+/// `kind` is `keccak`, `selector`, `message` (EIP-191) or `typed` (EIP-712 JSON).
+pub fn hash(kind: str, value: str) -> str fails { ToolError } {
+    match kind {
+        "keccak" => stiletto.codec.keccak(if value.starts_with("0x") { parse_hex(value)? } else { std.bytes.of_str(value) }).hex()
+        "selector" => stiletto.codec.to_hex(parse_function(value)?.selector())
+        "message" => stiletto.codec.personal_hash(value).hex()
+        "typed" => {
+            let h = stiletto.codec.typed_data_hash(value) catch { e => fail no("bad typed data at `${e.what}`") }
+            h.digest.hex()
+        }
+        _ => fail no("unknown kind `$kind`: use keccak, selector, message or typed")
+    }
+}
+
+// ---- on a chain ----
+
+/// What a traced transaction or call gives.
+pub struct Traced {
+    pub applied: stiletto.evm.Applied
+    pub trace: stiletto.evm.CallTracer
+    /// Gas and success are what the chain recorded; `None` for calls that were never mined.
+    pub matches: Option<bool> = .None
+}
+
+/// Runs a mined transaction again in the state it met. `alone` skips the block's earlier transactions.
+pub fn trace<P: stiletto.evm.Probe>(s: Setup, hash: str, alone: bool, mut p: P) -> (stiletto.evm.Applied, bool)
+    needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ToolError }
+{
+    let url = s.url()?
+    let h = stiletto.codec.b256_from_hex(hash.trim()) catch { _ => fail no("not a transaction hash: $hash") }
+    let l = stiletto.fork.locate(url, h, s.fork) catch { e => fail rpc_failed(e) }
+    let pin = l.parent()
+    let m = stiletto.evm.Machine.new(s.key)
+    try {
+        provide { stiletto.fork.Remote(url, pin, s.cache.clone(), .Replay { located: l.clone(), alone }) } {
+            let a = l.replay(mut m, alone, mut p)?
+            (a, a.gas_used == l.gas_used && a.status.is_success() == l.success)
+        }
+    } catch {
+        stiletto.evm.StateError { what } => fail no(what)
+        stiletto.fork.ReplayError.Refused { index, why } => fail no("transaction $index of the block is refused ($why), so the state here differs from the chain's")
+    }
+}
+
+/// A call to try on a chain.
+pub struct Query {
+    pub to: str
+    pub data: Vec<u8> = []
+    pub from: str = "0x0000000000000000000000000000000000000000"
+    pub value: str = "0"
+    pub block: str = "latest"
+}
+
+pub fn call(s: Setup, q: Query) -> Traced needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ToolError } {
+    let url = s.url()?
+    let c = stiletto.evm.Call {
+        from: parse_address(q.from)?, to: .Some(parse_address(q.to)?), data: q.data.clone()
+        value: stiletto.codec.parse_amount(q.value) catch { _ => fail no("not an amount: ${q.value}") }
+    }
+    let b = stiletto.fork.fetch_block(url, q.block, false, s.fork) catch { e => fail rpc_failed(e) }
+    let m = stiletto.evm.Machine.new(s.key)
+    let t = stiletto.evm.CallTracer.new()
+    let applied = try {
+        provide { stiletto.fork.Remote(url, b.pin, s.cache.clone(), .Call { env: b.env, call: c.clone() }) } {
+            // Without this a caller short of ether would only show that it is.
+            if m.world.balance(c.from)?.lt(c.value) { m.world.set_balance(c.from, c.value)? }
+            m.send(b.env, c, mut t)?
+        }
+    } catch { e => fail state_failed(e) }
+    Traced { applied, trace: t }
+}
+
+pub fn Traced.json(t: Traced, returns: Option<str>) -> str fails { ToolError } {
+    let value: Option<str> = .None
+    if returns is .Some(sig) && t.applied.status.is_success() { value = .Some(decode(sig, t.applied.output, true)?) }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("status", if t.applied.status.is_success() { "success" } else if t.applied.status is .Reverted { "reverted" } else { "${t.applied.status}" })
+    w.field_u64("gasUsed", t.applied.gas_used)
+    if t.matches is .Some(same) { w.field_bool("matchesChain", same) }
+    if t.applied.status is .Reverted { w.field_str("reason", stiletto.codec.revert_reason(t.applied.output)) }
+    if value is .Some(v) { w.field_raw("returns", v) catch { _ => fail no("the return value is not JSON") } }
+    w.key("trace")
+    t.trace.write(mut w)
+    w.end_object()
+    move w.finish()
+}
+
+// ---- fuzzing ----
+
+pub struct Hunt {
+    pub target: str
+    /// Functions of a target without an ABI, such as `mint(address,uint256)`.
+    pub signatures: Vec<str> = []
+    pub block: str = "latest"
+    pub config: stiletto.evm.FuzzConfig
+    /// Ether to deploy an artifact with, when its constructor takes any.
+    pub funds: str = "0"
+}
+
+pub struct Hunted { pub target: stiletto.evm.FuzzTarget, pub senders: Vec<stiletto.codec.Address>, pub report: stiletto.evm.FuzzReport }
+
+priv const DEPLOYER: stiletto.codec.Address = stiletto.codec.Address { bytes: [
+    0xde, 0xb1, 0x0e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+] }
+
+pub fn hunt(s: Setup, h: Hunt) -> Hunted needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ToolError } {
+    let l = load(s, h.target, h.block)?
+    let config = h.config.clone()
+    if config.senders.is_empty() { for i in 1..4 { config.senders.push(stiletto.codec.Address.from_low_u64(i * 0x10000)) } }
+    try {
+        if l.address is .Some(_) {
+            let url = s.url()?
+            let b = stiletto.fork.fetch_block(url, h.block, false, s.fork) catch { e => fail rpc_failed(e) }
+            provide { stiletto.fork.Remote(url, b.pin, s.cache.clone(), .Unknown) } { hunt_in(s, h, l, b.env, config)? }
+        } else {
+            let env = stiletto.evm.BlockEnv { fork: s.fork ?? .Osaka, chain_id: 31337, number: 1, timestamp: 1_700_000_000 }
+            provide { stiletto.evm.StateAccess.Empty } { hunt_in(s, h, l, env, config)? }
+        }
+    } catch {
+        stiletto.evm.StateError { what } => fail no(what)
+        ToolError { what } => fail no(what)
+    }
+}
+
+priv fn hunt_in(s: Setup, h: Hunt, l: Loaded, env: stiletto.evm.BlockEnv, config: stiletto.evm.FuzzConfig) -> Hunted
+    needs { stiletto.evm.StateAccess } fails { stiletto.evm.StateError, ToolError }
+{
+    let m = stiletto.evm.Machine.new(s.key)
+    let blind = stiletto.evm.Blind {}
+    let address = stiletto.codec.Address.from_low_u64(0xc0de0000)
+    if l.address is .Some(a) {
+        address = a
+    } else if !l.creation.is_empty() {
+        let value = stiletto.codec.parse_amount(h.funds) catch { _ => fail no("not an amount: ${h.funds}") }
+        m.world.set_balance(DEPLOYER, uint.U256.ONE.shl(96))?
+        let _ = m.world.finish_tx()
+        let made = m.send(env, stiletto.evm.Call { from: DEPLOYER, to: .None, value, data: l.creation.clone() }, mut blind)?
+        if !made.status.is_success() {
+            fail no("the constructor failed (${stiletto.codec.revert_reason(made.output)}); one with arguments cannot be fuzzed from an artifact, and one that is not payable takes no funds")
+        }
+        address = made.created ?? address
+    } else {
+        m.world.set_code(address, runtime_of(l)?)?
+        let _ = m.world.finish_tx()
+    }
+    for x in l.methods {
+        if x.function.signature() != "setUp()" { continue }
+        let done = m.send(env, stiletto.evm.Call { from: DEPLOYER, to: .Some(address), data: x.function.selector().to_vec() }, mut blind)?
+        if !done.status.is_success() { fail no("setUp() failed: ${stiletto.codec.revert_reason(done.output)}") }
+    }
+    let target = stiletto.evm.target_of(address, l.methods)
+    target.methods.retain { x => x.label != "setUp()" }
+    for text in h.signatures {
+        let f = parse_function(text)?
+        let plain = f.inputs.name() == "()"
+        let one = stiletto.evm.FuzzMethod.of(stiletto.codec.abi.Method { function: f.clone(), payable: true, read_only: false })
+        if plain && stiletto.evm.is_property(f.name) { target.properties.push(one) } else { target.methods.push(one) }
+    }
+    if target.methods.is_empty() && l.methods.is_empty() {
+        // No names at all: take what the dispatcher compares, without what cannot change anything.
+        for x in stiletto.bytecode.scan(m.world.code(address)?.bytes).functions {
+            if !x.is_view() { target.methods.push(stiletto.evm.FuzzMethod.unknown(stiletto.bytecode.Entry { selector: x.selector, pc: x.pc }.selector_bytes())) }
+        }
+    }
+    if target.methods.is_empty() { fail no("nothing to call: no function that changes state was found; name some with signatures") }
+    let report = m.fuzz(env, target.clone(), config.clone())?
+    Hunted { target, senders: config.senders.clone(), report }
+}
+
+pub fn Hunted.json(h: Hunted) -> str {
+    written() { mut w =>
+        w.begin_object()
+        w.field_u64("sequences", h.report.runs)
+        w.field_u64("calls", h.report.calls)
+        w.field_u64("branches", h.report.edges)
+        w.field_u64("functions", h.target.methods.len())
+        w.field_u64("properties", h.target.properties.len())
+        if h.report.cheatcodes { w.field_str("warning", CHEATCODE_WARNING) }
+        w.key("failures")
+        w.begin_array()
+        for f in h.report.failures {
+            w.begin_object()
+            w.field_str("kind", f.kind)
+            w.field_str("in", f.what)
+            w.key("steps")
+            w.begin_array()
+            for x in f.steps {
+                w.begin_object()
+                w.field_str("call", h.target.methods[x.method].label)
+                w.key("args")
+                x.args.write(mut w)
+                w.field_str("from", h.senders[x.from].hex())
+                if !x.value.is_zero() { w.field_str("value", "${x.value}") }
+                if x.wait > 0 { w.field_u64("waitSeconds", x.wait) }
+                w.field_str("data", stiletto.codec.to_hex(h.target.calldata(x)))
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+        }
+        w.end_array()
+        w.end_object()
+    }
+}
+
+pub const CHEATCODE_WARNING: str = "the contract calls Foundry cheatcodes, which do nothing here: assertions made through forge-std always pass"

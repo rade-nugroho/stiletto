@@ -1,0 +1,131 @@
+namespace stiletto.mcp
+
+// The Model Context Protocol server.
+
+pub const VERSION: str = "0.1.0"
+
+priv const INSTRUCTIONS: str = "Ethereum security tools. A `target` is a contract address (needs the node the server was started with), 0x-prefixed runtime code, or the path of a compiled artifact. Scan findings come from bytecode alone and are leads to verify, not proofs; fuzz failures come with a call sequence that reproduces them."
+
+priv fn tool(name: str, description: str, schema: str, open: bool) -> mcp.Tool fails { mcp.Error } {
+    mcp.Tool.new(name.clone(), description.clone(), mcp.Schema.parse(schema)?).with_annotations(mcp.Tool.Annotations {
+        read_only_hint: .Some(true), destructive_hint: .Some(false), idempotent_hint: .Some(true), open_world_hint: .Some(open)
+    })
+}
+
+priv fn catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = []
+    tools.push(tool("scan", "List a contract's functions, proxy kind, compiler and likely weaknesses (unprotected selfdestruct, controlled delegatecall, write after call, tx.origin, ...) from its bytecode.",
+        r#"{"type":"object","properties":{"target":{"type":"string"},"block":{"type":"string","description":"default latest"}},"required":["target"],"additionalProperties":false}"#, true)?)
+    tools.push(tool("disassemble", "Disassemble a contract's runtime code, a page at a time.",
+        r#"{"type":"object","properties":{"target":{"type":"string"},"from":{"type":"integer","minimum":0,"description":"first byte offset"},"count":{"type":"integer","minimum":1,"maximum":2000,"description":"default 200"}},"required":["target"],"additionalProperties":false}"#, true)?)
+    tools.push(tool("encode", "Encode a call: signature such as transfer(address,uint256) and one string per argument. Lists are [1,2], tuples (1,0xab); 1e18 and 1.5ether work.",
+        r#"{"type":"object","properties":{"signature":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["signature"],"additionalProperties":false}"#, false)?)
+    tools.push(tool("decode", "Decode call data against a signature, return data with output=true, bare data against a tuple type such as (uint256,address), or, without a signature, a raw signed transaction.",
+        r#"{"type":"object","properties":{"data":{"type":"string"},"signature":{"type":"string"},"output":{"type":"boolean"}},"required":["data"],"additionalProperties":false}"#, false)?)
+    tools.push(tool("hash", "Hash a value: keccak (text or 0x data), selector (of a signature), message (EIP-191), typed (EIP-712 JSON document).",
+        r#"{"type":"object","properties":{"kind":{"type":"string","enum":["keccak","selector","message","typed"]},"value":{"type":"string"}},"required":["kind","value"],"additionalProperties":false}"#, false)?)
+    tools.push(tool("trace", "Run a mined transaction again and return its call tree with logs, storage writes and revert reasons. Replays the block's earlier transactions first unless alone=true.",
+        r#"{"type":"object","properties":{"tx":{"type":"string"},"alone":{"type":"boolean"}},"required":["tx"],"additionalProperties":false}"#, true)?)
+    tools.push(tool("call", "Simulate a call from any account on the chain's state, without sending it, and return the result with its call tree.",
+        r#"{"type":"object","properties":{"to":{"type":"string"},"signature":{"type":"string","description":"with outputs to decode them: balanceOf(address)(uint256)"},"args":{"type":"array","items":{"type":"string"}},"data":{"type":"string","description":"raw call data, in place of a signature"},"from":{"type":"string"},"value":{"type":"string"},"block":{"type":"string"}},"required":["to"],"additionalProperties":false}"#, true)?)
+    tools.push(tool("fuzz", "Fuzz a contract with sequences of calls. Finds broken properties (functions named invariant*, echidna_*, property_*), failed assertions, callers gaining ether and reachable selfdestruct, each with a minimal sequence.",
+        r#"{"type":"object","properties":{"target":{"type":"string"},"signatures":{"type":"array","items":{"type":"string"},"description":"functions to call when there is no ABI"},"runs":{"type":"integer","minimum":1,"maximum":1000000,"description":"sequences, default 10000"},"depth":{"type":"integer","minimum":1,"maximum":200},"seed":{"type":"integer","minimum":0},"funds":{"type":"string","description":"ether to deploy an artifact with"},"block":{"type":"string"}},"required":["target"],"additionalProperties":false}"#, true)?)
+    mcp.Catalog.new(tools: tools)?
+}
+
+@derive(std.Json)
+priv struct ScanArgs { target: str, block: str = "latest" }
+
+@derive(std.Json)
+priv struct DisassembleArgs { target: str, from: u64 = 0, count: u64 = 200 }
+
+@derive(std.Json)
+priv struct EncodeArgs { signature: str, args: Vec<str> = [] }
+
+@derive(std.Json)
+priv struct DecodeArgs { data: str, signature: str = "", output: bool = false }
+
+@derive(std.Json)
+priv struct HashArgs { kind: str, value: str }
+
+@derive(std.Json)
+priv struct TraceArgs { tx: str, alone: bool = false }
+
+@derive(std.Json)
+priv struct CallArgs {
+    to: str, signature: str = "", args: Vec<str> = [], data: str = "", from: str = "0x0000000000000000000000000000000000000000"
+    value: str = "0", block: str = "latest"
+}
+
+@derive(std.Json)
+priv struct FuzzArgs {
+    target: str, signatures: Vec<str> = [], runs: u64 = 10_000, depth: u64 = 16, seed: u64 = 1, funds: str = "0", block: str = "latest"
+}
+
+priv fn dispatch(s: Setup, c: mcp.Tool.Call) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ToolError, std.json.Bad } {
+    match c.name {
+        "scan" => {
+            let a = c.decode<ScanArgs>()?
+            scan(s, a.target, a.block)?
+        }
+        "disassemble" => {
+            let a = c.decode<DisassembleArgs>()?
+            disassembly(runtime_of(load(s, a.target, "latest")?)?, a.from, std.num.clamp(a.count, 1, 2000))
+        }
+        "encode" => {
+            let a = c.decode<EncodeArgs>()?
+            stiletto.codec.to_hex(encode_call(a.signature, a.args)?)
+        }
+        "decode" => {
+            let a = c.decode<DecodeArgs>()?
+            let data = parse_hex(a.data)?
+            if a.signature.is_empty() { decode_transaction(data)? } else { decode(a.signature, data, a.output)? }
+        }
+        "hash" => {
+            let a = c.decode<HashArgs>()?
+            hash(a.kind, a.value)?
+        }
+        "trace" => {
+            let a = c.decode<TraceArgs>()?
+            let t = stiletto.evm.CallTracer.new()
+            let (applied, same) = trace(s, a.tx, a.alone, mut t)?
+            Traced { applied, trace: t, matches: .Some(same) }.json(.None)?
+        }
+        "call" => {
+            let a = c.decode<CallArgs>()?
+            let data = if a.signature.is_empty() { parse_hex(a.data)? } else { encode_call(a.signature, a.args)? }
+            let returns: Option<str> = if !a.signature.is_empty() && parse_function(a.signature)?.outputs.name() != "()" { .Some(a.signature.clone()) } else { .None }
+            call(s, Query { to: a.to.clone(), data, from: a.from.clone(), value: a.value.clone(), block: a.block.clone() })?.json(returns)?
+        }
+        "fuzz" => {
+            let a = c.decode<FuzzArgs>()?
+            let config = stiletto.evm.FuzzConfig { runs: std.num.clamp(a.runs, 1, 1_000_000), depth: std.num.clamp(a.depth, 1, 200), seed: a.seed }
+            hunt(s, Hunt { target: a.target.clone(), signatures: a.signatures.clone(), block: a.block.clone(), config, funds: a.funds.clone() })?.json()
+        }
+        _ => fail no("no tool `${c.name}`")
+    }
+}
+
+/// Answers on standard input and output until the client closes them.
+pub fn serve(s: Setup) needs { std.sys.Stdio, http.Client, std.sys.Clock, std.sys.Fs } fails { ToolError } {
+    try { answer_all(s)? } catch {
+        mcp.Error { message, .. } => fail no(message)
+        mcp.stdio.Error { message, .. } => fail no(message)
+    }
+}
+
+priv fn answer_all(s: Setup) needs { std.sys.Stdio, http.Client, std.sys.Clock, std.sys.Fs } fails { mcp.Error, mcp.stdio.Error } {
+    let config = mcp.Session.Config.new("stiletto", VERSION.clone())
+    config.instructions = .Some(INSTRUCTIONS.clone())
+    let session = mcp.Session.new(config, catalog()?)?
+    let runner = mcp.stdio.Runner.new()
+    while runner.next(mut session)? is .Some(event) {
+        if event is .CallTool(c) {
+            let out = try { mcp.Tool.Result.text(dispatch(s, c)?) } catch {
+                ToolError { what } => mcp.Tool.Result.error(what.clone())
+                std.json.Bad { .. } => mcp.Tool.Result.error("the arguments do not fit the tool's schema")
+            }
+            let _ = session.reply_tool(c.id, out)
+        }
+    }
+}

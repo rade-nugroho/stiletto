@@ -1,0 +1,269 @@
+namespace stiletto.evm
+
+/// Why a transaction may not be included at all.
+@derive(Copy, Eq, Show)
+pub enum Invalid {
+    TypeNotSupported
+    WrongChain
+    NonceTooLow
+    NonceTooHigh
+    NonceMax
+    FeeBelowBase
+    PriorityAboveMax
+    GasAboveCap
+    IntrinsicGas
+    FloorGas
+    InitCodeTooLarge
+    InsufficientFunds
+    SenderNotEoa
+    BlobCreate
+    BlobNone
+    BlobVersion
+    BlobFeeTooLow
+    AuthorizationsNone
+    SetCodeCreate
+}
+
+/// The result of an included transaction.
+pub struct Applied {
+    pub status: Status
+    pub gas_used: u64
+    pub logs: Vec<stiletto.codec.Log>
+    pub output: Vec<u8>
+    /// The contract a creation transaction deployed to, successful or not.
+    pub created: Option<stiletto.codec.Address>
+}
+
+/// EIP-7825's limit on one transaction's gas, from Osaka.
+pub const MAX_TX_GAS: u64 = 16777216
+
+/// Gas charged before execution, and EIP-7623's minimum for the data carried.
+pub fn intrinsic_gas(tx: stiletto.codec.Transaction, fork: stiletto.codec.Fork) -> (u64, u64) {
+    let zeros: u64 = 0
+    for b in tx.data { if b == 0 { zeros += 1 } }
+    let tokens = zeros + 4 * (tx.data.len() - zeros)
+    let gas = 21000 + 4 * tokens
+    if tx.to is .None {
+        gas += 32000
+        if fork.at_least(.Shanghai) { gas += 2 * words(tx.data.len()) }
+    }
+    for item in tx.access_list { gas += 2400 + 1900 * item.keys.len() }
+    gas += 25000 * tx.authorizations.len()
+    (gas, if fork.at_least(.Prague) { 21000 + 10 * tokens } else { 0 })
+}
+
+/// What the sender pays per gas.
+pub fn effective_gas_price(tx: stiletto.codec.Transaction, base_fee: uint.U256) -> uint.U256 {
+    if tx.ty < 2 { return tx.max_fee }
+    tx.max_fee.min(tx.priority_fee.saturating_add(base_fee))
+}
+
+/// The checks that need no state.
+priv fn check_static(tx: stiletto.codec.Transaction, env: BlockEnv) -> Option<Invalid> {
+    let newest: u8 = if env.fork.at_least(.Prague) { 4 } else if env.fork.at_least(.Cancun) { 3 } else { 2 }
+    if tx.ty > newest { return .Some(.TypeNotSupported) }
+    if tx.chain_id is .Some(id) && id != env.chain_id { return .Some(.WrongChain) }
+    if env.fork.at_least(.Osaka) && tx.gas_limit > MAX_TX_GAS { return .Some(.GasAboveCap) }
+    if tx.priority_fee.gt(tx.max_fee) { return .Some(.PriorityAboveMax) }
+    if tx.to is .None && env.fork.at_least(.Shanghai) && tx.data.len() > MAX_INIT_CODE { return .Some(.InitCodeTooLarge) }
+    let (gas, floor) = intrinsic_gas(tx, env.fork)
+    if tx.gas_limit < gas { return .Some(.IntrinsicGas) }
+    if tx.gas_limit < floor { return .Some(.FloorGas) }
+    if tx.nonce == std.u64.MAX { return .Some(.NonceMax) }
+    if tx.ty == 3 {
+        if tx.to is .None { return .Some(.BlobCreate) }
+        if tx.blob_hashes.is_empty() { return .Some(.BlobNone) }
+        for h in tx.blob_hashes { if h.bytes[0] != 1 { return .Some(.BlobVersion) } }
+        if tx.max_blob_fee.lt(env.blob_base_fee) { return .Some(.BlobFeeTooLow) }
+    }
+    if tx.ty == 4 {
+        if tx.to is .None { return .Some(.SetCodeCreate) }
+        if tx.authorizations.is_empty() { return .Some(.AuthorizationsNone) }
+    }
+    if tx.max_fee.lt(env.base_fee) { return .Some(.FeeBelowBase) }
+    .None
+}
+
+/// The most a transaction can take from its sender: value, gas and blob gas at the highest fees it offers.
+priv fn max_cost(tx: stiletto.codec.Transaction) -> uint.U256 {
+    let blob_gas = uint.U256.from_u64(stiletto.codec.BLOB_GAS * tx.blob_hashes.len())
+    uint.U256.from_u64(tx.gas_limit).saturating_mul(tx.max_fee)
+        .saturating_add(tx.value).saturating_add(blob_gas.saturating_mul(tx.max_blob_fee))
+}
+
+/// The first check the sender's account fails, if any.
+priv fn check_sender(mut m: Machine, tx: stiletto.codec.Transaction, from: stiletto.codec.Address) -> Option<Invalid>
+    needs { StateAccess } fails { StateError }
+{
+    let nonce = m.world.nonce(from)?
+    if tx.nonce < nonce { return .Some(.NonceTooLow) }
+    if tx.nonce > nonce { return .Some(.NonceTooHigh) }
+    let id = code_id(mut m.world, from)?
+    if id != 0 && !m.any_sender && delegate_of(m.world.codes[id].bytes) is .None { return .Some(.SenderNotEoa) }
+    if m.world.balance(from)?.lt(max_cost(tx)) { return .Some(.InsufficientFunds) }
+    .None
+}
+
+/// Who signed an authorization, when it is meant for this chain and correctly signed.
+priv fn authority_of(a: stiletto.codec.Authorization, chain_id: u64) -> Option<stiletto.codec.Address> {
+    if !a.chain_id.is_zero() && a.chain_id != uint.U256.from_u64(chain_id) { return .None }
+    if a.nonce == std.u64.MAX || stiletto.crypto.is_high_s(a.s) { return .None }
+    let msg: Vec<u8> = []
+    stiletto.codec.rlp.put_u256(mut msg, a.chain_id)
+    stiletto.codec.rlp.put_bytes(mut msg, a.address.bytes)
+    stiletto.codec.rlp.put_u64(mut msg, a.nonce)
+    stiletto.codec.rlp.wrap_list(mut msg, 0)
+    let signed: Vec<u8> = [5]
+    signed.push_bytes(msg)
+    stiletto.crypto.recover_address(stiletto.codec.keccak(signed), stiletto.crypto.Signature { r: a.r, s: a.s, y_parity: a.y_parity })
+}
+
+/// The code that makes an account run the code at `a`.
+priv fn delegation_to(a: stiletto.codec.Address) -> Vec<u8> {
+    let mark: Vec<u8> = [0xef, 0x01, 0x00]
+    mark.push_bytes(a.bytes)
+    mark
+}
+
+/// Applies EIP-7702 authorizations; each invalid one is skipped. Returns the gas refund.
+priv fn authorize(mut m: Machine, tx: stiletto.codec.Transaction, env: BlockEnv) -> i64 needs { StateAccess } fails { StateError } {
+    let refund: i64 = 0
+    for a in tx.authorizations {
+        let .Some(who) = authority_of(a, env.chain_id) else { continue }
+        let _ = warm_account(mut m.world, who)?
+        let id = code_id(mut m.world, who)?
+        if id != 0 && delegate_of(m.world.codes[id].bytes) is .None { continue }
+        if m.world.nonce(who)? != a.nonce { continue }
+        if !m.world.is_empty(who)? { refund += 12500 }
+        if a.address == stiletto.codec.Address.ZERO { m.world.set_code(who, [])? } else { m.world.set_code(who, delegation_to(a.address))? }
+        m.world.set_nonce(who, a.nonce + 1)?
+    }
+    refund
+}
+
+/// The outermost message of a transaction, and the address it creates.
+priv fn message_of(mut m: Machine, env: BlockEnv, from: stiletto.codec.Address, to: Option<stiletto.codec.Address>, nonce: u64,
+    value: uint.U256, move data: Vec<u8>, gas: u64) -> Message needs { StateAccess } fails { StateError }
+{
+    let .Some(address) = to else {
+        let a = stiletto.crypto.create_address(from, nonce)
+        return Message {
+            kind: .Create, caller: from, address: a, code_from: a, value, moves_value: true, input: data, gas, is_static: false, creates: true
+        }
+    }
+    let _ = warm_account(mut m.world, address)?
+    let target: Option<stiletto.codec.Address> = .None
+    if env.fork.at_least(.Prague) { target = delegate_of(m.world.codes[code_id(mut m.world, address)?].bytes) }
+    if target is .Some(t) { let _ = warm_account(mut m.world, t)? }
+    Message {
+        kind: .Call, caller: from, address, code_from: target ?? address, delegated: target is .Some(_)
+        value, moves_value: true, input: data, gas, is_static: false, creates: false
+    }
+}
+
+/// Validates and runs one transaction from `from`, whose signature the caller has checked. An invalid transaction
+/// leaves the state as it was. After a `StateError` go back to a snapshot before using the machine again.
+pub fn Machine.apply<P: Probe>(mut m: Machine, env: BlockEnv, tx: stiletto.codec.Transaction, from: stiletto.codec.Address, mut p: P)
+    -> Result<Applied, Invalid> needs { StateAccess } fails { StateError }
+{
+    if check_static(tx, env) is .Some(why) { return .Err(why) }
+    if check_sender(mut m, tx, from)? is .Some(why) { return .Err(why) }
+
+    let price = effective_gas_price(tx, env.base_fee)
+    let blob_gas = uint.U256.from_u64(stiletto.codec.BLOB_GAS * tx.blob_hashes.len())
+    let fee = uint.U256.from_u64(tx.gas_limit).wrapping_mul(price).wrapping_add(blob_gas.wrapping_mul(env.blob_base_fee))
+    m.world.set_balance(from, m.world.balance(from)?.saturating_sub(fee))?
+    m.world.set_nonce(from, tx.nonce + 1)?
+
+    let _ = warm_account(mut m.world, from)?
+    if env.fork.at_least(.Shanghai) { let _ = warm_account(mut m.world, env.beneficiary)? }
+    for item in tx.access_list {
+        let _ = warm_account(mut m.world, item.address)?
+        for k in item.keys { let _ = warm_slot(mut m.world, item.address, k)? }
+    }
+    let auth_refund: i64 = if tx.ty == 4 { authorize(mut m, tx, env)? } else { 0 }
+
+    let (intrinsic, floor) = intrinsic_gas(tx, env.fork)
+    let msg = message_of(mut m, env, from, tx.to, tx.nonce, tx.value, tx.data.clone(), tx.gas_limit - intrinsic)?
+    let created: Option<stiletto.codec.Address> = if msg.creates { .Some(msg.address) } else { .None }
+    let txe = TxEnv { origin: from, gas_price: price, blob_hashes: tx.blob_hashes.clone() }
+    let out = execute(mut m, env, txe, move msg, mut p)?
+
+    let used = tx.gas_limit - out.gas_left
+    let refund = std.num.max(m.world.refund + auth_refund, 0).to_u64()
+    used -= std.num.min(refund, used / 5)
+    used = std.num.max(used, floor)
+    credit(mut m.world, from, uint.U256.from_u64(tx.gas_limit - used).wrapping_mul(price))?
+    credit(mut m.world, env.beneficiary, uint.U256.from_u64(used).wrapping_mul(price.saturating_sub(env.base_fee)))?
+    let logs = m.world.finish_tx()
+    .Ok(Applied { status: out.status, gas_used: used, logs, output: out.output, created })
+}
+
+/// A call from any account, without a signature, nonce check or fee.
+pub struct Call {
+    pub from: stiletto.codec.Address = stiletto.codec.Address.ZERO
+    /// `None` creates a contract.
+    pub to: Option<stiletto.codec.Address>
+    pub value: uint.U256 = uint.U256.ZERO
+    pub data: Vec<u8> = []
+    /// Gas for execution alone; nothing is charged for the data.
+    pub gas: u64 = 30_000_000
+    pub gas_price: uint.U256 = uint.U256.ZERO
+}
+
+/// Runs a call and keeps what it changed, as one transaction. `gas_used` leaves out intrinsic gas and refunds.
+pub fn Machine.send<P: Probe>(mut m: Machine, env: BlockEnv, c: Call, mut p: P) -> Applied needs { StateAccess } fails { StateError } {
+    let nonce = m.world.nonce(c.from)?
+    let _ = warm_account(mut m.world, c.from)?
+    if env.fork.at_least(.Shanghai) { let _ = warm_account(mut m.world, env.beneficiary)? }
+    let out = if m.world.balance(c.from)?.lt(c.value) {
+        Outcome { status: .Halted(.InsufficientBalance), gas_left: c.gas, output: [] }
+    } else {
+        m.world.set_nonce(c.from, nonce.saturating_add(1))?
+        let msg = message_of(mut m, env, c.from, c.to, nonce, c.value, c.data.clone(), c.gas)?
+        execute(mut m, env, TxEnv { origin: c.from, gas_price: c.gas_price, blob_hashes: [] }, move msg, mut p)?
+    }
+    let logs = m.world.finish_tx()
+    let created: Option<stiletto.codec.Address> = if c.to is .None { .Some(stiletto.crypto.create_address(c.from, nonce)) } else { .None }
+    Applied { status: out.status, gas_used: c.gas - out.gas_left, logs, output: out.output, created }
+}
+
+/// Runs a call, then undoes it: `eth_call`.
+pub fn Machine.simulate<P: Probe>(mut m: Machine, env: BlockEnv, c: Call, mut p: P) -> Applied needs { StateAccess } fails { StateError } {
+    let keeps = m.world.keeps
+    let before = m.world.snapshot()
+    let out = try { m.send(env, c, mut p)? } catch { e => { m.world.restore(before); fail e } }
+    m.world.restore(before)
+    m.world.keeps = keeps
+    out
+}
+
+priv const SYSTEM: stiletto.codec.Address = stiletto.codec.Address { bytes: [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
+] }
+priv const BEACON_ROOTS: stiletto.codec.Address = stiletto.codec.Address { bytes: [
+    0x00, 0x0f, 0x3d, 0xf6, 0xd7, 0x32, 0x80, 0x7e, 0xf1, 0x31, 0x9f, 0xb7, 0xb8, 0xbb, 0x85, 0x22, 0xd0, 0xbe, 0xac, 0x02,
+] }
+priv const HISTORY: stiletto.codec.Address = stiletto.codec.Address { bytes: [
+    0x00, 0x00, 0xf9, 0x08, 0x27, 0xf1, 0xc5, 0x3a, 0x10, 0xcb, 0x7a, 0x02, 0x33, 0x5b, 0x17, 0x53, 0x20, 0x00, 0x29, 0x35,
+] }
+
+/// Stores the beacon root and parent hash where contracts can read them (EIP-4788, EIP-2935).
+pub fn Machine.begin_block(mut m: Machine, env: BlockEnv, parent: stiletto.codec.B256, beacon_root: Option<stiletto.codec.B256>)
+    needs { StateAccess } fails { StateError }
+{
+    if beacon_root is .Some(root) && env.fork.at_least(.Cancun) { system_call(mut m, env, BEACON_ROOTS, root)? }
+    if env.fork.at_least(.Prague) { system_call(mut m, env, HISTORY, parent)? }
+}
+
+/// The protocol's own calls raise no nonce, so this does not go through `send`.
+priv fn system_call(mut m: Machine, env: BlockEnv, to: stiletto.codec.Address, data: stiletto.codec.B256) needs { StateAccess } fails { StateError } {
+    if code_id(mut m.world, to)? == 0 { return }
+    let msg = Message {
+        kind: .Call, caller: SYSTEM, address: to, code_from: to, value: uint.U256.ZERO, moves_value: false
+        input: data.bytes.to_vec(), gas: 30_000_000, is_static: false, creates: false
+    }
+    let p = Blind {}
+    let _ = execute(mut m, env, TxEnv { origin: SYSTEM, gas_price: uint.U256.ZERO, blob_hashes: [] }, move msg, mut p)?
+    let _ = m.world.finish_tx()
+}

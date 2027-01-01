@@ -1,0 +1,18 @@
+namespace stiletto.codec
+
+/// EIP-191 version 0x45, what `personal_sign` signs.
+pub fn personal_hash(message: [u8]) -> B256 {
+    let b = std.bytes.Bytes.new()
+    b.push_str("\u{19}Ethereum Signed Message:\n")
+    b.push_u64(message.len())
+    b.push_bytes(message)
+    keccak(b.view_of())
+}
+
+/// EIP-191 version 0x00: data for one validator contract, as multisig wallets use it.
+pub fn validator_hash(validator: Address, data: [u8]) -> B256 {
+    let b: Vec<u8> = [0x19, 0x00]
+    b.push_bytes(validator.bytes)
+    b.push_bytes(data)
+    keccak(b)
+}

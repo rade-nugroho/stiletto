@@ -1,0 +1,23 @@
+namespace stiletto.evm
+
+/// An account before anything ran on it. `code` is empty for plain accounts.
+pub struct Account { pub nonce: u64 = 0, pub balance: uint.U256 = uint.U256.ZERO, pub code: Vec<u8> = [] }
+
+/// The chain could not be read; `what` says why.
+@derive(Show)
+pub struct StateError { pub what: str }
+
+/// Everything the interpreter can learn from outside: the chain as it was before the first transaction. What execution
+/// changes stays in `World`, so a layer only ever answers reads, and its answers must not change.
+pub shareable service StateAccess {
+    fn account(address: stiletto.codec.Address) -> Account fails { StateError };
+    fn storage(address: stiletto.codec.Address, slot: uint.U256) -> uint.U256 fails { StateError };
+    fn block_hash(number: u64) -> stiletto.codec.B256 fails { StateError };
+}
+
+/// A chain with no accounts. Block `n` hashes to the Keccak of `n` in decimal, as in Ethereum's own state tests.
+pub layer StateAccess.Empty: StateAccess {
+    fn account(_address: stiletto.codec.Address) -> Account { Account {} }
+    fn storage(_address: stiletto.codec.Address, _slot: uint.U256) -> uint.U256 { uint.U256.ZERO }
+    fn block_hash(number: u64) -> stiletto.codec.B256 { stiletto.codec.keccak("$number") }
+}

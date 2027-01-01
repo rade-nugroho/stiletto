@@ -1,0 +1,233 @@
+namespace stiletto.cli
+
+priv fn out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+
+priv fn bad(what: str) -> stiletto.mcp.ToolError { stiletto.mcp.ToolError { what: what.clone() } }
+
+/// `~/.cache/stiletto/reads.db`, unless there is no home or the folder cannot be made.
+priv fn cache_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let dir = if std.sys.Env.var("XDG_CACHE_HOME") is .Some(d) { d.clone() } else if std.sys.Env.var("HOME") is .Some(h) { "$h/.cache" } else { return .None }
+    let own = "$dir/stiletto"
+    std.sys.Fs.make_dir_all(own) catch { _ => return .None }
+    .Some("$own/reads.db")
+}
+
+priv fn setup(rpc: Option<str>, fork: Option<str>) -> stiletto.mcp.Setup needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { stiletto.mcp.ToolError } {
+    let rules: Option<stiletto.codec.Fork> = .None
+    if fork is .Some(name) { rules = .Some(stiletto.codec.Fork.parse(name) ?? fail bad("no such fork: $name")) }
+    let key = std.crypto.SipKey.random() catch { _ => fail bad("the system gives no random bytes") }
+    stiletto.mcp.Setup { rpc: rpc.clone(), cache: cache_path(), fork: rules, key }
+}
+
+priv fn print_scan(r: stiletto.bytecode.Report) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    out("${r.size} bytes${if r.solc is .Some(v) { ", solc $v" } else { "" }}${if r.proxy is .Some(p) { ", $p" } else { "" }}")?
+    if !r.functions.is_empty() { out("\nfunctions")? }
+    for f in r.functions { out("  ${function_line(f)}")? }
+    out(if r.findings.is_empty() { "\nno findings" } else { "\nfindings (leads from bytecode, to be verified)" })?
+    for f in r.findings { out("  ${finding_line(f)}")? }
+}
+
+priv fn function_line(f: stiletto.bytecode.Traits) -> str {
+    let does: Vec<str> = []
+    if f.writes { does.push("writes") }
+    if f.calls { does.push("calls") }
+    if f.delegates { does.push("delegatecalls") }
+    if f.destroys { does.push("selfdestructs") }
+    let what = if does.is_empty() { "view" } else { std.text.join(does, ", ") }
+    "${stiletto.bytecode.selector_hex(f.selector)}  pc ${f.pc}  $what${if !f.is_view() && f.guarded { "  (caller checked)" } else { "" }}"
+}
+
+priv fn finding_line(f: stiletto.bytecode.Finding) -> str {
+    let where = if f.selector is .Some(s) { " in ${stiletto.bytecode.selector_hex(s)}" } else { "" }
+    "${f.severity.name()}: ${f.kind} at pc ${f.pc}$where: ${f.note}"
+}
+
+priv fn print_hunt(h: stiletto.mcp.Hunted, ms: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let r = h.report
+    out("${r.runs} sequences, ${r.calls} calls, ${r.edges} branches, ${ms} ms (${r.calls * 1000 / std.num.max(ms, 1)} calls/s)")?
+    out("${h.target.methods.len()} functions, ${h.target.properties.len()} properties")?
+    if r.cheatcodes { out("warning: ${stiletto.mcp.CHEATCODE_WARNING}")? }
+    if r.failures.is_empty() { out("\nno failures")? }
+    for f in r.failures {
+        out("\n${f.kind} in ${f.what}")?
+        if f.steps.is_empty() { out("  holds not even before the first call")? }
+        for s in f.steps {
+            let line = "  ${h.target.methods[s.method].label} ${s.args.json()} from ${h.senders[s.from].checksum()}"
+            if !s.value.is_zero() { line.push(" value ${stiletto.codec.to_decimal(s.value, 18)} ether") }
+            if s.wait > 0 { line.push(" after ${s.wait} s") }
+            out(line)?
+        }
+    }
+}
+
+priv fn looks_like_data(s: str) -> bool { s.starts_with("0x") }
+
+/// Runs a command; the number is the exit status. Fuzzing that finds something ends with 1, for CI.
+priv fn run(c: Command) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client, std.os.Libc, std.os.ExitCleanup, std.sys.Tty, terminal.HostSys, terminal.TermWakeCtlSys }
+    fails { stiletto.mcp.ToolError, stiletto.evm.StateError, std.sys.IoError }
+{
+    match c {
+        .Scan { target, rpc, block, json } => {
+            let s = setup(rpc, .None)?
+            if json { out(stiletto.mcp.scan(s, target, block)?)? } else {
+                print_scan(stiletto.bytecode.scan(stiletto.mcp.runtime_of(stiletto.mcp.load(s, target, block)?)?))?
+            }
+        }
+        .Disasm { target, rpc } => {
+            let code = stiletto.mcp.runtime_of(stiletto.mcp.load(setup(rpc, .None)?, target, "latest")?)?
+            let b = std.bytes.Bytes.new()
+            for i in stiletto.bytecode.disassemble(code) {
+                b.push_str(i.text())
+                b.push_byte('\n')
+            }
+            std.sys.Stdio.write_out(b.view_of())?
+        }
+        .Trace { tx, rpc, alone, steps, json, fork } => {
+            let s = setup(rpc, fork)?
+            if steps is .Some(n) {
+                let t = stiletto.evm.StepTracer.new(n)
+                let (applied, same) = stiletto.mcp.trace(s, tx, alone, mut t)?
+                let b = std.bytes.Bytes.new()
+                for x in t.steps {
+                    let w = std.json.Writer.new()
+                    x.write(mut w)
+                    let line = move w.finish()
+                    b.push_str(line)
+                    b.push_byte('\n')
+                }
+                std.sys.Stdio.write_out(b.view_of())?
+                if t.total > t.steps.len() { std.sys.Stdio.eprintln("stopped after $n of ${t.total} steps") }
+                warn_if_different(applied, same)
+                return 0
+            }
+            let t = stiletto.evm.CallTracer.new()
+            let (applied, same) = stiletto.mcp.trace(s, tx, alone, mut t)?
+            if json {
+                out(stiletto.mcp.Traced { applied, trace: t, matches: .Some(same) }.json(.None)?)?
+            } else {
+                std.sys.Stdio.write_out(t.text())?
+                out("gas used ${applied.gas_used}, ${if applied.status.is_success() { "success" } else { "failed" }}${if same { ", as on the chain" } else { "" }}")?
+                warn_if_different(applied, same)
+            }
+        }
+        .Call { to, signature, args, rpc, from, value, block, trace, json } => {
+            let raw = looks_like_data(signature)
+            let data = if raw { stiletto.mcp.parse_hex(signature)? } else { stiletto.mcp.encode_call(signature, args)? }
+            let returns: Option<str> = if !raw && stiletto.mcp.parse_function(signature)?.outputs.name() != "()" { .Some(signature.clone()) } else { .None }
+            let t = stiletto.mcp.call(setup(rpc, .None)?, stiletto.mcp.Query { to: to.clone(), data, from: from.clone(), value: value.clone(), block: block.clone() })?
+            if json {
+                out(t.json(returns)?)?
+                return if t.applied.status.is_success() { 0 } else { 1 }
+            }
+            if trace { std.sys.Stdio.write_out(t.trace.text())? }
+            if !t.applied.status.is_success() {
+                std.sys.Stdio.eprintln("stiletto: the call failed: ${if t.applied.status is .Reverted { stiletto.codec.revert_reason(t.applied.output) } else { "${t.applied.status}" }}")
+                return 1
+            }
+            out(if returns is .Some(sig) { stiletto.mcp.decode(sig, t.applied.output, true)? } else { stiletto.codec.to_hex(t.applied.output) })?
+        }
+        .Fuzz { target, sig, rpc, runs, depth, seed, sender, funds, no_profit, block, json } => {
+            if depth == 0 || depth > 1000 { fail bad("--depth goes from 1 to 1000") }
+            let senders: Vec<stiletto.codec.Address> = []
+            for a in sender { senders.push(stiletto.mcp.parse_address(a)?) }
+            let start = std.sys.Clock.now()
+            let h = stiletto.mcp.hunt(setup(rpc, .None)?, stiletto.mcp.Hunt {
+                target: target.clone(), signatures: sig.clone(), block: block.clone(), funds: funds.clone()
+                config: stiletto.evm.FuzzConfig { runs, depth, seed, senders, profit: !no_profit }
+            })?
+            if json { out(h.json())? } else { print_hunt(h, (std.sys.Clock.now() - start) / 1_000_000)? }
+            return if h.report.failures.is_empty() { 0 } else { 1 }
+        }
+        .Node { rpc, block, port, chain_id } => node(setup(rpc, .None)?, block, port, chain_id)?
+        .View { target, rpc } => return view(setup(rpc, .None)?, target)?
+        .Mcp { rpc } => stiletto.mcp.serve(setup(rpc, .None)?)?
+        .Encode { signature, args } => out(stiletto.codec.to_hex(stiletto.mcp.encode_call(signature, args)?))?
+        .Decode { data, signature, output } => {
+            let b = stiletto.mcp.parse_hex(data)?
+            out(if signature is .Some(s) { stiletto.mcp.decode(s, b, output)? } else { stiletto.mcp.decode_transaction(b)? })?
+        }
+        .Hash { kind, value } => {
+            let text = if kind == "typed" { std.sys.Fs.read_text(value) catch { _ => fail bad("cannot read $value") } } else { value.clone() }
+            out(stiletto.mcp.hash(kind, text)?)?
+        }
+        .Recover { message, signature, hash } => {
+            let h = if hash { stiletto.codec.b256_from_hex(message) catch { _ => fail bad("not a 32-byte hash: $message") } } else { stiletto.codec.personal_hash(message) }
+            let who = stiletto.crypto.recover_signature(h, stiletto.mcp.parse_hex(signature)?) ?? fail bad("no account could have made this signature")
+            out(who.checksum())?
+        }
+        .Unit { amount } => {
+            let x = stiletto.codec.parse_amount(amount) catch { _ => fail bad("not an amount: $amount") }
+            out("$x wei\n${stiletto.codec.to_decimal(x, 9)} gwei\n${stiletto.codec.to_decimal(x, 18)} ether")?
+        }
+        .Address { deployer, nonce, salt, init_hash } => {
+            let d = stiletto.mcp.parse_address(deployer)?
+            if nonce is .Some(n) { out(stiletto.crypto.create_address(d, n).checksum())? } else if salt is .Some(s) && init_hash is .Some(i) {
+                let word = stiletto.codec.parse_word(s) catch { _ => fail bad("not a word: $s") }
+                let h = stiletto.codec.b256_from_hex(i) catch { _ => fail bad("not a 32-byte hash: $i") }
+                out(stiletto.crypto.create2_address(d, word, h).checksum())?
+            } else { fail bad("give --nonce, or --salt with --init-hash") }
+        }
+        .Merkle { leaves } => {
+            let list: Vec<stiletto.codec.B256> = []
+            for l in leaves { list.push(stiletto.codec.b256_from_hex(l) catch { _ => fail bad("not a 32-byte leaf: $l") }) }
+            if list.is_empty() { fail bad("give at least one leaf") }
+            out("root ${stiletto.crypto.merkle_root(list).hex()}")?
+            for i in 0..list.len() {
+                let hex: Vec<str> = []
+                for p in stiletto.crypto.merkle_proof(list, i) { hex.push(p.hex()) }
+                out("${list[i].hex()} [${std.text.join(hex, ",")}]")?
+            }
+        }
+    }
+    0
+}
+
+/// A replay that ends otherwise than the chain did is not to be trusted.
+priv fn warn_if_different(a: stiletto.evm.Applied, same: bool) needs { std.sys.Stdio } {
+    if !same { std.sys.Stdio.eprintln("warning: the chain recorded a different result (here: gas ${a.gas_used}); try without --alone, or name the rules with --fork") }
+}
+
+priv fn node(s: stiletto.mcp.Setup, block: str, port: u16, chain_id: u64)
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client }
+    fails { stiletto.mcp.ToolError, stiletto.evm.StateError, std.sys.IoError }
+{
+    if s.rpc is .Some(url) {
+        let b = stiletto.fork.fetch_block(url, block, false, s.fork) catch { e => fail bad(e.what) }
+        provide { stiletto.fork.Remote(url, b.pin, s.cache.clone(), .Unknown) } {
+            let n = stiletto.fork.Node.new(s.key, b.env, b.gas_used, b.pin, s.rpc)?
+            std.sys.Stdio.eprintln("http://127.0.0.1:$port: chain ${b.pin.chain_id} forked at block ${b.pin.number}")
+            stiletto.fork.serve(n, port)?
+        }
+        return
+    }
+    let env = stiletto.evm.BlockEnv {
+        fork: s.fork ?? .Osaka, chain_id, number: 0, timestamp: (std.sys.Clock.wall().ns / 1_000_000_000).to_u64(), base_fee: uint.U256.from_u64(1_000_000_000)
+    }
+    provide { stiletto.evm.StateAccess.Empty } {
+        let n = stiletto.fork.Node.new(s.key, env, 0, stiletto.fork.Pin { chain_id, number: 0, hash: stiletto.codec.keccak("stiletto $chain_id") }, .None)?
+        std.sys.Stdio.eprintln("http://127.0.0.1:$port: empty chain $chain_id")
+        stiletto.fork.serve(n, port)?
+    }
+}
+
+pub fn main() -> u8 {
+    // Nodes often run on this machine or network, without TLS.
+    let net = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+    provide {
+        std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys
+        http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, http.Client.Reactor(net)
+    } {
+        try { run(cli.parse_versioned<Command>("stiletto", stiletto.mcp.VERSION, std.os.args())?)? } catch {
+            stiletto.mcp.ToolError { what } => complain(what)
+            stiletto.evm.StateError { what } => complain(what)
+            std.sys.IoError { kind, .. } => if kind is .BrokenPipe { 0 } else { complain("$kind") }
+            u => cli.report(u)
+        }
+    }
+}
+
+priv fn complain(what: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("stiletto: $what")
+    2
+}

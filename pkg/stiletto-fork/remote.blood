@@ -1,0 +1,93 @@
+namespace stiletto.fork
+
+/// The block a fork starts from.
+@derive(Copy)
+pub struct Pin { pub chain_id: u64, pub number: u64, pub hash: stiletto.codec.B256 }
+
+priv fn key_of(pin: Pin, kind: u8, a: [u8], b: [u8]) -> Vec<u8> {
+    let k: Vec<u8> = pin.hash.bytes.to_vec()
+    k.push(kind)
+    k.push_bytes(a)
+    k.push_bytes(b)
+    k
+}
+
+priv fn unusable(e: RpcError) -> stiletto.evm.StateError { stiletto.evm.StateError { what: e.what.clone() } }
+
+priv fn odd(what: str) -> stiletto.evm.StateError { stiletto.evm.StateError { what: "the node sent a bad $what" } }
+
+priv fn hex_of(json: str, what: str) -> Vec<u8> fails { stiletto.evm.StateError } {
+    stiletto.codec.read_data(std.json.Cursor.new(json), what) catch { _ => fail odd(what) }
+}
+
+priv fn number_of(json: str, what: str) -> uint.U256 fails { stiletto.evm.StateError } {
+    stiletto.codec.read_u256(std.json.Cursor.new(json), what) catch { _ => fail odd(what) }
+}
+
+priv fn ask_account(pin: Pin, a: stiletto.codec.Address) -> Vec<Ask> {
+    let params = "[\"${a.hex()}\",\"${stiletto.codec.quantity_u64(pin.number)}\"]"
+    [Ask { method: "eth_getBalance", params: params.clone() }, Ask { method: "eth_getTransactionCount", params: params.clone() }, Ask { method: "eth_getCode", params: params.clone() }]
+}
+
+/// Balance, nonce and code, as 32 + 8 + n bytes.
+priv fn pack_account(balance: str, nonce: str, code: str) -> Vec<u8> fails { stiletto.evm.StateError } {
+    let out: Vec<u8> = number_of(balance, "balance")?.to_be_bytes().to_vec()
+    out.push_u64_be(number_of(nonce, "nonce")?.to_u64_saturating())
+    out.push_bytes(hex_of(code, "code")?)
+    out
+}
+
+priv fn unpack_account(b: Vec<u8>) -> stiletto.evm.Account {
+    stiletto.evm.Account { balance: uint.U256.from_be_slice(b[0..32]) ?? uint.U256.ZERO, nonce: std.bytes.load_u64_be(b, 32), code: b[40..].to_vec() }
+}
+
+priv fn fetch_account(url: str, pin: Pin, a: stiletto.codec.Address) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { stiletto.evm.StateError } {
+    let got = ask_all(url, ask_account(pin, a)) catch { e => fail unusable(e) }
+    pack_account(got[0], got[1], got[2])?
+}
+
+priv fn ask_slot(pin: Pin, a: stiletto.codec.Address, slot: uint.U256) -> Ask {
+    Ask { method: "eth_getStorageAt", params: "[\"${a.hex()}\",\"${stiletto.codec.B256.from_word(slot).hex()}\",\"${stiletto.codec.quantity_u64(pin.number)}\"]" }
+}
+
+priv fn fetch_slot(url: str, pin: Pin, a: stiletto.codec.Address, slot: uint.U256) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { stiletto.evm.StateError } {
+    let q = ask_slot(pin, a, slot)
+    let got = ask(url, q.method, q.params) catch { e => fail unusable(e) }
+    number_of(got, "storage value")?.to_be_bytes().to_vec()
+}
+
+priv fn fetch_hash(url: str, number: u64) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { stiletto.evm.StateError } {
+    let got = ask(url, "eth_getBlockByNumber", "[\"${stiletto.codec.quantity_u64(number)}\",false]") catch { e => fail unusable(e) }
+    let h = try { stiletto.codec.read_b256(stiletto.codec.need(std.json.Cursor.new(got), "hash")?, "hash")? } catch { _ => fail odd("block") }
+    h.bytes.to_vec()
+}
+
+/// The cached value, or `fetch`'s, which is then kept.
+priv fn read_through(mut c: Cache, move key: Vec<u8>, fetch: () -> Vec<u8> fails E) -> Vec<u8> needs { std.sys.Fs } fails E {
+    if cached(mut c, key) is .Some(v) { return v }
+    let v = fetch()?
+    keep(mut c, move key, v)
+    v
+}
+
+/// The chain as it was after block `pin`, asked for piece by piece as execution needs it. `cache` is an SQLite file
+/// that later runs at the same block read from; `plan` is what is
+/// about to run, if that is known.
+pub layer Remote(url: str, pin: Pin, cache: Option<str>, plan: Plan): stiletto.evm.StateAccess needs { http.Client, std.sys.Clock, std.sys.Fs } fails { stiletto.evm.StateError } {
+    let state: Shared<Mutex<Cache>> = start_cache(url, pin, cache, plan)?
+    defer close_cache(move state)
+    fn account(address: stiletto.codec.Address) -> stiletto.evm.Account fails { stiletto.evm.StateError } {
+        let b = Shared.with_mutex(state) { mut c => read_through(mut c, key_of(pin, 0, address.bytes, b"")) { => fetch_account(url, pin, address)? }? }
+        if b.len() < 40 { fail odd("account") }
+        unpack_account(b)
+    }
+    fn storage(address: stiletto.codec.Address, slot: uint.U256) -> uint.U256 fails { stiletto.evm.StateError } {
+        let b = Shared.with_mutex(state) { mut c => read_through(mut c, key_of(pin, 1, address.bytes, slot.to_be_bytes())) { => fetch_slot(url, pin, address, slot)? }? }
+        uint.U256.from_be_slice(b) ?? fail odd("storage value")
+    }
+    fn block_hash(number: u64) -> stiletto.codec.B256 fails { stiletto.evm.StateError } {
+        if number == pin.number { return pin.hash }
+        let b = Shared.with_mutex(state) { mut c => read_through(mut c, key_of(pin, 2, uint.U256.from_u64(number).to_be_bytes(), b"")) { => fetch_hash(url, number)? }? }
+        stiletto.codec.B256.from_slice(b)
+    }
+}

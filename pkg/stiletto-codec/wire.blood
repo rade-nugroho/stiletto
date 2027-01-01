@@ -1,0 +1,192 @@
+namespace stiletto.codec.rlp
+
+// EIP-2718 transaction envelopes.
+priv fn put_access_list(mut out: Vec<u8>, list: Vec<stiletto.codec.AccessItem>) {
+    let from = out.len()
+    for item in list {
+        let at = out.len()
+        put_bytes(mut out, item.address.bytes)
+        let keys = out.len()
+        for k in item.keys { put_bytes(mut out, k.to_be_bytes()) }
+        wrap_list(mut out, keys)
+        wrap_list(mut out, at)
+    }
+    wrap_list(mut out, from)
+}
+
+priv fn put_authorizations(mut out: Vec<u8>, list: Vec<stiletto.codec.Authorization>) {
+    let from = out.len()
+    for a in list {
+        let at = out.len()
+        put_u256(mut out, a.chain_id)
+        put_bytes(mut out, a.address.bytes)
+        put_u64(mut out, a.nonce)
+        put_u64(mut out, a.y_parity.to_u64())
+        put_u256(mut out, a.r)
+        put_u256(mut out, a.s)
+        wrap_list(mut out, at)
+    }
+    wrap_list(mut out, from)
+}
+
+priv fn put_to(mut out: Vec<u8>, to: Option<stiletto.codec.Address>) {
+    if to is .Some(a) { put_bytes(mut out, a.bytes) } else { out.push(0x80) }
+}
+
+/// The fields every signature covers, without the enclosing list header.
+priv fn put_unsigned(mut out: Vec<u8>, tx: stiletto.codec.Transaction) {
+    if tx.ty != 0 { put_u64(mut out, tx.chain_id ?? 0) }
+    put_u64(mut out, tx.nonce)
+    if tx.ty >= 2 { put_u256(mut out, tx.priority_fee) }
+    put_u256(mut out, tx.max_fee)
+    put_u64(mut out, tx.gas_limit)
+    put_to(mut out, tx.to)
+    put_u256(mut out, tx.value)
+    put_bytes(mut out, tx.data)
+    if tx.ty >= 1 { put_access_list(mut out, tx.access_list) }
+    if tx.ty == 3 {
+        put_u256(mut out, tx.max_blob_fee)
+        let from = out.len()
+        for h in tx.blob_hashes { put_bytes(mut out, h.bytes) }
+        wrap_list(mut out, from)
+    }
+    if tx.ty == 4 { put_authorizations(mut out, tx.authorizations) }
+}
+
+/// The hash the sender signed.
+pub fn signing_hash(tx: stiletto.codec.Transaction) -> stiletto.codec.B256 {
+    let out: Vec<u8> = []
+    if tx.ty != 0 { out.push(tx.ty) }
+    let from = out.len()
+    put_unsigned(mut out, tx)
+    if tx.ty == 0 && tx.chain_id is .Some(id) {
+        put_u64(mut out, id)
+        out.push(0x80)
+        out.push(0x80)
+    }
+    wrap_list(mut out, from)
+    stiletto.codec.keccak(out)
+}
+
+/// The signature's `v`: the parity, which legacy transactions offset by 27 or by EIP-155's chain id.
+pub fn signature_v(tx: stiletto.codec.Transaction) -> uint.U256 {
+    let parity = uint.U256.from_u64(tx.y_parity.to_u64())
+    if tx.ty != 0 { return parity }
+    let .Some(id) = tx.chain_id else { return parity.wrapping_add(uint.U256.from_u64(27)) }
+    parity.wrapping_add(uint.U256.from_u64(id).shl(1)).wrapping_add(uint.U256.from_u64(35))
+}
+
+/// EIP-2718 envelope: the bytes hashed for the transaction hash and the transactions root.
+pub fn encode_tx(tx: stiletto.codec.Transaction) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if tx.ty != 0 { out.push(tx.ty) }
+    let from = out.len()
+    put_unsigned(mut out, tx)
+    put_u256(mut out, signature_v(tx))
+    put_u256(mut out, tx.r)
+    put_u256(mut out, tx.s)
+    wrap_list(mut out, from)
+    out
+}
+
+pub fn tx_hash(tx: stiletto.codec.Transaction) -> stiletto.codec.B256 { stiletto.codec.keccak(encode_tx(tx)) }
+
+priv fn read_to(mut r: Reader) -> Option<stiletto.codec.Address> fails { Error } {
+    let b = r.bytes()?
+    if b.len() == 0 { return .None }
+    if b.len() != 20 { fail .WrongLength }
+    .Some(stiletto.codec.Address.from_slice(b))
+}
+
+priv fn read_u8(mut r: Reader) -> u8 fails { Error } {
+    let v = r.u64()?
+    if v > 255 { fail .TooLarge }
+    v.to_u8()
+}
+
+priv fn read_access_list(mut r: Reader) -> Vec<stiletto.codec.AccessItem> fails { Error } {
+    let out: Vec<stiletto.codec.AccessItem> = []
+    let items = r.list()?
+    while !items.is_done() {
+        let item = items.list()?
+        let address = item.address()?
+        let keys: Vec<uint.U256> = []
+        let ks = item.list()?
+        while !ks.is_done() { keys.push(ks.b256()?.to_word()) }
+        item.finish()?
+        out.push(stiletto.codec.AccessItem { address, keys })
+    }
+    out
+}
+
+priv fn read_authorizations(mut r: Reader) -> Vec<stiletto.codec.Authorization> fails { Error } {
+    let out: Vec<stiletto.codec.Authorization> = []
+    let items = r.list()?
+    while !items.is_done() {
+        let a = items.list()?
+        let chain_id = a.u256()?
+        let address = a.address()?
+        let nonce = a.u64()?
+        let y_parity = read_u8(mut a)?
+        let sig_r = a.u256()?
+        let s = a.u256()?
+        a.finish()?
+        out.push(stiletto.codec.Authorization { chain_id, address, nonce, y_parity, r: sig_r, s })
+    }
+    out
+}
+
+/// Reads an EIP-2718 envelope and rejects anything left over.
+pub fn decode_tx(src: [u8]) -> stiletto.codec.Transaction fails { Error } {
+    if src.len() == 0 { fail .Truncated }
+    let ty: u8 = if src[0] >= 0xc0 { 0 } else { src[0] }
+    if src[0] < 0xc0 && (ty == 0 || ty > 4) { fail .UnknownType }
+    let outer = Reader.new(if ty == 0 { src[0..] } else { src[1..] })
+    let r = outer.list()?
+    outer.finish()?
+
+    let chain_id: Option<u64> = .None
+    if ty != 0 { chain_id = .Some(r.u64()?) }
+    let nonce = r.u64()?
+    let priority_fee = uint.U256.ZERO
+    if ty >= 2 { priority_fee = r.u256()? }
+    let max_fee = r.u256()?
+    if ty < 2 { priority_fee = max_fee }
+    let gas_limit = r.u64()?
+    let to = read_to(mut r)?
+    let value = r.u256()?
+    let data = r.bytes()?.to_vec()
+    let access_list: Vec<stiletto.codec.AccessItem> = []
+    if ty >= 1 { access_list = read_access_list(mut r)? }
+    let max_blob_fee = uint.U256.ZERO
+    let blob_hashes: Vec<stiletto.codec.B256> = []
+    if ty == 3 {
+        max_blob_fee = r.u256()?
+        let hs = r.list()?
+        while !hs.is_done() { blob_hashes.push(hs.b256()?) }
+    }
+    let authorizations: Vec<stiletto.codec.Authorization> = []
+    if ty == 4 { authorizations = read_authorizations(mut r)? }
+
+    let v = r.u64()?
+    let y_parity: u8 = 0
+    if ty != 0 {
+        if v > 1 { fail .NonCanonical }
+        y_parity = v.to_u8()
+    } else if v == 27 || v == 28 {
+        y_parity = (v - 27).to_u8()
+    } else if v >= 35 {
+        y_parity = ((v - 35) % 2).to_u8()
+        chain_id = .Some((v - 35) / 2)
+    } else {
+        fail .NonCanonical
+    }
+    let sig_r = r.u256()?
+    let s = r.u256()?
+    r.finish()?
+    stiletto.codec.Transaction {
+        ty, chain_id, nonce, max_fee, priority_fee, gas_limit, to, value, data, access_list,
+        max_blob_fee, blob_hashes, authorizations, y_parity, r: sig_r, s,
+    }
+}
+

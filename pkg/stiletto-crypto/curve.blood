@@ -1,0 +1,132 @@
+namespace stiletto.crypto
+
+/// A Jacobian point on `y^2 = x^3 + a x + b`; `z = 0` is infinity.
+@derive(Copy)
+pub struct Point<F> { x: F, y: F, z: F }
+
+/// An affine point; `inf` marks infinity.
+@derive(Copy)
+pub struct Affine<F> { x: F, y: F, inf: bool }
+
+pub fn Point.infinity<F: Field + Copy>() -> Point<F> { Point<F> { x: Field.one<F>(), y: Field.one<F>(), z: Field.zero<F>() } }
+pub fn Point.is_infinity<F: Field + Copy>(p: Point<F>) -> bool { Field.is_zero(p.z) }
+
+pub fn Affine.infinity<F: Field + Copy>() -> Affine<F> { Affine<F> { x: Field.zero<F>(), y: Field.zero<F>(), inf: true } }
+
+pub fn Affine.to_point<F: Field + Copy>(p: Affine<F>) -> Point<F> {
+    if p.inf { Point.infinity() } else { Point<F> { x: p.x, y: p.y, z: Field.one<F>() } }
+}
+
+pub fn Affine.neg<F: Field + Copy>(p: Affine<F>) -> Affine<F> { Affine<F> { x: p.x, y: neg(p.y), inf: p.inf } }
+
+pub fn Point.to_affine<F: Field + Copy>(p: Point<F>) -> Affine<F> {
+    if p.is_infinity() { return Affine.infinity() }
+    let zi = Field.inv(p.z)
+    let z2 = sqr(zi)
+    Affine<F> { x: Field.mul(p.x, z2), y: Field.mul(p.y, Field.mul(z2, zi)), inf: false }
+}
+
+pub fn on_curve<F: Field + Copy>(p: Affine<F>, a: F, b: F) -> bool {
+    p.inf || same(sqr(p.y), Field.add(Field.mul(Field.add(sqr(p.x), a), p.x), b))
+}
+
+pub fn Point.double<F: Field + Copy>(p: Point<F>, a: F) -> Point<F> {
+    let yy = sqr(p.y)
+    let s = dbl(dbl(Field.mul(p.x, yy)))
+    let xx = sqr(p.x)
+    let m = Field.add(dbl(xx), xx)
+    if !Field.is_zero(a) { m = Field.add(m, Field.mul(a, sqr(sqr(p.z)))) }
+    let x = Field.sub(sqr(m), dbl(s))
+    let y4 = dbl(dbl(dbl(sqr(yy))))
+    Point<F> { x, y: Field.sub(Field.mul(m, Field.sub(s, x)), y4), z: dbl(Field.mul(p.y, p.z)) }
+}
+
+pub fn Point.add<F: Field + Copy>(p: Point<F>, q: Point<F>, a: F) -> Point<F> {
+    if p.is_infinity() { return Point<F> { x: q.x, y: q.y, z: q.z } }
+    if q.is_infinity() { return Point<F> { x: p.x, y: p.y, z: p.z } }
+    let z1 = sqr(p.z)
+    let z2 = sqr(q.z)
+    let u1 = Field.mul(p.x, z2)
+    let h = Field.sub(Field.mul(q.x, z1), u1)
+    let s1 = Field.mul(p.y, Field.mul(z2, q.z))
+    let r = Field.sub(Field.mul(q.y, Field.mul(z1, p.z)), s1)
+    if Field.is_zero(h) { return if Field.is_zero(r) { p.double(a) } else { Point.infinity() } }
+    let hh = sqr(h)
+    let hhh = Field.mul(h, hh)
+    let v = Field.mul(u1, hh)
+    let x = Field.sub(Field.sub(sqr(r), hhh), dbl(v))
+    Point<F> { x, y: Field.sub(Field.mul(r, Field.sub(v, x)), Field.mul(s1, hhh)), z: Field.mul(Field.mul(p.z, q.z), h) }
+}
+
+/// `p + q` for a finite `q` with `z = 1`, a third cheaper than `add`.
+pub fn Point.add_affine<F: Field + Copy>(p: Point<F>, qx: F, qy: F, a: F) -> Point<F> {
+    if p.is_infinity() { return Point<F> { x: qx, y: qy, z: Field.one<F>() } }
+    let zz = sqr(p.z)
+    let h = Field.sub(Field.mul(qx, zz), p.x)
+    let r = Field.sub(Field.mul(qy, Field.mul(zz, p.z)), p.y)
+    if Field.is_zero(h) { return if Field.is_zero(r) { p.double(a) } else { Point.infinity() } }
+    let hh = sqr(h)
+    let hhh = Field.mul(h, hh)
+    let v = Field.mul(p.x, hh)
+    let x = Field.sub(Field.sub(sqr(r), hhh), dbl(v))
+    Point<F> { x, y: Field.sub(Field.mul(r, Field.sub(v, x)), Field.mul(p.y, hhh)), z: Field.mul(p.z, h) }
+}
+
+/// `k * p` with 4-bit windows; `k` is little-endian limbs of any length.
+pub fn Point.mul<F: Field + Copy>(p: Point<F>, k: [u64], a: F) -> Point<F> {
+    let table: [Point<F>; 16] = [Point.infinity(); 16]
+    for i in 1..16 { table[i] = table[i - 1].add(p, a) }
+    let r: Point<F> = Point.infinity()
+    let n = k.len() * 16
+    for i in 0..n {
+        if !r.is_infinity() { for _ in 0..4 { r = r.double(a) } }
+        let d = nibble(k, n - 1 - i)
+        if d != 0 { r = r.add(table[d], a) }
+    }
+    r
+}
+
+/// `j * p + k * q`, sharing the doublings.
+pub fn mul_pair<F: Field + Copy>(p: Point<F>, j: [u64], q: Point<F>, k: [u64], a: F) -> Point<F>
+    requires j.len() == k.len()
+{
+    let tp: [Point<F>; 16] = [Point.infinity(); 16]
+    let tq: [Point<F>; 16] = [Point.infinity(); 16]
+    for i in 1..16 {
+        tp[i] = tp[i - 1].add(p, a)
+        tq[i] = tq[i - 1].add(q, a)
+    }
+    let r: Point<F> = Point.infinity()
+    let n = j.len() * 16
+    for i in 0..n {
+        if !r.is_infinity() { for _ in 0..4 { r = r.double(a) } }
+        let d = nibble(j, n - 1 - i)
+        if d != 0 { r = r.add(tp[d], a) }
+        let e = nibble(k, n - 1 - i)
+        if e != 0 { r = r.add(tq[e], a) }
+    }
+    r
+}
+
+/// Sum of `k[i] * p[i]` by Pippenger buckets, for 256-bit scalars.
+pub fn msm<F: Field + Copy>(points: Vec<Point<F>>, scalars: Vec<[u64; 4]>, a: F) -> Point<F>
+    requires points.len() == scalars.len()
+{
+    let total: Point<F> = Point.infinity()
+    for w in 0..64 {
+        for _ in 0..4 { total = total.double(a) }
+        let buckets: [Point<F>; 16] = [Point.infinity(); 16]
+        for i in 0..points.len() {
+            let d = nibble(scalars[i], 63 - w)
+            if d != 0 { buckets[d] = buckets[d].add(points[i], a) }
+        }
+        let run: Point<F> = Point.infinity()
+        let sum: Point<F> = Point.infinity()
+        for d in 1..16 {
+            run = run.add(buckets[16 - d], a)
+            sum = sum.add(run, a)
+        }
+        total = total.add(sum, a)
+    }
+    total
+}

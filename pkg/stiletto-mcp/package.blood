@@ -1,0 +1,17 @@
+/// `stiletto.mcp`: Stiletto's tools as a Model Context Protocol server on stdio, with compact JSON results.
+Package {
+    name: "stiletto-mcp"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "stiletto-codec" }
+        Dep { name: "stiletto-crypto" }
+        Dep { name: "stiletto-evm" }
+        Dep { name: "stiletto-bytecode" }
+        Dep { name: "stiletto-fork", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "uint", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+    ]
+}

@@ -1,0 +1,177 @@
+namespace stiletto.fork
+
+/// A transaction of a remote block.
+pub struct RemoteTx {
+    pub tx: stiletto.codec.Transaction
+    pub from: stiletto.codec.Address
+    pub hash: stiletto.codec.B256
+    /// A type only its own chain knows, such as a rollup's deposit. It runs without fees.
+    pub foreign: bool
+}
+
+pub struct RemoteBlock {
+    pub pin: Pin
+    pub parent: stiletto.codec.B256
+    pub beacon_root: Option<stiletto.codec.B256>
+    pub env: stiletto.evm.BlockEnv
+    pub gas_used: u64
+    /// Only filled in when asked for.
+    pub transactions: Vec<RemoteTx>
+}
+
+priv fn bad_json(e: stiletto.codec.BadJson) -> RpcError { RpcError { what: "the node's reply has a bad ${e.what}" } }
+
+priv fn or_zero(c: std.json.Cursor, key: str) -> uint.U256 fails { stiletto.codec.BadJson } {
+    if stiletto.codec.maybe(c, key)? is .Some(v) { stiletto.codec.read_u256(v, key)? } else { uint.U256.ZERO }
+}
+
+/// A transaction as `eth_getTransactionByHash` writes it.
+pub fn read_transaction(c: std.json.Cursor) -> RemoteTx fails { stiletto.codec.BadJson } {
+    let ty = or_zero(c, "type")?.low_u64()
+    let price = or_zero(c, "gasPrice")?
+    let max_fee = if ty >= 2 && ty <= 4 { stiletto.codec.read_u256(stiletto.codec.need(c, "maxFeePerGas")?, "maxFeePerGas")? } else { price }
+    let access_list: Vec<stiletto.codec.AccessItem> = []
+    if stiletto.codec.maybe(c, "accessList")? is .Some(list) {
+        let items = list
+        while stiletto.codec.next_item(mut items, "accessList")? is .Some(item) {
+            let keys: Vec<uint.U256> = []
+            let ks = stiletto.codec.need(item, "storageKeys")?
+            while stiletto.codec.next_item(mut ks, "storageKeys")? is .Some(k) { keys.push(stiletto.codec.read_u256(k, "storageKeys")?) }
+            access_list.push(stiletto.codec.AccessItem { address: stiletto.codec.read_address(stiletto.codec.need(item, "address")?, "address")?, keys })
+        }
+    }
+    let blob_hashes: Vec<stiletto.codec.B256> = []
+    if stiletto.codec.maybe(c, "blobVersionedHashes")? is .Some(list) {
+        let items = list
+        while stiletto.codec.next_item(mut items, "blobVersionedHashes")? is .Some(h) { blob_hashes.push(stiletto.codec.read_b256(h, "blobVersionedHashes")?) }
+    }
+    let authorizations: Vec<stiletto.codec.Authorization> = []
+    if stiletto.codec.maybe(c, "authorizationList")? is .Some(list) {
+        let items = list
+        while stiletto.codec.next_item(mut items, "authorizationList")? is .Some(a) {
+            authorizations.push(stiletto.codec.Authorization {
+                chain_id: or_zero(a, "chainId")?, address: stiletto.codec.read_address(stiletto.codec.need(a, "address")?, "address")?
+                nonce: or_zero(a, "nonce")?.low_u64(), y_parity: (or_zero(a, "yParity")?.low_u64() & 1).to_u8(), r: or_zero(a, "r")?, s: or_zero(a, "s")?
+            })
+        }
+    }
+    let to: Option<stiletto.codec.Address> = .None
+    if stiletto.codec.maybe(c, "to")? is .Some(v) { to = .Some(stiletto.codec.read_address(v, "to")?) }
+    let chain_id: Option<u64> = .None
+    if stiletto.codec.maybe(c, "chainId")? is .Some(v) { chain_id = .Some(stiletto.codec.read_u64(v, "chainId")?) }
+    RemoteTx {
+        from: stiletto.codec.read_address(stiletto.codec.need(c, "from")?, "from")?
+        hash: stiletto.codec.read_b256(stiletto.codec.need(c, "hash")?, "hash")?
+        foreign: ty > 4
+        tx: stiletto.codec.Transaction {
+            ty: (ty & 255).to_u8(), chain_id, nonce: stiletto.codec.read_u64(stiletto.codec.need(c, "nonce")?, "nonce")?
+            max_fee, priority_fee: if ty >= 2 && ty <= 4 { or_zero(c, "maxPriorityFeePerGas")? } else { price }
+            gas_limit: stiletto.codec.read_u64(stiletto.codec.need(c, "gas")?, "gas")?, to, value: or_zero(c, "value")?
+            data: stiletto.codec.read_data(stiletto.codec.need(c, "input")?, "input")?, access_list
+            max_blob_fee: or_zero(c, "maxFeePerBlobGas")?, blob_hashes, authorizations
+            y_parity: 0, r: or_zero(c, "r")?, s: or_zero(c, "s")?
+        }
+    }
+}
+
+priv fn read_block(c: std.json.Cursor, chain_id: u64, full: bool, fork: Option<stiletto.codec.Fork>) -> RemoteBlock fails { stiletto.codec.BadJson } {
+    let time = stiletto.codec.read_u64(stiletto.codec.need(c, "timestamp")?, "timestamp")?
+    let number = stiletto.codec.read_u64(stiletto.codec.need(c, "number")?, "number")?
+    let rules = fork ?? stiletto.codec.Fork.at(chain_id, time)
+    let beacon_root: Option<stiletto.codec.B256> = .None
+    if stiletto.codec.maybe(c, "parentBeaconBlockRoot")? is .Some(v) { beacon_root = .Some(stiletto.codec.read_b256(v, "parentBeaconBlockRoot")?) }
+    let transactions: Vec<RemoteTx> = []
+    if full {
+        let list = stiletto.codec.need(c, "transactions")?
+        while stiletto.codec.next_item(mut list, "transactions")? is .Some(t) { transactions.push(read_transaction(t)?) }
+    }
+    RemoteBlock {
+        pin: Pin { chain_id, number, hash: stiletto.codec.read_b256(stiletto.codec.need(c, "hash")?, "hash")? }
+        parent: stiletto.codec.read_b256(stiletto.codec.need(c, "parentHash")?, "parentHash")?
+        beacon_root, transactions, gas_used: stiletto.codec.read_u64(stiletto.codec.need(c, "gasUsed")?, "gasUsed")?
+        env: stiletto.evm.BlockEnv {
+            fork: rules, chain_id, number, timestamp: time
+            beneficiary: stiletto.codec.read_address(stiletto.codec.need(c, "miner")?, "miner")?
+            gas_limit: stiletto.codec.read_u64(stiletto.codec.need(c, "gasLimit")?, "gasLimit")?
+            base_fee: or_zero(c, "baseFeePerGas")?
+            prev_randao: stiletto.codec.B256.from_word(or_zero(c, "mixHash")?)
+            blob_base_fee: stiletto.evm.blob_base_fee(or_zero(c, "excessBlobGas")?.to_u64_saturating(), stiletto.evm.blob_update_fraction(chain_id, time, rules))
+        }
+    }
+}
+
+/// `latest`, another tag, or a number in decimal or hex, as JSON-RPC wants it.
+pub fn block_tag(at: str) -> str fails { RpcError } {
+    match at {
+        "latest" | "finalized" | "safe" | "earliest" => return at.clone()
+        _ => {}
+    }
+    let n = try { stiletto.codec.parse_word(at)? } catch { _ => fail RpcError { what: "not a block: $at" } }
+    stiletto.codec.quantity(n)
+}
+
+/// A block of the remote chain. `fork` overrides the rules its time implies.
+pub fn fetch_block(url: str, at: str, full: bool, fork: Option<stiletto.codec.Fork>) -> RemoteBlock needs { http.Client, std.sys.Clock } fails { RpcError } {
+    let got = ask_all(url, [
+        Ask { method: "eth_chainId", params: "[]" }, Ask { method: "eth_getBlockByNumber", params: "[\"${block_tag(at)?}\",$full]" }
+    ])?
+    let chain_id = stiletto.codec.read_u64(std.json.Cursor.new(got[0]), "chain id") catch { e => fail bad_json(e) }
+    if got[1] == "null" { fail RpcError { what: "the node has no block $at" } }
+    read_block(std.json.Cursor.new(got[1]), chain_id, full, fork) catch { e => fail bad_json(e) }
+}
+
+/// A mined transaction, with the whole block it is in and what the chain says it used.
+pub struct Located { pub block: RemoteBlock, pub index: u64, pub gas_used: u64, pub success: bool }
+
+pub fn locate(url: str, hash: stiletto.codec.B256, fork: Option<stiletto.codec.Fork>) -> Located needs { http.Client, std.sys.Clock } fails { RpcError } {
+    let text = ask(url, "eth_getTransactionReceipt", "[\"${hash.hex()}\"]")?
+    if text == "null" { fail RpcError { what: "the node has no mined transaction ${hash.hex()}" } }
+    let c = std.json.Cursor.new(text)
+    let (number, index, gas_used, ok) = try {
+        (stiletto.codec.read_u256(stiletto.codec.need(c, "blockNumber")?, "blockNumber")?, stiletto.codec.read_u64(stiletto.codec.need(c, "transactionIndex")?, "transactionIndex")?
+        , stiletto.codec.read_u64(stiletto.codec.need(c, "gasUsed")?, "gasUsed")?, or_zero(c, "status")?)
+    } catch { e => fail bad_json(e) }
+    let block = fetch_block(url, stiletto.codec.quantity(number), true, fork)?
+    if index >= block.transactions.len() || block.transactions[index].hash != hash { fail RpcError { what: "the block does not list the transaction where its receipt says" } }
+    Located { block, index, gas_used, success: ok.is_one() }
+}
+
+/// The state a located transaction's block began with.
+pub fn Located.parent(l: Located) -> Pin { Pin { chain_id: l.block.pin.chain_id, number: l.block.pin.number - 1, hash: l.block.parent } }
+
+/// Why a remote transaction cannot be run again.
+@derive(Show)
+pub enum ReplayError { Refused { index: u64, why: stiletto.evm.Invalid } }
+
+/// Runs the transactions before the located one unwatched, then that one under `p`. With `alone`, the earlier ones are
+/// skipped, which is much faster and right when none of them matters to it.
+pub fn Located.replay<P: stiletto.evm.Probe>(l: Located, mut m: stiletto.evm.Machine, alone: bool, mut p: P) -> stiletto.evm.Applied
+    needs { stiletto.evm.StateAccess } fails { stiletto.evm.StateError, ReplayError }
+{
+    let env = l.block.env
+    m.begin_block(env, l.block.parent, l.block.beacon_root)?
+    if !alone {
+        let blind = stiletto.evm.Blind {}
+        for i in 0..l.index {
+            let _ = run_one(mut m, env, l.block.transactions[i], i, mut blind)?
+        }
+    } else {
+        // Without the sender's earlier transactions its nonce would be too high.
+        let t = l.block.transactions[l.index]
+        m.world.set_nonce(t.from, t.tx.nonce)?
+        let _ = m.world.finish_tx()
+    }
+    run_one(mut m, env, l.block.transactions[l.index], l.index, mut p)?
+}
+
+priv fn run_one<P: stiletto.evm.Probe>(mut m: stiletto.evm.Machine, env: stiletto.evm.BlockEnv, t: RemoteTx, index: u64, mut p: P) -> stiletto.evm.Applied
+    needs { stiletto.evm.StateAccess } fails { stiletto.evm.StateError, ReplayError }
+{
+    if t.foreign {
+        return m.send(env, stiletto.evm.Call { from: t.from, to: t.tx.to, value: t.tx.value, data: t.tx.data.clone(), gas: t.tx.gas_limit }, mut p)?
+    }
+    match m.apply(env, t.tx, t.from, mut p)? {
+        .Ok(a) => a
+        .Err(why) => fail .Refused { index, why }
+    }
+}

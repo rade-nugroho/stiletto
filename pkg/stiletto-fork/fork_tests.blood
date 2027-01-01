@@ -1,0 +1,47 @@
+namespace stiletto.fork
+
+priv const HERE: Pin = Pin { chain_id: 1, number: 7, hash: stiletto.codec.B256 { bytes: [9; 32] } }
+
+test "reads outlive the cache that kept them, for their own block only" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("stiletto")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("reads.db")?
+        let a = stiletto.codec.Address.from_low_u64(5)
+        let key = key_of(HERE, 1, a.bytes, uint.U256.ONE.to_be_bytes())
+        let first = open_cache(.Some(path.clone()))?
+        Shared.with_mutex(first) { mut c => keep(mut c, key.clone(), [1, 2, 3]) }
+        close_cache(move first)
+        let second = open_cache(.Some(path.clone()))?
+        let found = Shared.with_mutex(second) { mut c => cached(mut c, key) }
+        let other = Shared.with_mutex(second) { mut c => cached(mut c, key_of(Pin { hash: stiletto.codec.B256.ZERO, ..HERE }, 1, a.bytes, uint.U256.ONE.to_be_bytes())) }
+        close_cache(move second)
+        assert found == .Some([1, 2, 3])
+        assert other is .None
+    }
+}
+
+test "a cache that cannot be opened is replaced by memory" {
+    provide { std.sys.Host } {
+        let c = open_cache(.Some("/no/such/folder/reads.db"))?
+        Shared.with_mutex(c) { mut x => { keep(mut x, [1], [2]); flush(mut x) } }
+        let found = Shared.with_mutex(c) { mut x => cached(mut x, [1]) }
+        close_cache(move c)
+        assert found == .Some([2])
+    }
+}
+
+test "transactions as nodes write them" {
+    let c = std.json.Cursor.new(r#"{"type":"0x4","chainId":"0x1","nonce":"0x5","gas":"0x5208","maxFeePerGas":"0xa","maxPriorityFeePerGas":"0x2","gasPrice":"0x8","to":"0x00000000000000000000000000000000000000aa","value":"0x1","input":"0x1234","accessList":[{"address":"0x00000000000000000000000000000000000000bb","storageKeys":["0x0000000000000000000000000000000000000000000000000000000000000003"]}],"authorizationList":[{"chainId":"0x1","address":"0x00000000000000000000000000000000000000cc","nonce":"0x9","yParity":"0x1","r":"0x7","s":"0x8"}],"from":"0x00000000000000000000000000000000000000dd","hash":"0x0000000000000000000000000000000000000000000000000000000000000001","r":"0x1","s":"0x2"}"#)
+    let t = read_transaction(c)?
+    assert !t.foreign && t.tx.ty == 4 && t.tx.nonce == 5 && t.tx.max_fee == uint.U256.from_u64(10) && t.tx.priority_fee == uint.U256.from_u64(2)
+    assert t.tx.access_list[0].keys == [uint.U256.from_u64(3)] && t.tx.authorizations[0].nonce == 9 && t.tx.authorizations[0].y_parity == 1
+    let deposit = std.json.Cursor.new(r#"{"type":"0x7e","nonce":"0x0","gas":"0x1","to":null,"value":"0x0","input":"0x","from":"0x00000000000000000000000000000000000000dd","hash":"0x0000000000000000000000000000000000000000000000000000000000000001"}"#)
+    assert read_transaction(deposit)?.foreign
+    assert (try read_transaction(std.json.Cursor.new(r#"{"type":"0x0"}"#))) is .Err(_)
+}
+
+test "block names" {
+    assert block_tag("latest")? == "latest" && block_tag("255")? == "0xff" && block_tag("0x10")? == "0x10"
+    assert (try block_tag("pending now")) is .Err(_)
+}

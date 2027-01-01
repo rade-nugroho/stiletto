@@ -1,0 +1,81 @@
+namespace stiletto.crypto
+
+// Montgomery constants; `moduli_tests.blood` checks each one against its modulus.
+
+/// secp256k1's base field.
+@derive(Copy)
+pub struct SecpP {}
+
+impl Mod4 for SecpP {
+    @inline fn m() -> [u64; 4] { [0xfffffffefffffc2f, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffffffffffff] }
+    @inline fn n0() -> u64 { 0xd838091dd2253531 }
+    @inline fn r1() -> [u64; 4] { [0x1000003d1, 0x0, 0x0, 0x0] }
+    @inline fn r2() -> [u64; 4] { [0x7a2000e90a1, 0x1, 0x0, 0x0] }
+}
+
+/// secp256k1's group order.
+@derive(Copy)
+pub struct SecpN {}
+
+impl Mod4 for SecpN {
+    @inline fn m() -> [u64; 4] { [0xbfd25e8cd0364141, 0xbaaedce6af48a03b, 0xfffffffffffffffe, 0xffffffffffffffff] }
+    @inline fn n0() -> u64 { 0x4b0dff665588b13f }
+    @inline fn r1() -> [u64; 4] { [0x402da1732fc9bebf, 0x4551231950b75fc4, 0x1, 0x0] }
+    @inline fn r2() -> [u64; 4] { [0x896cf21467d7d140, 0x741496c20e7cf878, 0xe697f5e45bcd07c6, 0x9d671cd581c69bc5] }
+}
+
+/// P-256's base field.
+@derive(Copy)
+pub struct P256P {}
+
+impl Mod4 for P256P {
+    @inline fn m() -> [u64; 4] { [0xffffffffffffffff, 0xffffffff, 0x0, 0xffffffff00000001] }
+    @inline fn n0() -> u64 { 0x1 }
+    @inline fn r1() -> [u64; 4] { [0x1, 0xffffffff00000000, 0xffffffffffffffff, 0xfffffffe] }
+    @inline fn r2() -> [u64; 4] { [0x3, 0xfffffffbffffffff, 0xfffffffffffffffe, 0x4fffffffd] }
+}
+
+/// P-256's group order.
+@derive(Copy)
+pub struct P256N {}
+
+impl Mod4 for P256N {
+    @inline fn m() -> [u64; 4] { [0xf3b9cac2fc632551, 0xbce6faada7179e84, 0xffffffffffffffff, 0xffffffff00000000] }
+    @inline fn n0() -> u64 { 0xccd1c8aaee00bc4f }
+    @inline fn r1() -> [u64; 4] { [0xc46353d039cdaaf, 0x4319055258e8617b, 0x0, 0xffffffff] }
+    @inline fn r2() -> [u64; 4] { [0x83244c95be79eea2, 0x4699799c49bd6fa6, 0x2845b2392b6bec59, 0x66e12d94f3d95620] }
+}
+
+/// BN254's base field.
+@derive(Copy)
+pub struct BnP {}
+
+impl Mod4 for BnP {
+    @inline fn m() -> [u64; 4] { [0x3c208c16d87cfd47, 0x97816a916871ca8d, 0xb85045b68181585d, 0x30644e72e131a029] }
+    @inline fn n0() -> u64 { 0x87d20782e4866389 }
+    @inline fn r1() -> [u64; 4] { [0xd35d438dc58f0d9d, 0xa78eb28f5c70b3d, 0x666ea36f7879462c, 0xe0a77c19a07df2f] }
+    @inline fn r2() -> [u64; 4] { [0xf32cfc5b538afa89, 0xb5e71911d44501fb, 0x47ab1eff0a417ff6, 0x6d89f71cab8351f] }
+}
+
+/// BLS12-381's base field.
+@derive(Copy)
+pub struct BlsP {}
+
+impl Mod6 for BlsP {
+    @inline fn m() -> [u64; 6] { [0xb9feffffffffaaab, 0x1eabfffeb153ffff, 0x6730d2a0f6b0f624, 0x64774b84f38512bf, 0x4b1ba7b6434bacd7, 0x1a0111ea397fe69a] }
+    @inline fn n0() -> u64 { 0x89f3fffcfffcfffd }
+    @inline fn r1() -> [u64; 6] { [0x760900000002fffd, 0xebf4000bc40c0002, 0x5f48985753c758ba, 0x77ce585370525745, 0x5c071a97a256ec6d, 0x15f65ec3fa80e493] }
+    @inline fn r2() -> [u64; 6] { [0xf4df1f341c341746, 0xa76e6a609d104f1, 0x8de5476c4c95b6d5, 0x67eb88a9939d83c0, 0x9a793e85b519952d, 0x11988fe592cae3aa] }
+}
+
+
+/// BLS12-381's group order.
+@derive(Copy)
+pub struct BlsR {}
+
+impl Mod4 for BlsR {
+    @inline fn m() -> [u64; 4] { BLS_R }
+    @inline fn n0() -> u64 { 0xfffffffeffffffff }
+    @inline fn r1() -> [u64; 4] { [0x1fffffffe, 0x5884b7fa00034802, 0x998c4fefecbc4ff5, 0x1824b159acc5056f] }
+    @inline fn r2() -> [u64; 4] { [0xc999e990f3f29c6d, 0x2b6cedcb87925c23, 0x5d314967254398f, 0x748d9d99f59ff11] }
+}

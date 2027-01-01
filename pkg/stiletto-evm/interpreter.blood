@@ -1,0 +1,622 @@
+namespace stiletto.evm
+
+/// Why execution stopped abnormally. Every one burns the frame's remaining gas.
+@derive(Copy, Eq, Show)
+pub enum Halt {
+    OutOfGas
+    StackUnderflow
+    StackOverflow
+    InvalidOpcode
+    InvalidJump
+    StaticViolation
+    ReturnDataOutOfBounds
+    CreateCollision
+    InvalidCode
+    PrecompileFailed
+    /// The next two end only the attempted call, which gives its gas back.
+    CallTooDeep
+    InsufficientBalance
+}
+
+/// One running call or creation. Probes may read it.
+pub struct Frame {
+    /// Account whose storage and balance this frame acts on.
+    pub address: stiletto.codec.Address
+    /// Account whose code runs.
+    pub code_from: stiletto.codec.Address
+    pub caller: stiletto.codec.Address
+    pub value: uint.U256
+    pub stack: Vec<uint.U256>
+    pub memory: Vec<u8>
+    /// Output of the last finished sub-call.
+    pub returned: Vec<u8>
+    /// Where the call data is in the caller's memory, which stays as it is while this frame runs.
+    priv input_at: u64
+    priv input_len: u64
+    priv is_static: bool
+    /// Position in `Machine.programs`, or `None` when running the innermost init code.
+    priv code: Option<u64>
+    priv creates: bool
+    priv checkpoint: Checkpoint
+    /// Where the parent wants the output.
+    priv out_at: u64
+    priv out_len: u64
+    priv pc: u64
+    priv gas: u64
+}
+
+/// A call or creation about to start.
+priv struct Message {
+    kind: CallKind
+    caller: stiletto.codec.Address
+    address: stiletto.codec.Address
+    code_from: stiletto.codec.Address
+    value: uint.U256
+    /// Whether `value` moves, rather than only being reported (DELEGATECALL).
+    moves_value: bool
+    /// Init code for a creation, or the call data of a transaction. A call made by a contract leaves it
+    /// empty and names a range of the caller's memory: copying that would cost time no gas pays for.
+    input: Vec<u8>
+    gas: u64
+    is_static: bool
+    creates: bool
+    /// `code_from` was reached through a delegation designator.
+    delegated: bool = false
+    out_at: u64 = 0
+    out_len: u64 = 0
+    input_at: u64 = 0
+    input_len: u64 = 0
+}
+
+/// Why the interpreter handed control back.
+priv enum Step {
+    Start(Message)
+    Return(Vec<u8>)
+    Revert(Vec<u8>)
+    Halt(Halt)
+}
+
+@inline
+priv fn charge(mut f: Frame, n: u64) -> bool {
+    if f.gas < n { return false }
+    f.gas -= n
+    true
+}
+
+@inline
+priv fn memory_cost(w: u64) -> u64 { 3 * w + w * w / 512 }
+
+/// Pays for and zero-fills memory up to `at + len`. Zero lengths touch nothing.
+priv fn grow(mut f: Frame, at: uint.U256, len: uint.U256) -> bool {
+    if len.is_zero() { return true }
+    let limit = uint.U256.from_u64(0xffff_ffff)
+    // Beyond 4 GiB the quadratic cost exceeds any gas limit.
+    if at.gt(limit) || len.gt(limit) { return false }
+    let need = words(at.low_u64() + len.low_u64())
+    let have = f.memory.len() / 32
+    if need > have {
+        if !charge(mut f, memory_cost(need) - memory_cost(have)) { return false }
+        f.memory.resize_u8(need * 32, 0)
+    }
+    true
+}
+
+/// Whether the 32 bytes at `at` are already paid for.
+@inline
+priv fn has_word(f: Frame, at: uint.U256) -> bool {
+    let n = f.memory.len()
+    at.limbs[1] | at.limbs[2] | at.limbs[3] == 0 && n >= 32 && at.limbs[0] <= n - 32
+}
+
+@inline
+priv fn top(f: Frame, i: u64) -> uint.U256 { f.stack[f.stack.len() - 1 - i] }
+
+/// Replaces the top `pops` items by `v`.
+@inline
+priv fn give(mut f: Frame, pops: u64, v: uint.U256) {
+    if pops == 0 {
+        f.stack.push(v)
+        return
+    }
+    let n = f.stack.len()
+    f.stack[n - pops] = v
+    f.stack.truncate(n - pops + 1)
+}
+
+@inline
+priv fn drop_top(mut f: Frame, n: u64) { f.stack.truncate(f.stack.len() - n) }
+
+priv fn bool_word(b: bool) -> uint.U256 { if b { uint.U256.ONE } else { uint.U256.ZERO } }
+
+/// Copies `src[from..]` into memory at `at`, padding with zeros. Memory is already grown.
+priv fn copy_in(mut f: Frame, at: u64, src: [u8], from: uint.U256, len: u64) {
+    let start = std.num.min(from.to_u64_saturating(), src.len())
+    let n = std.num.min(len, src.len() - start)
+    let dst = f.memory.slice_mut(at, at + len)
+    for i in 0..n { dst[i] = src[start + i] }
+    for i in n..len { dst[i] = 0 }
+}
+
+priv fn take_memory(f: Frame, at: uint.U256, len: uint.U256) -> Vec<u8> {
+    if len.is_zero() { return [] }
+    f.memory.view_of()[at.low_u64()..at.low_u64() + len.low_u64()].to_vec()
+}
+
+/// The price of reaching an account for the first time in a transaction.
+priv const COLD_ACCOUNT: u64 = 2600
+
+/// Cost of reaching an account: 100 once it is warm.
+priv fn account_cost(mut w: World, a: stiletto.codec.Address, env: BlockEnv) -> u64 needs { StateAccess } fails { StateError } {
+    if precompile_at(a, env.fork) is .Some(_) { return 100 }
+    if warm_account(mut w, a)? { 100 } else { COLD_ACCOUNT }
+}
+
+/// Whether the frame can pay to reach `a`. Asked before anything is read, so that a frame without
+/// the gas for a cold access cannot make the node do one.
+@inline
+priv fn can_reach(f: Frame, w: World, a: stiletto.codec.Address, env: BlockEnv) -> bool {
+    f.gas >= COLD_ACCOUNT || (f.gas >= 100 && (precompile_at(a, env.fork) is .Some(_) || is_warm(w, a)))
+}
+
+/// Hands control back with the frame ready to go on at `pc`.
+@inline
+priv fn pause(mut f: Frame, pc: u64, move s: Step) -> Step {
+    f.pc = pc
+    s
+}
+
+/// Runs `f`, which has `depth` callers and was called with `input`, until it finishes or needs something
+/// only the driver can do.
+priv fn run<P: Probe>(mut f: Frame, depth: u64, input: [u8], code: Code, mut w: World, env: BlockEnv, tx: TxEnv, mut p: P) -> Step
+    needs { StateAccess } fails { StateError }
+{
+    let fork = rank(env.fork)
+    let size = code.bytes.len()
+    // Locals, because going through memory for every opcode sets the pace of the whole loop. `f.gas` is
+    // out of date except where an opcode copies `gas` there for a helper, and back.
+    let pc = f.pc
+    let gas = f.gas
+    while true {
+        let op: u8 = if pc < size { code.bytes[pc] } else { 0 }
+        if P.wants_steps() { Probe.step(mut p, f, pc, op, gas, depth) }
+        let gate = GATES[fork.to_u64()][op.to_u64()]
+        let n = f.stack.len()
+        if n.wrapping_sub(gate.needs.to_u64()) > gate.room.to_u64() { return .Halt(gate_failure(op, n, fork)) }
+        if gas < gate.gas { return .Halt(.OutOfGas) }
+        gas -= gate.gas
+        match op {
+            0x00 => {
+                f.gas = gas
+                return .Return([])
+            }
+            0x01 => give(mut f, 2, top(f, 0).wrapping_add(top(f, 1)))
+            0x02 => give(mut f, 2, top(f, 0).wrapping_mul(top(f, 1)))
+            0x03 => give(mut f, 2, top(f, 0).wrapping_sub(top(f, 1)))
+            0x04 => give(mut f, 2, div(top(f, 0), top(f, 1)))
+            0x05 => give(mut f, 2, sdiv(top(f, 0), top(f, 1)))
+            0x06 => give(mut f, 2, rem(top(f, 0), top(f, 1)))
+            0x07 => give(mut f, 2, srem(top(f, 0), top(f, 1)))
+            0x08 => give(mut f, 3, addmod(top(f, 0), top(f, 1), top(f, 2)))
+            0x09 => give(mut f, 3, mulmod(top(f, 0), top(f, 1), top(f, 2)))
+            0x0a => {
+                f.gas = gas
+                let e = top(f, 1)
+                if !charge(mut f, 50 * e.byte_len()) { return .Halt(.OutOfGas) }
+                give(mut f, 2, exp(top(f, 0), e))
+                gas = f.gas
+            }
+            0x0b => give(mut f, 2, signextend(top(f, 0), top(f, 1)))
+            0x10 => give(mut f, 2, bool_word(top(f, 0).lt(top(f, 1))))
+            0x11 => give(mut f, 2, bool_word(top(f, 0).gt(top(f, 1))))
+            0x12 => give(mut f, 2, bool_word(slt(top(f, 0), top(f, 1))))
+            0x13 => give(mut f, 2, bool_word(slt(top(f, 1), top(f, 0))))
+            0x14 => give(mut f, 2, bool_word(top(f, 0) == top(f, 1)))
+            0x15 => give(mut f, 1, bool_word(top(f, 0).is_zero()))
+            0x16 => give(mut f, 2, top(f, 0).bit_and(top(f, 1)))
+            0x17 => give(mut f, 2, top(f, 0).bit_or(top(f, 1)))
+            0x18 => give(mut f, 2, top(f, 0).bit_xor(top(f, 1)))
+            0x19 => give(mut f, 1, top(f, 0).bit_not())
+            0x1a => give(mut f, 2, byte_at(top(f, 0), top(f, 1)))
+            0x1b => give(mut f, 2, top(f, 1).shl(shift(top(f, 0))))
+            0x1c => give(mut f, 2, top(f, 1).shr(shift(top(f, 0))))
+            0x1d => give(mut f, 2, sar(top(f, 0), top(f, 1)))
+            0x1e => give(mut f, 1, uint.U256.from_u64(top(f, 0).leading_zeros()))
+            0x20 => {
+                f.gas = gas
+                let at = top(f, 0)
+                let len = top(f, 1)
+                if !grow(mut f, at, len) || !charge(mut f, 6 * words(len.low_u64())) { return .Halt(.OutOfGas) }
+                let h = if len.is_zero() { stiletto.codec.keccak_word(b"") } else {
+                    stiletto.codec.keccak_word(f.memory.view_of()[at.low_u64()..at.low_u64() + len.low_u64()])
+                }
+                give(mut f, 2, h)
+                gas = f.gas
+            }
+            0x30 => give(mut f, 0, f.address.to_word())
+            0x31 => {
+                f.gas = gas
+                let a = stiletto.codec.Address.from_word(top(f, 0))
+                if !can_reach(f, w, a, env) { return .Halt(.OutOfGas) }
+                if !charge(mut f, account_cost(mut w, a, env)?) { return .Halt(.OutOfGas) }
+                give(mut f, 1, w.balance(a)?)
+                gas = f.gas
+            }
+            0x32 => give(mut f, 0, tx.origin.to_word())
+            0x33 => give(mut f, 0, f.caller.to_word())
+            0x34 => give(mut f, 0, f.value)
+            0x35 => {
+                let at = top(f, 0)
+                let v = if at.lt(uint.U256.from_u64(input.len())) { word_at(input, at.low_u64()) } else { uint.U256.ZERO }
+                give(mut f, 1, v)
+            }
+            0x36 => give(mut f, 0, uint.U256.from_u64(input.len()))
+            0x37 | 0x39 | 0x3e => {
+                f.gas = gas
+                let at = top(f, 0)
+                let from = top(f, 1)
+                let len = top(f, 2)
+                if op == 0x3e {
+                    let (end, over) = from.overflowing_add(len)
+                    if over || end.gt(uint.U256.from_u64(f.returned.len())) { return .Halt(.ReturnDataOutOfBounds) }
+                }
+                if !grow(mut f, at, len) || !charge(mut f, 3 * words(len.low_u64())) { return .Halt(.OutOfGas) }
+                if !len.is_zero() {
+                    if op == 0x39 {
+                        copy_in(mut f, at.low_u64(), code.bytes, from, len.low_u64())
+                    } else if op == 0x37 {
+                        copy_in(mut f, at.low_u64(), input, from, len.low_u64())
+                    } else {
+                        let src = std.mem.take(mut f.returned)
+                        copy_in(mut f, at.low_u64(), src, from, len.low_u64())
+                        f.returned = src
+                    }
+                }
+                drop_top(mut f, 3)
+                gas = f.gas
+            }
+            0x38 => give(mut f, 0, uint.U256.from_u64(size))
+            0x3a => give(mut f, 0, tx.gas_price)
+            0x3b | 0x3c => {
+                f.gas = gas
+                let a = stiletto.codec.Address.from_word(top(f, 0))
+                if !can_reach(f, w, a, env) { return .Halt(.OutOfGas) }
+                if !charge(mut f, account_cost(mut w, a, env)?) { return .Halt(.OutOfGas) }
+                let id = code_id(mut w, a)?
+                if op == 0x3b {
+                    give(mut f, 1, uint.U256.from_u64(w.codes[id].bytes.len()))
+                } else {
+                    let at = top(f, 1)
+                    let len = top(f, 3)
+                    if !grow(mut f, at, len) || !charge(mut f, 3 * words(len.low_u64())) { return .Halt(.OutOfGas) }
+                    if !len.is_zero() { copy_in(mut f, at.low_u64(), w.codes[id].bytes, top(f, 2), len.low_u64()) }
+                    drop_top(mut f, 4)
+                }
+                gas = f.gas
+            }
+            0x3d => give(mut f, 0, uint.U256.from_u64(f.returned.len()))
+            0x3f => {
+                f.gas = gas
+                let a = stiletto.codec.Address.from_word(top(f, 0))
+                if !can_reach(f, w, a, env) { return .Halt(.OutOfGas) }
+                if !charge(mut f, account_cost(mut w, a, env)?) { return .Halt(.OutOfGas) }
+                let id = code_id(mut w, a)?
+                give(mut f, 1, if w.is_empty(a)? { uint.U256.ZERO } else { w.codes[id].hash.to_word() })
+                gas = f.gas
+            }
+            0x40 => {
+                let want = top(f, 0)
+                let v = uint.U256.ZERO
+                if want.lt(uint.U256.from_u64(env.number)) {
+                    if env.number - want.low_u64() <= 256 { v = block_hash(mut w, want.low_u64())?.to_word() }
+                }
+                give(mut f, 1, v)
+            }
+            0x41 => give(mut f, 0, env.beneficiary.to_word())
+            0x42 => give(mut f, 0, uint.U256.from_u64(env.timestamp))
+            0x43 => give(mut f, 0, uint.U256.from_u64(env.number))
+            0x44 => give(mut f, 0, env.prev_randao.to_word())
+            0x45 => give(mut f, 0, uint.U256.from_u64(env.gas_limit))
+            0x46 => give(mut f, 0, uint.U256.from_u64(env.chain_id))
+            0x47 => give(mut f, 0, w.balance(f.address)?)
+            0x48 => give(mut f, 0, env.base_fee)
+            0x49 => {
+                let i = top(f, 0)
+                let v = if i.lt(uint.U256.from_u64(tx.blob_hashes.len())) { tx.blob_hashes[i.low_u64()].to_word() } else { uint.U256.ZERO }
+                give(mut f, 1, v)
+            }
+            0x4a => give(mut f, 0, env.blob_base_fee)
+            0x50 => drop_top(mut f, 1)
+            0x51 => {
+                let at = top(f, 0)
+                if !has_word(f, at) {
+                    f.gas = gas
+                    if !grow(mut f, at, uint.U256.from_u64(32)) { return .Halt(.OutOfGas) }
+                    gas = f.gas
+                }
+                give(mut f, 1, load_word(f.memory, at.low_u64()))
+            }
+            0x52 => {
+                let at = top(f, 0)
+                if !has_word(f, at) {
+                    f.gas = gas
+                    if !grow(mut f, at, uint.U256.from_u64(32)) { return .Halt(.OutOfGas) }
+                    gas = f.gas
+                }
+                let v = top(f, 1).to_limbs()
+                let to = at.low_u64()
+                f.memory.put_u64_be(to, v[3])
+                f.memory.put_u64_be(to + 8, v[2])
+                f.memory.put_u64_be(to + 16, v[1])
+                f.memory.put_u64_be(to + 24, v[0])
+                drop_top(mut f, 2)
+            }
+            0x53 => {
+                f.gas = gas
+                let at = top(f, 0)
+                if !grow(mut f, at, uint.U256.ONE) { return .Halt(.OutOfGas) }
+                f.memory[at.low_u64()] = top(f, 1).low_u64().to_u8()
+                drop_top(mut f, 2)
+                gas = f.gas
+            }
+            0x54 => {
+                f.gas = gas
+                if f.gas < 2100 && !is_warm_slot(w, f.address, top(f, 0)) { return .Halt(.OutOfGas) }
+                let (s, warm) = warm_slot(mut w, f.address, top(f, 0))?
+                if !charge(mut f, if warm { 100 } else { 2100 }) { return .Halt(.OutOfGas) }
+                give(mut f, 1, w.slots[s].current)
+                gas = f.gas
+            }
+            0x55 => {
+                f.gas = gas
+                if f.is_static { return .Halt(.StaticViolation) }
+                if !sstore(mut f, mut w, mut p)? { return .Halt(.OutOfGas) }
+                gas = f.gas
+            }
+            0x56 | 0x57 => {
+                let to = top(f, 0)
+                let taken = op == 0x56 || !top(f, 1).is_zero()
+                drop_top(mut f, if op == 0x56 { 1 } else { 2 })
+                if taken {
+                    if to.ge(uint.U256.from_u64(size)) || !is_jumpdest(code, to.low_u64()) { return .Halt(.InvalidJump) }
+                    pc = to.low_u64()
+                    continue
+                }
+            }
+            0x58 => give(mut f, 0, uint.U256.from_u64(pc))
+            0x59 => give(mut f, 0, uint.U256.from_u64(f.memory.len()))
+            0x5a => give(mut f, 0, uint.U256.from_u64(gas))
+            0x5b => {}
+            0x5c => give(mut f, 1, transient_load(mut w, f.address, top(f, 0))?)
+            0x5d => {
+                if f.is_static { return .Halt(.StaticViolation) }
+                transient_store(mut w, f.address, top(f, 0), top(f, 1))?
+                drop_top(mut f, 2)
+            }
+            0x5e => {
+                f.gas = gas
+                let to = top(f, 0)
+                let from = top(f, 1)
+                let len = top(f, 2)
+                if !grow(mut f, to.max(from), len) || !charge(mut f, 3 * words(len.low_u64())) { return .Halt(.OutOfGas) }
+                if !len.is_zero() { f.memory.copy_within(to.low_u64(), from.low_u64(), len.low_u64()) }
+                drop_top(mut f, 3)
+                gas = f.gas
+            }
+            0x5f => give(mut f, 0, uint.U256.ZERO)
+            0xa0 | 0xa1 | 0xa2 | 0xa3 | 0xa4 => {
+                f.gas = gas
+                if f.is_static { return .Halt(.StaticViolation) }
+                let at = top(f, 0)
+                let len = top(f, 1)
+                if !grow(mut f, at, len) || !charge(mut f, 8 * len.low_u64()) { return .Halt(.OutOfGas) }
+                let count = (op - 0xa0).to_u64()
+                let topics: Vec<stiletto.codec.B256> = []
+                for i in 0..count { topics.push(stiletto.codec.B256.from_word(top(f, 2 + i))) }
+                let l = stiletto.codec.Log { address: f.address, topics, data: take_memory(f, at, len) }
+                Probe.log(mut p, l)
+                w.logs.push(l)
+                drop_top(mut f, 2 + count)
+                gas = f.gas
+            }
+            0xf0 | 0xf5 => {
+                f.gas = gas
+                let next = begin_create(mut f, mut w, env, op == 0xf5)?
+                pc += 1
+                if next is .Some(step) { return pause(mut f, pc, step) }
+                gas = f.gas
+                continue
+            }
+            0xf1 | 0xf2 | 0xf4 | 0xfa => {
+                f.gas = gas
+                let a = stiletto.codec.Address.from_word(top(f, 1))
+                if !can_reach(f, w, a, env) { return .Halt(.OutOfGas) }
+                let target: Option<stiletto.codec.Address> = .None
+                if fork >= 3 { target = delegate_of(w.codes[code_id(mut w, a)?].bytes) }
+                return pause(mut f, pc + 1, begin_call(mut f, mut w, env, op, target)?)
+            }
+            0xf3 | 0xfd => {
+                f.gas = gas
+                let at = top(f, 0)
+                let len = top(f, 1)
+                if !grow(mut f, at, len) { return .Halt(.OutOfGas) }
+                let out = take_memory(f, at, len)
+                return if op == 0xf3 { .Return(out) } else { .Revert(out) }
+            }
+            0xff => {
+                f.gas = gas
+                if f.is_static { return .Halt(.StaticViolation) }
+                let to = stiletto.codec.Address.from_word(top(f, 0))
+                if f.gas < 2600 && precompile_at(to, env.fork) is .None && !is_warm(w, to) { return .Halt(.OutOfGas) }
+                let balance = w.balance(f.address)?
+                let cost: u64 = 0
+                if precompile_at(to, env.fork) is .None && !warm_account(mut w, to)? { cost = 2600 }
+                if !balance.is_zero() && w.is_empty(to)? { cost += 25000 }
+                if !charge(mut f, cost) { return .Halt(.OutOfGas) }
+                let gone = destroy(mut w, f.address, env.fork.at_least(.Cancun))?
+                if to != f.address {
+                    transfer(mut w, f.address, to, balance)?
+                } else if gone {
+                    // Sending to itself while being destroyed burns the balance.
+                    w.set_balance(f.address, uint.U256.ZERO)?
+                }
+                Probe.enter(mut p, Entering { kind: .SelfDestruct, from: f.address, to, code_from: to, value: balance, gas: 0, input: b"", depth: depth + 1 })
+                Probe.leave(mut p, Outcome { status: .Success, gas_left: 0, output: [] })
+                return .Return([])
+            }
+            0x60 | 0x61 | 0x62 | 0x63 | 0x64 | 0x65 | 0x66 | 0x67 => {
+                let k = op.to_u64() - 0x5f
+                f.stack.push(uint.U256.from_u64(short_push(code.bytes, pc + 1, k)))
+                pc += 1 + k
+                continue
+            }
+            _ => {
+                if op >= 0x60 && op < 0x80 {
+                    let k = op.to_u64() - 0x5f
+                    let from = pc + 1
+                    f.stack.push(long_push(code.bytes, from, k))
+                    pc = from + k
+                    continue
+                }
+                if op >= 0x80 && op < 0x90 {
+                    give(mut f, 0, top(f, op.to_u64() - 0x80))
+                } else {
+                    f.stack.swap(n - 1, n - 1 - (op.to_u64() - 0x8f))
+                }
+            }
+        }
+        pc += 1
+    }
+    .Return([])
+}
+
+/// The immediate of PUSH1 to PUSH8; bytes past the end of the code are zeros.
+@inline
+priv fn short_push(code: [u8], from: u64, k: u64) -> u64 requires k <= 8 && k > 0 {
+    if from + 8 <= code.len() { return std.bytes.load_u64_be(code, from) >> (64 - 8 * k) }
+    let v: u64 = 0
+    for i in 0..k { v = v << 8 | (if from + i < code.len() { code[from + i].to_u64() } else { 0 }) }
+    v
+}
+
+/// The immediate of PUSH9 to PUSH32.
+priv fn long_push(code: [u8], from: u64, k: u64) -> uint.U256 requires k <= 32 { word_at(code, from).shr(256 - 8 * k) }
+
+/// EIP-2200 with EIP-2929 and EIP-3529 prices. False when gas runs out.
+priv fn sstore<P: Probe>(mut f: Frame, mut w: World, mut p: P) -> bool needs { StateAccess } fails { StateError } {
+    if f.gas <= 2300 { return false }
+    let new = top(f, 1)
+    let (i, warm) = warm_slot(mut w, f.address, top(f, 0))?
+    let s = w.slots[i]
+    let at = top(f, 0)
+    let cost: u64 = if warm { 0 } else { 2100 }
+    if s.current == new || s.original != s.current {
+        cost += 100
+    } else {
+        cost += if s.original.is_zero() { 20000 } else { 2900 }
+    }
+    if !charge(mut f, cost) { return false }
+    drop_top(mut f, 2)
+    if s.current == new { return true }
+    if s.original == s.current {
+        if !s.original.is_zero() && new.is_zero() { w.refund += 4800 }
+    } else {
+        if !s.original.is_zero() {
+            if s.current.is_zero() { w.refund += -4800 } else if new.is_zero() { w.refund += 4800 }
+        }
+        if s.original == new { w.refund += if s.original.is_zero() { 19900 } else { 2800 } }
+    }
+    Probe.write(mut p, f.address, at, s.current, new)
+    write_slot(mut w, i, new)
+    true
+}
+
+/// CALL, CALLCODE, DELEGATECALL and STATICCALL up to the point where the callee starts.
+/// `target` is where the callee's code really lives when it is delegated.
+priv fn begin_call(mut f: Frame, mut w: World, env: BlockEnv, op: u8, target: Option<stiletto.codec.Address>) -> Step
+    needs { StateAccess } fails { StateError }
+{
+    let has_value = op == 0xf1 || op == 0xf2
+    let wanted = top(f, 0)
+    let to = stiletto.codec.Address.from_word(top(f, 1))
+    let value = if has_value { top(f, 2) } else { uint.U256.ZERO }
+    let k: u64 = if has_value { 3 } else { 2 }
+    let in_at = top(f, k)
+    let in_len = top(f, k + 1)
+    let out_at = top(f, k + 2)
+    let out_len = top(f, k + 3)
+    if op == 0xf1 && f.is_static && !value.is_zero() { return .Halt(.StaticViolation) }
+
+    if !grow(mut f, in_at, in_len) || !grow(mut f, out_at, out_len) { return .Halt(.OutOfGas) }
+    let cost = account_cost(mut w, to, env)?
+    if target is .Some(t) {
+        if f.gas < cost || !can_reach(f, w, t, env) { return .Halt(.OutOfGas) }
+        cost += account_cost(mut w, t, env)?
+    }
+    if !value.is_zero() {
+        cost += 9000
+        if op == 0xf1 && w.is_empty(to)? { cost += 25000 }
+    }
+    if !charge(mut f, cost) { return .Halt(.OutOfGas) }
+    let most = f.gas - f.gas / 64
+    let gas = if wanted.lt(uint.U256.from_u64(most)) { wanted.low_u64() } else { most }
+    f.gas -= gas
+    if !value.is_zero() { gas += 2300 }
+    drop_top(mut f, k + 4)
+
+    let delegates = op == 0xf4
+    .Start(Message {
+        kind: if op == 0xf1 { .Call } else if op == 0xf2 { .CallCode } else if delegates { .DelegateCall } else { .StaticCall }
+        caller: if delegates { f.caller } else { f.address }
+        address: if op == 0xf2 || delegates { f.address } else { to }
+        code_from: target ?? to
+        delegated: target is .Some(_)
+        value: if delegates { f.value } else { value }
+        moves_value: has_value
+        input: [], gas
+        is_static: f.is_static || op == 0xfa
+        creates: false
+        out_at: if out_len.is_zero() { 0 } else { out_at.low_u64() }
+        out_len: out_len.low_u64()
+        input_at: if in_len.is_zero() { 0 } else { in_at.low_u64() }
+        input_len: in_len.low_u64()
+    })
+}
+
+priv const MAX_INIT_CODE: u64 = 49152
+priv const MAX_CODE: u64 = 24576
+
+/// CREATE and CREATE2 up to the point where the init code starts. `None` means the attempt
+/// ended early with a zero on the stack.
+priv fn begin_create(mut f: Frame, mut w: World, env: BlockEnv, salted: bool) -> Option<Step>
+    needs { StateAccess } fails { StateError }
+{
+    if f.is_static { return .Some(.Halt(.StaticViolation)) }
+    let value = top(f, 0)
+    let at = top(f, 1)
+    let len = top(f, 2)
+    let salt = if salted { top(f, 3) } else { uint.U256.ZERO }
+    if !grow(mut f, at, len) { return .Some(.Halt(.OutOfGas)) }
+    let w32 = words(len.low_u64())
+    let cost: u64 = if salted { 6 * w32 } else { 0 }
+    if env.fork.at_least(.Shanghai) {
+        if len.low_u64() > MAX_INIT_CODE { return .Some(.Halt(.OutOfGas)) }
+        cost += 2 * w32
+    }
+    if !charge(mut f, cost) { return .Some(.Halt(.OutOfGas)) }
+    f.returned = []
+    let init = take_memory(f, at, len)
+    drop_top(mut f, if salted { 4 } else { 3 })
+
+    let nonce = w.nonce(f.address)?
+    if w.balance(f.address)?.lt(value) || nonce == std.u64.MAX {
+        f.stack.push(uint.U256.ZERO)
+        return .None
+    }
+    let gas = f.gas - f.gas / 64
+    f.gas -= gas
+    let address = if salted { stiletto.crypto.create2_address(f.address, salt, stiletto.codec.keccak(init)) } else { stiletto.crypto.create_address(f.address, nonce) }
+    .Some(.Start(Message {
+        kind: if salted { .Create2 } else { .Create }, caller: f.address, address, code_from: address, value, moves_value: true
+        input: init, gas, is_static: false, creates: true
+    }))
+}

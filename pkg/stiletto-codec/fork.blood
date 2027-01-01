@@ -1,0 +1,32 @@
+namespace stiletto.codec
+
+/// Hard forks Stiletto executes, oldest first. Pre-merge blocks run under Paris rules.
+@derive(Copy, Eq, Ord, Show)
+pub enum Fork { Paris, Shanghai, Cancun, Prague, Osaka }
+
+pub fn Fork.at_least(f: Fork, other: Fork) -> bool { !(f.cmp(other) is .Less) }
+
+pub fn Fork.parse(name: str) -> Option<Fork> {
+    match std.text.ascii_lower_str(name) {
+        "paris" | "merge" => .Some(.Paris)
+        "shanghai" => .Some(.Shanghai)
+        "cancun" => .Some(.Cancun)
+        "prague" => .Some(.Prague)
+        "osaka" => .Some(.Osaka)
+        _ => .None
+    }
+}
+
+/// The rules in force on `chain_id` at `time`. Chains other than mainnet, Sepolia, Holesky and Hoodi are assumed to follow
+/// the newest rules; `--fork` overrides this.
+pub fn Fork.at(chain_id: u64, time: u64) -> Fork {
+    let starts: [u64; 4] = match chain_id {
+        1 => [1681338455, 1710338135, 1746612311, 1764798551]
+        11155111 => [1677557088, 1706655072, 1741159776, 1760427360]
+        17000 => [1696000704, 1707305664, 1740434112, 1759308480]
+        560048 => [0, 0, 1742999832, 1761677592]
+        _ => return .Osaka
+    }
+    if time >= starts[3] { .Osaka } else if time >= starts[2] { .Prague } else if time >= starts[1] { .Cancun }
+        else if time >= starts[0] { .Shanghai } else { .Paris }
+}

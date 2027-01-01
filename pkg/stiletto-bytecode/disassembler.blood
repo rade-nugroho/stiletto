@@ -1,0 +1,98 @@
+namespace stiletto.bytecode
+
+/// Mnemonics by the opcode's high nibble; `-` where no fork defines one.
+priv const ROWS: [str; 16] = [
+    "STOP ADD MUL SUB DIV SDIV MOD SMOD ADDMOD MULMOD EXP SIGNEXTEND"
+    "LT GT SLT SGT EQ ISZERO AND OR XOR NOT BYTE SHL SHR SAR CLZ"
+    "KECCAK256"
+    "ADDRESS BALANCE ORIGIN CALLER CALLVALUE CALLDATALOAD CALLDATASIZE CALLDATACOPY CODESIZE CODECOPY GASPRICE EXTCODESIZE EXTCODECOPY RETURNDATASIZE RETURNDATACOPY EXTCODEHASH"
+    "BLOCKHASH COINBASE TIMESTAMP NUMBER PREVRANDAO GASLIMIT CHAINID SELFBALANCE BASEFEE BLOBHASH BLOBBASEFEE"
+    "POP MLOAD MSTORE MSTORE8 SLOAD SSTORE JUMP JUMPI PC MSIZE GAS JUMPDEST TLOAD TSTORE MCOPY PUSH0"
+    "", "", "", ""
+    "LOG0 LOG1 LOG2 LOG3 LOG4"
+    "", "", "", ""
+    "CREATE CALL CALLCODE RETURN DELEGATECALL CREATE2 - - - - STATICCALL - - REVERT INVALID SELFDESTRUCT"
+]
+
+/// The mnemonic, or `UNKNOWN` for a byte no fork defines.
+pub fn op_name(op: u8) -> str {
+    let low = op.to_u64() & 15
+    match op >> 4 {
+        6 | 7 => return "PUSH${op.to_u64() - 0x5f}"
+        8 => return "DUP${low + 1}"
+        9 => return "SWAP${low + 1}"
+        _ => {}
+    }
+    let words = ROWS[(op >> 4).to_u64()].split(" ")
+    if low >= words.len() || words[low].len() < 2 { "UNKNOWN" } else { words[low].clone() }
+}
+
+/// Whether execution ends here whatever the operands are.
+priv fn ends(op: u8) -> bool {
+    match op {
+        0x00 | 0xf3 | 0xfd | 0xfe | 0xff => true
+        _ => (op >= 0x0c && op < 0x10) || op == 0x1f || (op >= 0x21 && op < 0x30) || (op >= 0x4b && op < 0x50)
+            || (op >= 0xa5 && op < 0xf0) || (op >= 0xf6 && op < 0xfa) || op == 0xfb || op == 0xfc
+    }
+}
+
+/// How many bytes follow the opcode as its immediate.
+@inline
+pub fn push_size(op: u8) -> u64 { if op >= 0x60 && op < 0x80 { op.to_u64() - 0x5f } else { 0 } }
+
+@derive(Copy)
+pub struct Instruction {
+    pub pc: u64
+    pub op: u8
+    /// The immediate of a PUSH; short when the code ends inside it.
+    pub arg: [u8]
+}
+
+/// Every instruction in order, data after the code included.
+pub fn disassemble(code: [u8]) -> Vec<Instruction> from { code } {
+    let out: Vec<Instruction> = []
+    let pc: u64 = 0
+    while pc < code.len() {
+        let n = push_size(code[pc])
+        let end = std.num.min(pc + 1 + n, code.len())
+        out.push(Instruction { pc, op: code[pc], arg: code[pc + 1..end] })
+        pc += 1 + n
+    }
+    out
+}
+
+/// `0x0004  PUSH2 0x01ff`
+pub fn Instruction.text(i: Instruction) -> str {
+    let s = "0x"
+    for k in 0..4 { s.push_byte(std.enc.hex_digit_lower(i.pc >> (12 - 4 * k) & 15)) }
+    s.push("  ")
+    s.push(op_name(i.op))
+    if !i.arg.is_empty() { s.push(" ${stiletto.codec.to_hex(i.arg)}") }
+    s
+}
+
+/// The CBOR trailer solc adds: where it starts, and the compiler version when it is there.
+pub struct Metadata { pub start: u64, pub solc: Option<str> }
+
+pub fn metadata(code: [u8]) -> Option<Metadata> {
+    let n = code.len()
+    if n < 4 { return .None }
+    let len = code[n - 2].to_u64() << 8 | code[n - 1].to_u64()
+    // A CBOR map of one to four entries.
+    if len < 2 || len + 2 > n || code[n - 2 - len] & 0xf8 != 0xa0 { return .None }
+    let start = n - 2 - len
+    let at = std.bytes.find(code, start, n, b"dsolcC")
+    let solc: Option<str> = if at + 9 <= n { .Some("${code[at + 6]}.${code[at + 7]}.${code[at + 8]}") } else { .None }
+    .Some(Metadata { start, solc })
+}
+
+/// The code without its metadata.
+pub fn runtime(code: [u8]) -> [u8] from { code } { if metadata(code) is .Some(m) { code[0..m.start] } else { code[0..] } }
+
+test "disassembly covers truncated immediates" {
+    let code = stiletto.codec.from_hex("6001805f61ff")?
+    let d = disassemble(code)
+    assert d.len() == 4
+    assert d[0].text() == "0x0000  PUSH1 0x01" && d[1].text() == "0x0002  DUP1" && d[2].text() == "0x0003  PUSH0" && d[3].text() == "0x0004  PUSH2 0xff"
+    assert op_name(0xff) == "SELFDESTRUCT" && op_name(0x0c) == "UNKNOWN" && op_name(0x1e) == "CLZ" && op_name(0x48) == "BASEFEE"
+}

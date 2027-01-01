@@ -1,0 +1,121 @@
+#!/bin/sh
+# Compares Stiletto with Foundry's anvil, transaction by transaction. Needs anvil, cast, solc and a built ./stiletto.
+#   1. Sends each transaction to anvil, runs it again with `stiletto trace`, and compares gas and outcome.
+#   2. Sends the same transactions to `stiletto node` and compares receipts, logs and the final storage.
+set -u
+cd "$(dirname "$0")/../.." || exit 1
+here=tests/e2e
+work=$(mktemp -d) || exit 1
+HOME_CACHE=$work/cache
+export XDG_CACHE_HOME="$HOME_CACHE"
+unset ETH_RPC_URL
+key=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
+me=0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+a=http://127.0.0.1:18545
+s=http://127.0.0.1:18546
+failed=0
+checks=0
+
+anvil --port 18545 --hardfork osaka --silent & anvil_pid=$!
+./stiletto node --port 18546 2>"$work/node.log" & node_pid=$!
+trap 'kill $anvil_pid $node_pid 2>/dev/null; rm -rf "$work"' EXIT
+for url in $a $s; do
+    i=0
+    until cast chain-id --rpc-url $url >/dev/null 2>&1; do
+        i=$((i + 1)); [ $i -gt 50 ] && { echo "no answer from $url"; exit 1; }
+        sleep 0.2
+    done
+done
+
+# anvil gives the first block the genesis fee; by EIP-1559 it is an eighth lower after an empty block.
+cast rpc --rpc-url $a anvil_setNextBlockBaseFeePerGas 875000000 >/dev/null
+
+check() { # name ours theirs
+    checks=$((checks + 1))
+    if [ "$2" != "$3" ]; then failed=$((failed + 1)); echo "FAIL $1"; echo "  stiletto: $2"; echo "  anvil:    $3"; fi
+}
+
+solc --bin --optimize --evm-version prague "$here/Exercise.sol" -o "$work" >/dev/null 2>&1 || { echo "solc failed"; exit 1; }
+code=0x$(cat "$work/Exercise.bin")
+
+# The parts of a receipt that must agree.
+fields() { python3 -c '
+import json,sys
+r=json.load(sys.stdin)
+print(json.dumps([r["status"],int(r["gasUsed"],16),r["contractAddress"] and r["contractAddress"].lower(),r["logsBloom"],[[l["address"].lower(),l["topics"],l["data"]] for l in r["logs"]]]))'; }
+
+nonce=0
+# Signs once and sends the same bytes to both chains.
+send() { # name, then cast mktx arguments
+    name=$1; shift
+    raw=$(cast mktx --private-key $key --chain 31337 --nonce $nonce --gas-price 3gwei --priority-gas-price 0 "$@" 2>&1) || { echo "cannot sign $name: $raw"; exit 1; }
+    nonce=$((nonce + 1))
+    for url in $a $s; do cast rpc --rpc-url $url eth_sendRawTransaction "$raw" >"$work/hash.$(echo $url | tail -c 2)" 2>&1; done
+    hash=$(tr -d '"' <"$work/hash.5")
+    check "$name: hash" "$(tr -d '"' <"$work/hash.6")" "$hash"
+    theirs=$(cast rpc --rpc-url $a eth_getTransactionReceipt "$hash" | fields)
+    check "$name: receipt" "$(cast rpc --rpc-url $s eth_getTransactionReceipt "$hash" | fields)" "$theirs"
+    traced=$(./stiletto trace "$hash" --rpc $a --fork osaka 2>&1 | tail -1)
+    case $traced in *", as on the chain") checks=$((checks + 1)) ;; *) failed=$((failed + 1)); echo "FAIL $name: trace: $traced" ;; esac
+}
+
+send deploy --gas-limit 5000000 --create "$code"
+to=$(cast compute-address $me --nonce 0 | awk '{print $NF}')
+g="--gas-limit 3000000"
+send fund $g --value 1ether $to
+send store $g $to 'store(uint256)' 12
+send clear $g $to 'clear(uint256)' 9
+send dirty $g $to 'dirty()'
+send logs $g $to 'logs(bytes)' 0x00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff0011
+send create $g --value 5 $to 'create(uint256)' 41
+send swallow $g $to 'swallow()'
+send delegated $g $to 'delegated()'
+send readOnly $g $to 'readOnly()'
+send killChild $g $to 'killChild()'
+send create2 $g $to 'create2(bytes32)' 0x0000000000000000000000000000000000000000000000000000000000000007
+send collide $g $to 'collide(bytes32)' 0x0000000000000000000000000000000000000000000000000000000000000008
+send shortLived $g --value 3 $to 'shortLived()'
+send transient $g $to 'transient_(uint256)' 40
+send math $g $to 'math(uint256,uint256)' 0xfedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 0x8000000000000000000000000000000000000000000000000000000000012345
+send precompiles $g $to 'precompiles(bytes32,uint8,bytes32,bytes32)' 0x456e9aea5e197a1f1af7a3e85a3212fa4049a3ba34c2289b4c860fc0b0c64ef3 28 0x9242685bf161793cc25603c231bc2f568eb630ea16aa137d2664ac8038825608 0x4f8ae3bd7535248d0bd448298cc2e2071e56992d0774dc340c368ae950852ada
+send env $g --value 9 $to 'env()'
+send deep $g $to 'deep(uint256)' 30
+send memory $g $to 'memory_(uint256)' 100000
+send revertAfterWrites $g $to 'revertAfterWrites()'
+send outOfGas --gas-limit 200000 $to 'outOfGas()'
+send accessList $g --access-list "[{\"address\":\"$to\",\"storageKeys\":[\"0x0000000000000000000000000000000000000000000000000000000000000001\"]}]" $to 'store(uint256)' 2
+send legacy --legacy $g $to 'store(uint256)' 3
+send calldataFloor $g $to 'logs(bytes)' 0x$(head -c 6000 /dev/zero | tr '\0' 'f')
+# An account may delegate to code and be called through it (EIP-7702).
+auth=$(cast wallet sign-auth $to --private-key $key --chain 31337 --nonce $((nonce + 1)) --rpc-url $a)
+send delegation $g --auth "$auth" $me 'store(uint256)' 2
+
+for slot in 0 1 2 99; do check "slot $slot" "$(cast storage --rpc-url $s $to $slot)" "$(cast storage --rpc-url $a $to $slot)"; done
+check "first block" "$(cast block 0 -f baseFeePerGas --rpc-url $s)" "$(cast block 0 -f baseFeePerGas --rpc-url $a)"
+check "base fee" "$(cast base-fee --rpc-url $s)" "$(cast base-fee --rpc-url $a)"
+check "own balance" "$(cast balance --rpc-url $s $me)" "$(cast balance --rpc-url $a $me)"
+check "contract balance" "$(cast balance --rpc-url $s $to)" "$(cast balance --rpc-url $a $to)"
+check "estimate" "$(cast estimate --rpc-url $s --from $me $to 'store(uint256)' 30)" "$(cast estimate --rpc-url $a --from $me $to 'store(uint256)' 30)"
+check "call" "$(cast call --rpc-url $s $to 'slots(uint256)(uint256)' 1)" "$(cast call --rpc-url $a $to 'slots(uint256)(uint256)' 1)"
+check "simulated call" "$(./stiletto call $to 'slots(uint256)(uint256)' 1 --rpc $a)" "[\"$(cast call --rpc-url $a $to 'slots(uint256)(uint256)' 1)\"]"
+
+# A node forked from anvil sees its state, changes its own copy, and takes changes back.
+./stiletto node --rpc $a --port 18547 2>/dev/null & fork_pid=$!
+trap 'kill $anvil_pid $node_pid $fork_pid 2>/dev/null; rm -rf "$work"' EXIT
+f=http://127.0.0.1:18547
+i=0; until cast chain-id --rpc-url $f >/dev/null 2>&1; do i=$((i + 1)); [ $i -gt 50 ] && { echo "no fork"; exit 1; }; sleep 0.2; done
+check "fork reads" "$(cast storage --rpc-url $f $to 1)" "$(cast storage --rpc-url $a $to 1)"
+before=$(cast storage --rpc-url $a $to 0)
+snap=$(cast rpc --rpc-url $f evm_snapshot | tr -d '"')
+cast send --rpc-url $f --unlocked --from 0x00000000000000000000000000000000000000aa --gas-limit 100000 --gas-price 0 $to 'logs(bytes)' 0x01 >/dev/null 2>&1
+cast rpc --rpc-url $f anvil_setBalance 0x00000000000000000000000000000000000000aa 0xde0b6b3a7640000 >/dev/null
+ran=$(cast send --json --rpc-url $f --unlocked --from 0x00000000000000000000000000000000000000aa $to 'dirty()' | python3 -c 'import json,sys;print(json.load(sys.stdin)["status"])')
+check "fork: any account sends" "$ran" "0x1"
+check "fork: its own state changes" "$(cast call --rpc-url $f $to 'slots(uint256)(uint256)' 0)" "7"
+cast rpc --rpc-url $f evm_revert "$snap" >/dev/null
+check "fork: snapshot taken back" "$(cast storage --rpc-url $f $to 0)" "$before"
+check "fork: remote untouched" "$(cast storage --rpc-url $a $to 0)" "$before"
+check "fork: balance taken back" "$(cast balance --rpc-url $f 0x00000000000000000000000000000000000000aa)" "0"
+
+echo "$checks checks, $failed failed"
+[ $failed -eq 0 ]

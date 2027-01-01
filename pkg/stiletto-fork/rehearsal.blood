@@ -1,0 +1,143 @@
+namespace stiletto.fork
+
+// Reading ahead. Asking the node for each account and slot when execution gets there takes a round trip every time, and
+// a block needs thousands. So what is about to run is first rehearsed on what is known, with guesses for the rest; all
+// that was guessed is then asked for at once, and the rehearsal repeated until nothing is missing.
+
+/// What will run on a fork.
+pub enum Plan {
+    Unknown
+    /// A located transaction, after the earlier ones of its block unless `alone`.
+    Replay { located: Located, alone: bool }
+    Call { env: stiletto.evm.BlockEnv, call: stiletto.evm.Call }
+}
+
+@derive(Copy)
+priv enum Want {
+    Account(stiletto.codec.Address)
+    Slot { account: stiletto.codec.Address, slot: uint.U256 }
+}
+
+priv struct Rehearsal { known: std.SecureMap<Vec<u8>, Vec<u8>>, missing: std.SecureMap<Vec<u8>, Want> }
+
+/// Chains of reads that depend on each other are rarely longer; what is left then is read one by one.
+priv const MAX_ROUNDS: u64 = 40
+/// Wrong guesses can send execution anywhere, so a round asks for no more than this.
+priv const MAX_WANTS: u64 = 20_000
+
+priv fn recall(mut r: Rehearsal, mut c: Cache, move key: Vec<u8>, want: Want) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if r.known.get_cloned(key) is .Some(v) { return .Some(v) }
+    if cached(mut c, key) is .Some(v) {
+        r.known.insert(key, v.clone())
+        return .Some(v)
+    }
+    if r.missing.len() < MAX_WANTS { r.missing.insert(key, want) }
+    .None
+}
+
+/// Answers from what is known and notes what is not.
+priv layer Guess(move r: Shared<Mutex<Rehearsal>>, move cache: Shared<Mutex<Cache>>, pin: Pin): stiletto.evm.StateAccess needs { std.sys.Fs } {
+    // Only closes the file when this is the last to hold it, which it is not.
+    defer close_cache(move cache)
+    fn account(address: stiletto.codec.Address) -> stiletto.evm.Account {
+        let found = Shared.with_mutex(r) { mut r => Shared.with_mutex(cache) { mut c => recall(mut r, mut c, key_of(pin, 0, address.bytes, b""), .Account(address)) } }
+        if found is .Some(b) { unpack_account(b) } else { stiletto.evm.Account {} }
+    }
+    fn storage(address: stiletto.codec.Address, slot: uint.U256) -> uint.U256 {
+        let found = Shared.with_mutex(r) { mut r => Shared.with_mutex(cache) { mut c =>
+            recall(mut r, mut c, key_of(pin, 1, address.bytes, slot.to_be_bytes()), .Slot { account: address, slot })
+        } }
+        if found is .Some(b) { uint.U256.from_be_slice(b) ?? uint.U256.ZERO } else { uint.U256.ZERO }
+    }
+    fn block_hash(_number: u64) -> stiletto.codec.B256 { stiletto.codec.B256.ZERO }
+}
+
+/// Seeds tables that hold only what one rehearsal read.
+priv const TABLE_KEY: std.crypto.SipKey = std.crypto.SipKey.from_bytes([7; 16])
+
+/// As the real run does it, or without nonce and fee checks while guesses fail them.
+priv fn rehearse(plan: Plan) needs { stiletto.evm.StateAccess } fails { stiletto.evm.StateError } {
+    let m = stiletto.evm.Machine.new(TABLE_KEY)
+    let blind = stiletto.evm.Blind {}
+    match plan {
+        .Unknown => {}
+        .Call { env, call } => { let _ = m.send(env, call, mut blind)? }
+        .Replay { located, alone } => {
+            let b = located.block
+            m.begin_block(b.env, b.parent, b.beacon_root)?
+            for i in (if alone { located.index } else { 0 })..located.index + 1 {
+                let t = b.transactions[i]
+                for a in t.tx.access_list { for k in a.keys { let _ = m.world.storage(a.address, k)? } }
+                if alone { m.world.set_nonce(t.from, t.tx.nonce)? }
+                if !t.foreign && m.apply(b.env, t.tx, t.from, mut blind)? is .Ok(_) { continue }
+                let gas_price = stiletto.evm.effective_gas_price(t.tx, b.env.base_fee)
+                let _ = m.send(b.env, stiletto.evm.Call { from: t.from, to: t.tx.to, value: t.tx.value, data: t.tx.data.clone(), gas: t.tx.gas_limit, gas_price }, mut blind)?
+            }
+        }
+    }
+}
+
+/// Asks for everything in parallel and keeps what was answered. Says how much that was.
+priv fn fetch_all(url: str, pin: Pin, mut c: Cache, wants: Vec<Want>, mut pace: Pace) -> u64 needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let calls: Vec<Ask> = []
+    for w in wants {
+        match w {
+            .Account(a) => for q in ask_account(pin, a) { calls.push(q.clone()) }
+            .Slot { account, slot } => calls.push(ask_slot(pin, account, slot))
+        }
+    }
+    let got = ask_ahead(url, calls, mut pace)
+    let at: u64 = 0
+    let kept: u64 = 0
+    for w in wants {
+        let value: Option<Vec<u8>> = .None
+        let key: Vec<u8> = []
+        match w {
+            .Account(a) => {
+                key = key_of(pin, 0, a.bytes, b"")
+                if got[at] is .Some(balance) && got[at + 1] is .Some(nonce) && got[at + 2] is .Some(code) { value = try pack_account(balance, nonce, code) }
+                at += 3
+            }
+            .Slot { account, slot } => {
+                key = key_of(pin, 1, account.bytes, slot.to_be_bytes())
+                if got[at] is .Some(text) {
+                    let word: Option<uint.U256> = try number_of(text, "storage value")
+                    if word is .Some(x) { value = .Some(x.to_be_bytes().to_vec()) }
+                }
+                at += 1
+            }
+        }
+        if value is .Some(v) {
+            keep(mut c, key, v)
+            kept += 1
+        }
+    }
+    flush(mut c)
+    kept
+}
+
+/// Opens the cache and fills it with what `plan` needs.
+priv fn start_cache(url: str, pin: Pin, path: Option<str>, plan: Plan) -> Shared<Mutex<Cache>>
+    needs { std.sys.Fs, std.sys.Clock, http.Client } fails { stiletto.evm.StateError }
+{
+    let c = open_cache(path)?
+    if plan is .Unknown { return c }
+    let r = Shared.new_mutex(Rehearsal { known: std.SecureMap.with_key(TABLE_KEY), missing: std.SecureMap.with_key(TABLE_KEY) })
+    // One request may fail for a passing reason; two rounds without an answer are not worth a third.
+    let empty: u64 = 0
+    let pace = new_pace()
+    for _ in 0..MAX_ROUNDS {
+        provide { Guess(r.share(), c.share(), pin) } { rehearse(plan) ?? () }
+        let wants: Vec<Want> = []
+        Shared.with_mutex(r) { mut x =>
+            x.missing.for_each { _, w => wants.push(w) }
+            x.missing.clear()
+        }
+        if wants.is_empty() { break }
+        empty = if Shared.with_mutex(c, { mut x => fetch_all(url, pin, mut x, wants, mut pace) }) == 0 { empty + 1 } else { 0 }
+        // Whatever cannot be had this way is read, or fails, when it is needed.
+        if empty == 2 { break }
+    }
+    Shared.release_mutex(move r)
+    c
+}

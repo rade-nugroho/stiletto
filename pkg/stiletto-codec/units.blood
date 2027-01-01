@@ -1,0 +1,69 @@
+namespace stiletto.codec
+
+/// The first four bytes of a signature's hash: `selector("transfer(address,uint256)")`.
+pub fn selector(signature: str) -> [u8; 4] {
+    let h = keccak(signature).bytes
+    [h[0], h[1], h[2], h[3]]
+}
+
+/// A word written in decimal, or in hex after `0x`.
+pub fn parse_word(s: str) -> uint.U256 fails { std.Malformed, std.Overflow } {
+    let t: view str = s.trim_view()
+    if t.starts_with("0x") { uint.U256.parse_hex(t[2..])? } else { uint.U256.parse_dec(t)? }
+}
+
+/// Reads an amount with a unit, such as `1.5ether`, `30 gwei` or `1e18`, into its smallest unit.
+pub fn parse_amount(s: str) -> uint.U256 fails { std.Malformed, std.Overflow } {
+    let t: view str = s.trim_view()
+    if t.starts_with("0x") { return parse_word(t)? }
+    for unit in UNITS {
+        if t.ends_with(unit.0) { return scaled(t[0..t.len() - unit.0.len()].trim_view(), unit.1)? }
+    }
+    scaled(t, 0)?
+}
+
+/// A decimal with an optional exponent, times `10^decimals`.
+priv fn scaled(t: str, decimals: u64) -> uint.U256 fails { std.Malformed, std.Overflow } {
+    let mark = t.find("e") ?? t.len()
+    let exponent: u64 = if mark < t.len() { std.num.parse_u64(t[mark + 1..])? } else { 0 }
+    if exponent > 77 { fail std.Overflow {} }
+    from_decimal(t[0..mark], decimals + exponent)?
+}
+
+priv const UNITS: [(str, u64); 4] = [("ether", 18), ("eth", 18), ("gwei", 9), ("wei", 0)]
+
+/// `text` times `10^decimals`; more fraction digits than that are malformed.
+pub fn from_decimal(text: str, decimals: u64) -> uint.U256 fails { std.Malformed, std.Overflow } {
+    let dot = text.find(".") ?? text.len()
+    let digits: str = text[0..dot].clone()
+    let fraction: str = if dot < text.len() { text[dot + 1..].clone() } else { "" }
+    if fraction.len() > decimals || (dot < text.len() && fraction.is_empty()) { fail std.Malformed { at: dot } }
+    digits.push(fraction)
+    for _ in fraction.len()..decimals { digits.push("0") }
+    uint.U256.parse_dec(digits)?
+}
+
+/// `x / 10^decimals` without trailing zeros.
+pub fn to_decimal(x: uint.U256, decimals: u64) -> str {
+    let digits = "$x"
+    while digits.len() <= decimals { digits = "0$digits" }
+    let point = digits.len() - decimals
+    let end = digits.len()
+    while end > point && digits.byte(end - 1) == '0' { end -= 1 }
+    if end == point { return digits[0..point].clone() }
+    "${digits[0..point]}.${digits[point..end]}"
+}
+
+/// EIP-55 mixed-case form.
+pub fn Address.checksum(a: Address) -> str {
+    let plain = a.hex()
+    let digits: view str = plain[2..]
+    let h = keccak(digits).bytes
+    let out = "0x"
+    for i in 0..40 {
+        let c = digits.byte(i)
+        let nibble = h[i / 2] >> (if i % 2 == 0 { 4 } else { 0 }) & 15
+        out.push_byte(if c >= 'a' && nibble >= 8 { c - 32 } else { c })
+    }
+    out
+}

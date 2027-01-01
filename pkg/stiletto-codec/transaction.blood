@@ -1,0 +1,65 @@
+namespace stiletto.codec
+
+pub struct AccessItem { pub address: Address, pub keys: Vec<uint.U256> }
+
+/// An EIP-7702 authorization tuple, exactly as signed.
+@derive(Copy)
+pub struct Authorization {
+    pub chain_id: uint.U256
+    pub address: Address
+    pub nonce: u64
+    pub y_parity: u8
+    pub r: uint.U256
+    pub s: uint.U256
+}
+
+/// Every transaction type in one shape; fields a type lacks keep their defaults.
+pub struct Transaction {
+    /// 0 legacy, 1 access list, 2 dynamic fee, 3 blob, 4 set code.
+    pub ty: u8 = 0
+    /// `None` only for legacy transactions signed before EIP-155.
+    pub chain_id: Option<u64> = .None
+    pub nonce: u64 = 0
+    /// `gasPrice` for types 0 and 1, `maxFeePerGas` otherwise.
+    pub max_fee: uint.U256
+    /// Equals `max_fee` for types 0 and 1.
+    pub priority_fee: uint.U256
+    pub gas_limit: u64
+    /// `None` creates a contract.
+    pub to: Option<Address>
+    pub value: uint.U256
+    pub data: Vec<u8>
+    pub access_list: Vec<AccessItem>
+    pub max_blob_fee: uint.U256
+    pub blob_hashes: Vec<B256>
+    pub authorizations: Vec<Authorization>
+    pub y_parity: u8
+    pub r: uint.U256
+    pub s: uint.U256
+}
+
+@derive(Copy)
+pub struct Withdrawal { pub index: u64, pub validator: u64, pub address: Address, pub gwei: u64 }
+
+pub struct Log { pub address: Address, pub topics: Vec<B256>, pub data: Vec<u8> }
+
+pub const BLOB_GAS: u64 = 131072
+
+/// The 2048-bit bloom over every log's address and topics.
+pub fn logs_bloom(logs: Vec<Log>) -> Vec<u8> {
+    let bloom: Vec<u8> = Vec.filled(256, 0)
+    for l in logs {
+        bloom_add(mut bloom, l.address.bytes)
+        for t in l.topics { bloom_add(mut bloom, t.bytes) }
+    }
+    bloom
+}
+
+priv fn bloom_add(mut bloom: Vec<u8>, item: [u8]) {
+    let h = keccak(item)
+    for i in 0..3 {
+        let bit: u64 = (h.bytes[2 * i].to_u64() << 8 | h.bytes[2 * i + 1].to_u64()) & 2047
+        let mask: u8 = 1
+        bloom[255 - bit / 8] |= mask << (bit % 8).to_u8()
+    }
+}

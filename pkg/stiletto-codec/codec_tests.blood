@@ -1,0 +1,82 @@
+namespace stiletto.codec
+
+priv fn call(signature: str, args: Vec<str>) -> str fails { stiletto.codec.abi.Error } {
+    let f = stiletto.codec.abi.Function.parse(signature)?
+    to_hex(f.encode_call(f.parse_args(args)?)?)
+}
+
+priv fn round_trip(types: str, text: str) -> str fails { stiletto.codec.abi.Error } {
+    let t = stiletto.codec.abi.Type.parse(types)?
+    let data = stiletto.codec.abi.encode(t, stiletto.codec.abi.Value.parse(t, text)?)?
+    stiletto.codec.abi.decode(t, data)?.json()
+}
+
+test "selectors and canonical names" {
+    assert to_hex(selector("transfer(address,uint256)")) == "0xa9059cbb"
+    let f = stiletto.codec.abi.Function.parse("function exactInput((bytes path, address to, uint amount)[] calldata p) external returns (uint256)")?
+    assert f.signature() == "exactInput((bytes,address,uint256)[])"
+    assert f.outputs.name() == "(uint256)"
+}
+
+test "a static call" {
+    assert call("transfer(address,uint256)", ["0x00000000000000000000000000000000000000ff", "1e18"])?
+        == "0xa9059cbb00000000000000000000000000000000000000000000000000000000000000ff0000000000000000000000000000000000000000000000000de0b6b3a7640000"
+}
+
+test "the dynamic example of the ABI specification" {
+    // f(uint256,uint32[],bytes10,bytes) with (0x123, [0x456, 0x789], "1234567890", "Hello, world!")
+    let want = "0x8be65246"
+    want.push("0000000000000000000000000000000000000000000000000000000000000123")
+    want.push("0000000000000000000000000000000000000000000000000000000000000080")
+    want.push("3132333435363738393000000000000000000000000000000000000000000000")
+    want.push("00000000000000000000000000000000000000000000000000000000000000e0")
+    want.push("0000000000000000000000000000000000000000000000000000000000000002")
+    want.push("0000000000000000000000000000000000000000000000000000000000000456")
+    want.push("0000000000000000000000000000000000000000000000000000000000000789")
+    want.push("000000000000000000000000000000000000000000000000000000000000000d")
+    want.push("48656c6c6f2c20776f726c642100000000000000000000000000000000000000")
+    assert call("f(uint256,uint32[],bytes10,bytes)", ["0x123", "[0x456,0x789]", "0x31323334353637383930", "0x48656c6c6f2c20776f726c6421"])? == want
+}
+
+test "nested values survive a round trip" {
+    assert round_trip("(uint8,(string,bytes)[2],int16[][])", "(7,[(\"a,b\",0x01),(\"\",0x)],[[-1,2],[]])")?
+        == r#"["7",[["a,b","0x01"],["","0x"]],[["-1","2"],[]]]"#
+}
+
+test "hostile encodings are refused" {
+    let list = stiletto.codec.abi.Type.parse("(uint256[])")?
+    let data: Vec<u8> = Vec.filled(64, 0)
+    data[31] = 32
+    data[32] = 0xff
+    assert (try stiletto.codec.abi.decode(list, data)) is .Err(_)
+    // An empty tuple takes no space, so only the budget stops this length.
+    let empty = stiletto.codec.abi.Type.parse("(()[])")?
+    data[32] = 0
+    data[60] = 0xff
+    assert (try stiletto.codec.abi.decode(empty, data)) is .Err(.TooLarge)
+    let flag = stiletto.codec.abi.Type.parse("(bool)")?
+    assert (try stiletto.codec.abi.decode(flag, data[32..])) is .Err(.DirtyWord)
+    assert (try stiletto.codec.abi.Type.parse("uint257")) is .Err(_)
+    assert (try stiletto.codec.abi.Type.parse("uint08")) is .Err(_)
+}
+
+test "integer ranges" {
+    assert round_trip("(int8)", "(-128)")? == r#"["-128"]"#
+    assert (try round_trip("(int8)", "(-129)")) is .Err(.BadValue)
+    assert (try round_trip("(int8)", "(128)")) is .Err(.BadValue)
+    assert (try round_trip("(uint8)", "(256)")) is .Err(.BadValue)
+}
+
+test "amounts" {
+    assert "${parse_amount("1.5ether")?}" == "1500000000000000000"
+    assert "${parse_amount("30 gwei")?}" == "30000000000"
+    assert to_decimal(parse_amount("1.5ether")?, 18) == "1.5"
+    assert to_decimal(uint.U256.from_u64(5), 18) == "0.000000000000000005"
+    assert to_decimal(uint.U256.ZERO, 18) == "0"
+    assert (parse_amount("1.5wei") ?? uint.U256.ONE) == uint.U256.ONE
+}
+
+test "EIP-55 and EIP-191" {
+    assert address_from_hex("0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed")?.checksum() == "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
+    assert personal_hash("hello world").hex() == "0xd9eba16ed0ecae432b71fe008c98cc872bb4cc214d3220a36f365326cf807d68"
+}

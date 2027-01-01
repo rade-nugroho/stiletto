@@ -1,0 +1,58 @@
+namespace stiletto.crypto
+
+/// Row w holds d 2^(8 w) G for d from 1 to 128. The last row goes on where row 15 ends, for a top digit
+/// of up to 163. The compiler works all of it out.
+priv const G_WINDOWS: [[TablePoint; 128]; 17] = [W0, W1, W2, W3, W4, W5, W6, W7, W8, W9, W10, W11, W12, W13, W14, W15, W16]
+
+priv const W0: [TablePoint; 128] = steps_from(TablePoint { x: SecpFe { v: SECP_GX }, y: SecpFe { v: SECP_GY } }, TablePoint { x: SecpFe { v: SECP_GX }, y: SecpFe { v: SECP_GY } })
+priv const W1: [TablePoint; 128] = window_after(W0)
+priv const W2: [TablePoint; 128] = window_after(W1)
+priv const W3: [TablePoint; 128] = window_after(W2)
+priv const W4: [TablePoint; 128] = window_after(W3)
+priv const W5: [TablePoint; 128] = window_after(W4)
+priv const W6: [TablePoint; 128] = window_after(W5)
+priv const W7: [TablePoint; 128] = window_after(W6)
+priv const W8: [TablePoint; 128] = window_after(W7)
+priv const W9: [TablePoint; 128] = window_after(W8)
+priv const W10: [TablePoint; 128] = window_after(W9)
+priv const W11: [TablePoint; 128] = window_after(W10)
+priv const W12: [TablePoint; 128] = window_after(W11)
+priv const W13: [TablePoint; 128] = window_after(W12)
+priv const W14: [TablePoint; 128] = window_after(W13)
+priv const W15: [TablePoint; 128] = window_after(W14)
+priv const W16: [TablePoint; 128] = steps_from(affine_sum(W15[127], W15[0]), W15[0])
+
+priv fn affine_sum(t: TablePoint, u: TablePoint) -> TablePoint {
+    let a = Point<SecpFe> { x: t.x, y: t.y, z: Field.one() }.add_affine(u.x, u.y, Field.zero()).to_affine()
+    TablePoint { x: a.x, y: a.y }
+}
+
+/// The row for digits that weigh 256 times as much.
+priv fn window_after(w: [TablePoint; 128]) -> [TablePoint; 128] {
+    let base = affine_sum(w[127], w[127])
+    steps_from(base, base)
+}
+
+/// `first`, `first + step`, `first + 2 step` and so on, with z = 1.
+priv fn steps_from(first: TablePoint, step: TablePoint) -> [TablePoint; 128] {
+    let out: [TablePoint; 128] = [first; 128]
+    let zs: [SecpFe; 128] = [Field.one(); 128]
+    // The product of every z before the i-th: one inversion then serves them all.
+    let before: [SecpFe; 128] = [Field.one(); 128]
+    let p = Point<SecpFe> { x: first.x, y: first.y, z: Field.one() }
+    for i in 1..128 {
+        before[i] = Field.mul(before[i - 1], p.z)
+        p = p.add_affine(step.x, step.y, Field.zero())
+        out[i] = TablePoint { x: p.x, y: p.y }
+        zs[i] = p.z
+    }
+    let left = Field.inv(Field.mul(before[127], p.z))
+    for k in 0..127 {
+        let i = 127 - k
+        let zi = Field.mul(left, before[i])
+        let zz = sqr(zi)
+        out[i] = TablePoint { x: Field.mul(out[i].x, zz), y: Field.mul(out[i].y, Field.mul(zz, zi)) }
+        left = Field.mul(left, zs[i])
+    }
+    out
+}
