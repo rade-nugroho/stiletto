@@ -35,7 +35,7 @@ priv fn function_line(f: stiletto.bytecode.Traits) -> str {
     if f.delegates { does.push("delegatecalls") }
     if f.destroys { does.push("selfdestructs") }
     let what = if does.is_empty() { "view" } else { std.text.join(does, ", ") }
-    "${stiletto.bytecode.selector_hex(f.selector)}  pc ${f.pc}  $what${if !f.is_view() && f.guarded { "  (caller checked)" } else { "" }}"
+    "${stiletto.bytecode.selector_hex(f.selector)}  pc ${f.pc}  $what${if !f.is_view() && f.guarded { "  (caller checked)" } else { "" }}${if f.calls && f.locked { "  (calls under a lock)" } else { "" }}"
 }
 
 priv fn finding_line(f: stiletto.bytecode.Finding) -> str {

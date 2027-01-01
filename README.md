@@ -98,7 +98,9 @@ python3 tests/e2e/hostile.py    # nodes that reorganise, limit and lie
 - Amsterdam's rules apply to every block that carries an access list, whatever its chain. Other blocks of chains besides mainnet, Sepolia, Holesky and Hoodi run under Osaka's. `--fork NAME` overrides this, and tries a contract under rules its chain does not have yet.
 - The local node answers programs on this computer, not web pages: requests with a web `Origin`, or a `Host` other than 127.0.0.1 or localhost, get 403. One call may use 200 million gas at most.
 - The local node keeps state for its newest block only, takes no state overrides, and signs nothing: its accounts can send, but sign permits with a wallet in your script.
-- The scanner does not recognise reentrancy locks. It says so when it could not follow all of a contract, as with the jump tables that recent Vyper versions make.
+- The scanner recognises a reentrancy lock only when a path tests a fixed slot, reverts if it is taken, and takes it, all before the call: the guards of OpenZeppelin, Solmate and Solady, transient ones included, and flags packed with other variables. Locks whose slot is worked out with Keccak while running, locks under a `delegatecall`, and many in code compiled via IR without the optimizer still give `write-after-call`. So does a write to an array between taking the lock and the call.
+- A lock silences `write-after-call` for the path that takes it and says nothing of other functions, which can be entered during the call if they do not test the same lock, or of contracts that read a half-done state.
+- The scanner says so when it could not follow all of a contract, as with the jump tables that recent Vyper versions make.
 
 ## Credits
 

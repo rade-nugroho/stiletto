@@ -27,7 +27,8 @@ Add `--json` to `scan`, `trace`, `call` and `fuzz` for compact JSON.
 ## Audit in this order
 
 1. `scan` the target. If it is a proxy, read the implementation's address and scan that too: `stiletto call PROXY 'implementation()(address)'`, or for EIP-1967 the slot `0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc`.
-2. Treat each finding as a lead. Confirm it with `call --trace` from an ordinary account before reporting it. Scan reads bytecode only: it cannot see locks, and a check it does not recognise looks like no check. `partial` means it could not follow all of the code, so "no findings" says nothing then.
+2. Treat each finding as a lead. Confirm it with `call --trace` from an ordinary account before reporting it. Scan reads bytecode only: a check or a reentrancy lock it does not recognise looks like none. `partial` means it could not follow all of the code, so "no findings" says nothing then.
+   `locked` (in text, `calls under a lock`) means that every CALL found in the function is made under a lock it took, so it has no `write-after-call`. It does not mean safe from reentrancy: look for functions that write or read the same state without testing that lock, for anything else that opens it, and for other contracts that read this one during the call.
    A caller without the ether a call sends is given it, and the output says so: such a call proves nothing about what that caller can afford.
 3. `fuzz` it. With sources, write properties first (below): without them only failed assertions, callers gaining ether and reachable selfdestruct are found.
 4. Reproduce a failure on a fork with the printed steps, and give those steps in the report.

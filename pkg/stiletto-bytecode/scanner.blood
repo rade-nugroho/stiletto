@@ -33,6 +33,9 @@ pub struct Traits {
     pub destroys: bool
     /// Every use of these that was found comes after a test of the caller.
     pub guarded: bool
+    /// Every CALL found is made while holding a reentrancy lock taken on the way. That stops a second entry by the same
+    /// path only: functions without the lock can still be entered during the call, and read what is half done.
+    pub locked: bool
 }
 
 pub struct Report {
@@ -82,7 +85,8 @@ impl Visitor for Scan {
             }
             0xf4 | 0xf2 => {
                 v.traits.delegates = true
-                let target = peek(p, 1)
+                v.traits.locked = false
+                let target = plain(peek(p, 1))
                 if target is .Input {
                     add(mut v, "controlled-delegatecall", if p.guarded { .Medium } else { .High }, p.pc, "${op_name(op)} to an address taken from the call data")
                 } else if target is .Stored {
@@ -91,6 +95,7 @@ impl Visitor for Scan {
             }
             0xf1 => {
                 v.traits.calls = true
+                if !locked(p) { v.traits.locked = false }
                 if peek(p, 1) is .Input && !p.guarded {
                     add(mut v, "controlled-call", .Medium, p.pc, "CALL to an address taken from the call data, without a test of the caller")
                 }
@@ -98,7 +103,7 @@ impl Visitor for Scan {
             0x55 => {
                 v.traits.writes = true
                 if peek(p, 0) is .Input && !p.guarded { add(mut v, "controlled-storage-slot", .High, p.pc, "SSTORE to a slot taken straight from the call data") }
-                if p.called { add(mut v, "write-after-call", .Medium, p.pc, "SSTORE after an external call: reentrancy, unless a lock is held") }
+                if p.called { add(mut v, "write-after-call", .Medium, p.pc, "SSTORE after an external call, and no lock recognised: reentrancy?") }
             }
             // A new contract is a change, and raises the nonce.
             0x5d | 0xf0 | 0xf5 => v.traits.writes = true
@@ -175,7 +180,7 @@ pub fn scan(code: [u8]) -> Report {
 }
 
 priv fn fresh(selector: u32, pc: u64) -> Traits {
-    Traits { selector, pc, writes: false, calls: false, delegates: false, destroys: false, guarded: true }
+    Traits { selector, pc, writes: false, calls: false, delegates: false, destroys: false, guarded: true, locked: true }
 }
 
 /// Shared helpers are reached through many functions; the first is named.
@@ -201,6 +206,7 @@ pub fn Report.write(r: Report, mut w: std.json.Writer) {
         w.field_u64("pc", f.pc)
         w.field_bool("view", f.is_view())
         if !f.is_view() { w.field_bool("guarded", f.guarded) }
+        if f.calls { w.field_bool("locked", f.locked) }
         w.end_object()
     }
     w.end_array()

@@ -30,6 +30,16 @@ priv enum Abs {
     Success(u32)
     /// From a block value a proposer can influence.
     Chance
+    /// The contract's own address.
+    This
+    /// The slot of a mapping's entry, or one counted from it: never that of a lock.
+    Hash
+    /// A constant forgotten, except that it is not the slot of a lock of this path.
+    Apart
+    Word(Field)
+    Check(Check)
+    /// A word that has `value` in bits `lo` to `hi`, and anything in the others.
+    Part { lo: u8, hi: u8, value: u8 }
 }
 
 /// One path in progress.
@@ -38,10 +48,13 @@ priv struct Path {
     stack: Vec<Abs>
     /// An earlier jump let only particular callers come this way.
     guarded: bool
-    /// An earlier CALL could have handed control to someone else.
+    /// An earlier CALL, made without a lock, could have handed control to someone else.
     called: bool
     /// The caller was written to memory and may be in the next hash.
     caller_in_memory: bool
+    /// A slot that could be a lock's was written, so what is read from now on may not be what was there at first.
+    stored: bool
+    locks: Vec<Lock>
 }
 
 /// What the walk met; `visit` sees each opcode with its operands, top first.
@@ -114,11 +127,21 @@ priv fn binary(op: u8, a: Abs, b: Abs) -> Abs {
             0x16 => .Const(m.bit_and(n))
             0x17 => .Const(m.bit_or(n))
             0x18 => .Const(m.bit_xor(n))
+            0x04 => .Const(m.div(n) ?? uint.U256.ZERO)
+            // The powers that shift by whole bytes, which is how older code without the optimizer reaches packed fields.
+            0x0a => if m == uint.U256.from_u64(256) { .Const(uint.U256.ONE.shl(8 * std.num.min(n.to_u64_saturating(), 32))) } else { .Unknown }
             0x1b => .Const(n.shl(std.num.min(m.to_u64_saturating(), 256)))
             0x1c => .Const(n.shr(std.num.min(m.to_u64_saturating(), 256)))
             _ => .Unknown
         }
     }
+    if lock_binary(op, a, b) is .Some(v) { return v }
+    plain_binary(op, plain(a), plain(b))
+}
+
+priv fn plain_binary(op: u8, a: Abs, b: Abs) -> Abs {
+    let x = constant(a)
+    let y = constant(b)
     let word = uint.U256.from_u64(224)
     if op == 0x1c && b is .Head && x is .Some(m) && m == word { return .Selector }
     if op == 0x04 && a is .Head && y is .Some(n) && n == uint.U256.ONE.shl(224) { return .Selector }
@@ -157,6 +180,13 @@ priv fn restricts(x: Abs) -> bool {
     }
 }
 
+priv fn push_constant(mut p: Path, code: [u8], n: u64) {
+    let end = std.num.min(p.pc + 1 + n, code.len())
+    let arg: [u8] = code[p.pc + 1..end]
+    p.stack.push(.Const((uint.U256.from_be_slice(arg) ?? uint.U256.ZERO).shl(8 * (n - arg.len()))))
+    p.pc += 1 + n
+}
+
 /// Applies `op` to the stack; jumps and pushes are handled by `walk`.
 priv fn apply(mut p: Path, op: u8) {
     if op >= 0x80 && op < 0x90 {
@@ -177,18 +207,21 @@ priv fn apply(mut p: Path, op: u8) {
             .Selector => .Match { selector: 0, equal: true }
             .CallerTest(equal) => .CallerTest { equal: !equal }
             .Caller | .Origin => .Unknown
-            x => x
+            x => if as_check(x) is .Some(c) { .Check(inverse(c)) } else { plain(x) }
         }
+        0x19 => if peek(p, 0) is .Const(c) { .Const(c.bit_not()) } else { .Unknown }
         0x20 => {
             let made = p.caller_in_memory
             p.caller_in_memory = false
-            if made { .CallerKey } else { .Unknown }
+            // Two words, as for a mapping. What is made of one may be a lock's own slot, worked out on the way.
+            if made { .CallerKey } else if peek(p, 1) == .Const(uint.U256.from_u64(64)) { .Hash } else { .Unknown }
         }
+        0x30 => .This
         0x32 => .Origin
         0x33 => .Caller
         0x35 => if peek(p, 0) == .Const(uint.U256.ZERO) { .Head } else { .Input }
         0x40 | 0x44 => .Chance
-        0x54 | 0x5c => if peek(p, 0) is .CallerKey { .CallerEntry } else { .Stored }
+        0x54 | 0x5c => load(p, op == 0x5c, peek(p, 0))
         0x5f => .Const(uint.U256.ZERO)
         0x58 => .Const(uint.U256.from_u64(p.pc))
         0xf1 | 0xf2 | 0xf4 | 0xfa => .Success(p.pc.to_u32())
@@ -198,9 +231,13 @@ priv fn apply(mut p: Path, op: u8) {
     // 2300 gas, the stipend of `transfer` and `send`, is too little to call back.
     if op == 0xf1 || op == 0xf2 {
         let stipend = peek(p, 0) is .Const(g) && g.lt(uint.U256.from_u64(2301))
-        if !stipend { p.called = true }
+        // Code run in this contract's place can open its locks.
+        if !stipend && (op == 0xf2 || !locked(p)) { p.called = true }
     }
     if op == 0xf4 { p.called = true }
+    if op == 0x55 || op == 0x5d { store(mut p, op == 0x5d, peek(p, 0), peek(p, 1)) }
+    // Too late for locks.
+    if p.called { p.locks.clear() }
     let (pops, pushes) = effect(op)
     if pushes == 1 { replace(mut p, pops, v) } else { p.stack.truncate(p.stack.len() - std.num.min(pops, p.stack.len())) }
 }
@@ -227,16 +264,22 @@ priv fn deep_stack(mut p: Path, op: u8, operand: u8) -> bool {
 
 /// Everything a path's future depends on. Hashed with Keccak, so that hostile code cannot make two states pass for one.
 priv fn state_of(p: Path) -> stiletto.codec.B256 {
-    let b: Vec<u8> = []
+    let b: Vec<u8> = Vec.with_capacity(64 + 4 * p.stack.len())
     b.push_u64_be(p.pc)
-    b.push((if p.guarded { 1 } else { 0 }) | (if p.called { 2 } else { 0 }) | (if p.caller_in_memory { 4 } else { 0 }))
-    for x in p.stack {
-        match x {
+    b.push((if p.guarded { 1 } else { 0 }) | (if p.called { 2 } else { 0 }) | (if p.caller_in_memory { 4 } else { 0 }) | (if p.stored { 8 } else { 0 }))
+    b.push(p.locks.len().to_u8())
+    for l in p.locks { push_lock(mut b, l) }
+    for i in 0..p.stack.len() {
+        match p.stack[i] {
             .Unknown => b.push(0)
             .Const(c) => {
-                let n = c.byte_len()
-                b.push(100 + n.to_u8())
-                b.push_bytes(c.to_be_bytes()[32 - n..])
+                let low = c.to_u64_saturating()
+                // Most are places to return to, and most of a scan's time goes here.
+                if low < 65536 { b.push_bytes([100, (low >> 8).to_u8(), (low & 255).to_u8()]) } else {
+                    let n = c.byte_len()
+                    b.push(100 + n.to_u8())
+                    b.push_bytes(c.to_be_bytes()[32 - n..])
+                }
             }
             .Head => b.push(1)
             .Selector => b.push(2)
@@ -257,6 +300,18 @@ priv fn state_of(p: Path) -> stiletto.codec.B256 {
                 b.push_u32_be(at)
             }
             .Chance => b.push(15)
+            .This => b.push(16)
+            .Hash => b.push(17)
+            .Apart => b.push(18)
+            .Word(f) => {
+                b.push_bytes([19, f.lo, f.hi, f.shift])
+                push_slot(mut b, f.slot, f.transient)
+            }
+            .Check(c) => {
+                b.push(20)
+                push_check(mut b, c)
+            }
+            .Part { lo, hi, value } => b.push_bytes([21, lo, hi, value])
         }
     }
     stiletto.codec.keccak(b)
@@ -267,9 +322,24 @@ priv fn is_target(x: uint.U256, targets: Vec<bool>) -> bool {
     at < targets.len() && targets[at]
 }
 
-/// Forgets constants that cannot be return addresses.
+/// Forgets constants that cannot be return addresses, and what was known of stored words.
 priv fn widen(mut p: Path, targets: Vec<bool>) {
-    for i in 0..p.stack.len() { if p.stack[i] is .Const(c) && !is_target(c, targets) { p.stack[i] = .Unknown } }
+    let closed = locked(p)
+    for i in 0..p.stack.len() {
+        match p.stack[i] {
+            .Const(c) => if !is_target(c, targets) { p.stack[i] = if closed { beside(p, c) } else { .Unknown } }
+            .Hash | .Apart => if !closed { p.stack[i] = .Unknown }
+            .This => p.stack[i] = .Unknown
+            .Word(_) | .Check(_) | .Part { .. } => p.stack[i] = .Stored
+            _ => {}
+        }
+    }
+}
+
+/// Without this, a write to a variable whose slot was forgotten might have been one to the lock.
+priv fn beside(p: Path, c: uint.U256) -> Abs {
+    for l in p.locks { if l.check.slot == c { return .Const(c) } }
+    .Apart
 }
 
 /// Follows every path from `first` until each comes back to a state already followed. False when it had to stop before
@@ -297,10 +367,7 @@ priv fn walk<V: Visitor>(code: [u8], targets: Vec<bool>, move first: Path, mut v
             Visitor.visit(mut v, p, op)
             let n = push_size(op)
             if n > 0 {
-                let end = std.num.min(p.pc + 1 + n, code.len())
-                let arg: [u8] = code[p.pc + 1..end]
-                p.stack.push(.Const((uint.U256.from_be_slice(arg) ?? uint.U256.ZERO).shl(8 * (n - arg.len()))))
-                p.pc += 1 + n
+                push_constant(mut p, code, n)
                 continue
             }
             if op == 0x56 || op == 0x57 {
@@ -331,6 +398,11 @@ priv fn walk<V: Visitor>(code: [u8], targets: Vec<bool>, move first: Path, mut v
                 taken.pc = target
                 // Only the side where the caller is the right one is closed to others.
                 if condition is .CallerTest(equal) { if equal { taken.guarded = true } else { p.guarded = true } }
+                if as_check(condition) is .Some(c) && valid && may_lock(p) {
+                    p.pc += 1
+                    note_check(code, targets, c, mut taken, mut p, mut left)
+                    p.pc -= 1
+                }
                 let always = known is .Some(c) && !c.is_zero()
                 if valid && !never { if open.len() < MAX_OPEN { open.push(taken) } else { whole = false } }
                 if always { break }
