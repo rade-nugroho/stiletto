@@ -1,0 +1,145 @@
+namespace stiletto.bytecode
+
+// What an auditor should ask, and what in the code makes a question worth asking. Drawn from a bank of audit questions
+// behind real incidents and bounty reports; the codes are that bank's. In `Sends` and `Offers`, signatures are separated
+// by spaces, and one is enough.
+
+priv enum Sign {
+    /// The function prepares a call to one of these.
+    Sends(str)
+    /// The contract has one of these functions.
+    Offers(str)
+    /// The function does this; see `Deeds`.
+    Does(str)
+    /// The contract looks like this kind. Nothing in its code was found for the question itself.
+    Kind(str)
+}
+
+priv struct Question { code: str, sign: Sign, text: str }
+
+priv const QUESTIONS: [Question; 91] = [
+    Question { code: "AC-01", sign: .Does("open"), text: "Anyone may call these, and they change something. Does a sibling (batch, for another user, with permit) have a check that these lack?" }
+    Question { code: "AC-02", sign: .Sends("transferFrom(address,address,uint256) safeTransferFrom(address,address,uint256)"), text: "Can the address tokens are taken from be someone who only approved this contract, and is not the caller?" }
+    Question { code: "AC-03", sign: .Offers("grantRole(bytes32,address)"), text: "Who administers each role? Can a role grant itself or a higher one, and is the default admin set?" }
+    Question { code: "AC-04", sign: .Does("origin"), text: "Does tx.origin decide who may act? A contract the victim calls can then act for them." }
+    Question { code: "AC-04", sign: .Offers("multicall(bytes[]) isTrustedForwarder(address)"), text: "Can the sender be made up through a forwarder, or through multicall together with appended call data?" }
+    Question { code: "AC-05", sign: .Offers("uniswapV3SwapCallback(int256,int256,bytes) pancakeV3SwapCallback(int256,int256,bytes) uniswapV2Call(address,uint256,uint256,bytes) onFlashLoan(address,address,uint256,uint256,bytes) executeOperation(address,uint256,uint256,address,bytes) unlockCallback(bytes) receiveFlashLoan(address[],uint256[],uint256[],bytes)"), text: "Does the callback check that its caller is the pool or lender, and that this contract asked for it just now?" }
+    Question { code: "DS-03", sign: .Does("ether"), text: "Ether may go out here. Can a receiver that reverts, or burns all gas, block anyone else's way out?" }
+    Question { code: "DS-04", sign: .Does("selfbalance"), text: "The contract's own ether balance is read. Does anything break when someone forces ether in?" }
+    Question { code: "DS-05", sign: .Offers("initialize() initialize(address) initialize(address,address) initialize(bytes) init() setVault(address)"), text: "Can someone else set this first, or once more? What is lost if it is set wrong?" }
+    Question { code: "IN-01", sign: .Does("call-input"), text: "What keeps the address called from being a token that users approved to this contract?" }
+    Question { code: "IN-01", sign: .Does("delegate-input"), text: "Foreign code runs with this contract's storage and funds. What limits its address?" }
+    Question { code: "IN-04", sign: .Sends("permit(address,address,uint256,uint256,uint8,bytes32,bytes32)"), text: "What if the token has no permit but a fallback, as WETH has, or someone used the permit first?" }
+    Question { code: "IN-09", sign: .Does("create2"), text: "Can the code at this address be predicted, or replaced after it was approved?" }
+    Question { code: "IN-10", sign: .Offers("multicall(bytes[]) batch(bytes[],bool)"), text: "Is msg.value counted once for each call in the batch?" }
+    Question { code: "IN-12", sign: .Does("number"), text: "Is the block number used as a clock? It runs differently on rollups." }
+    Question { code: "OR-01", sign: .Sends("getReserves() slot0() getSpotPrice(address,address) get_dy(int128,int128,uint256) getAmountsOut(uint256,address[])"), text: "Is a pool's present state used as a price? A flash loan moves it within one transaction." }
+    Question { code: "OR-02", sign: .Sends("observe(uint32[]) consult(address,uint32)"), text: "How long is the averaging window, and what does moving that pool for so long cost?" }
+    Question { code: "OR-03", sign: .Sends("latestRoundData() latestAnswer() getRoundData(uint80)"), text: "Are a stale time, an answer of zero or less, the feed's own limits and, on a rollup, a stopped sequencer refused?" }
+    Question { code: "OR-05", sign: .Sends("convertToAssets(uint256) pricePerShare() getPricePerFullShare() getRate() exchangeRateStored() exchangeRateCurrent() get_virtual_price() stEthPerToken()"), text: "Is this rate used as a price? Can a donation raise it, or a call in the middle of an exit read it half updated?" }
+    Question { code: "RE-01", sign: .Does("write-after-call"), text: "Storage is written after an outside call. What can the callee do here, or in another function that reads the same storage, before that?" }
+    Question { code: "RE-05", sign: .Does("call-input"), text: "A contract the caller chose runs here. Is everything final before it does, and can it burn the gas that someone else pays for?" }
+    Question { code: "SG-01", sign: .Does("ecrecover"), text: "Can the signature be used twice, on another chain, on another contract or for another function? Is every field that steers funds signed?" }
+    Question { code: "SG-02", sign: .Does("ecrecover"), text: "Is the zero address, which a bad signature gives, refused? Can the expected signer be zero?" }
+    Question { code: "SG-01", sign: .Sends("isValidSignature(bytes32,bytes)"), text: "A contract decides whether a signature is good. Is the hash bound to this contract, chain and nonce?" }
+    Question { code: "TK-01", sign: .Sends("transferFrom(address,address,uint256)"), text: "Is the credit the amount asked for, or what arrived? Tokens that take a fee deliver less." }
+    Question { code: "TK-02", sign: .Sends("balanceOf(address)"), text: "Is a balance trusted that anyone can raise by sending tokens, or that the token itself changes?" }
+    Question { code: "TK-03", sign: .Sends("safeTransferFrom(address,address,uint256) safeTransferFrom(address,address,uint256,bytes) safeTransferFrom(address,address,uint256,uint256,bytes) onERC721Received(address,address,uint256,bytes) onERC1155Received(address,address,uint256,uint256,bytes)"), text: "The receiver runs code during this transfer. What is not final yet?" }
+    Question { code: "TK-04", sign: .Sends("transfer(address,uint256) approve(address,uint256)"), text: "Are tokens handled that return nothing, return false, block addresses or refuse a second approval?" }
+    Question { code: "TK-05", sign: .Sends("decimals()"), text: "Do all paths scale by the same decimals, and what happens with 0, 2 or 24?" }
+    Question { code: "RT-02", sign: .Sends("swapExactTokensForTokens(uint256,uint256,address[],address,uint256) swapExactTokensForETH(uint256,uint256,address[],address,uint256) exactInputSingle((address,address,uint24,address,uint256,uint256,uint256,uint160)) exactInputSingle((address,address,uint24,address,uint256,uint256,uint160)) exactInput((bytes,address,uint256,uint256,uint256)) exchange(int128,int128,uint256,uint256)"), text: "Who sets the least amount out and the deadline, and is the final result checked against them? Zero or block.timestamp is no limit." }
+    Question { code: "RW-06", sign: .Offers("claim(address,address) getReward(address) claimFor(address) claimRewards(address,address)"), text: "Claiming for someone else: who receives it?" }
+    Question { code: "SM-05", sign: .Offers("emergencyWithdraw() emergencyWithdraw(uint256) rescue(address,uint256) sweep(address) sweepToken(address) recoverERC20(address,uint256) skim(address)"), text: "Does this way out skip a check that the normal one makes? Can it take what belongs to users?" }
+    Question { code: "VL-04", sign: .Offers("harvest() report() rebalance() compound()"), text: "Is a gain booked at once, so that a deposit just before it and a withdrawal just after take part of it?" }
+    Question { code: "VL-06", sign: .Offers("migrate(address) setStrategy(address) upgradeStrategy(address)"), text: "Can funds move to an address chosen without a delay?" }
+    Question { code: "PX-05", sign: .Offers("upgradeTo(address) upgradeToAndCall(address,bytes)"), text: "Who may upgrade, and does the implementation itself refuse to be initialised and upgraded?" }
+
+    Question { code: "VL-01", sign: .Kind("vault"), text: "First depositor: can one wei of shares and a donation round the next deposit to nothing?" }
+    Question { code: "VL-02", sign: .Kind("vault"), text: "Is the total counted from a balance that can be donated to, or from a strategy's value that can be moved within a block?" }
+    Question { code: "MA-01", sign: .Kind("vault"), text: "Which way does each conversion between assets and shares round? It must always favour the vault." }
+    Question { code: "VL-03", sign: .Kind("vault"), text: "Do the preview functions agree with what deposit, mint, withdraw and redeem really do, fees included?" }
+    Question { code: "VL-05", sign: .Kind("vault"), text: "When the strategy loses, is the loss shared, or left to whoever withdraws last?" }
+    Question { code: "SM-06", sign: .Kind("vault"), text: "When shares are transferred, do locks and reward records move with them?" }
+
+    Question { code: "LN-01", sign: .Kind("lending"), text: "Does every function that lowers collateral or raises debt (transfer, donate, redeem, exit a market) check health after the change?" }
+    Question { code: "LN-02", sign: .Kind("lending"), text: "Can an empty market's exchange rate be raised with a donation before anyone else supplies?" }
+    Question { code: "LN-03", sign: .Kind("lending"), text: "Is interest accrued before anything that reads debt, a rate or an exchange rate?" }
+    Question { code: "LN-05", sign: .Kind("lending"), text: "Can a liquidator take more than the debt and a fair bonus, or repeat until the position is worse?" }
+    Question { code: "LQ-02", sign: .Kind("lending"), text: "Can a healthy position be made to look unhealthy for a moment?" }
+    Question { code: "LQ-04", sign: .Kind("lending"), text: "Can a position too small to be worth liquidating be left behind, or liquidation be blocked by its owner?" }
+    Question { code: "SB-05", sign: .Kind("lending"), text: "Do many small borrows and repayments make debt and debt shares drift apart?" }
+
+    Question { code: "AM-01", sign: .Kind("dex"), text: "Is the invariant checked after the swap, with fees, with one scale on both sides and rounding against the trader?" }
+    Question { code: "AM-02", sign: .Kind("dex"), text: "Is liquidity counted exactly once when the price stops on a tick, or turns back there?" }
+    Question { code: "AM-03", sign: .Kind("dex"), text: "Can adding or removing liquidity on one side take value from others?" }
+    Question { code: "AM-06", sign: .Kind("dex"), text: "Are a position's fees settled before its liquidity changes?" }
+    Question { code: "AM-07", sign: .Kind("dex"), text: "Can rounding on each hop or each tiny swap of a batch add up to a profit?" }
+    Question { code: "AC-06", sign: .Kind("dex"), text: "Anyone can make a pool or market: who trusts it afterwards?" }
+    Question { code: "AM-05", sign: .Kind("hook"), text: "Does each hook check that its caller is the pool manager and that the pool is one it serves?" }
+
+    Question { code: "BR-01", sign: .Kind("bridge"), text: "Does every incoming message have its source chain, its sender and its use before checked?" }
+    Question { code: "BR-02", sign: .Kind("bridge"), text: "Can a zero root, a threshold of zero or an empty validator set pass the check?" }
+    Question { code: "BR-04", sign: .Kind("bridge"), text: "Can a message call the bridge's own privileged contracts?" }
+    Question { code: "BR-05", sign: .Kind("bridge"), text: "Is the amount released the amount that provably arrived? Can a false token or address zero count as a deposit?" }
+    Question { code: "BR-06", sign: .Kind("bridge"), text: "Does the quorum count distinct, current signers, also when the set changes meanwhile?" }
+    Question { code: "BR-07", sign: .Kind("bridge"), text: "Can a deposit be both refunded and paid out?" }
+    Question { code: "BR-08", sign: .Kind("bridge"), text: "Are decimals converted the same way on both sides?" }
+
+    Question { code: "GV-01", sign: .Kind("governance"), text: "Do votes come from a past snapshot, so that borrowed tokens count for nothing?" }
+    Question { code: "GV-02", sign: .Kind("governance"), text: "Can the code a proposal runs change after the vote?" }
+    Question { code: "GV-03", sign: .Kind("governance"), text: "Can voting power count twice, through a transfer, a merge, a split or a second vote?" }
+    Question { code: "GV-04", sign: .Kind("governance"), text: "Which role can act without the delay, and can it move funds?" }
+    Question { code: "GV-05", sign: .Kind("governance"), text: "Does the quorum follow a supply that can be changed after the vote began?" }
+
+    Question { code: "AA-03", sign: .Kind("wallet"), text: "Can one owner be listed or counted twice, or the threshold be zero or more than there are owners?" }
+    Question { code: "AA-04", sign: .Kind("wallet"), text: "Can a module or guard delegatecall anywhere, or switch the guard off?" }
+    Question { code: "AA-01", sign: .Kind("wallet"), text: "Is the whole operation signed, with nonce, chain and entry point?" }
+    Question { code: "AA-06", sign: .Kind("wallet"), text: "Are the limits of a session key applied to each call of a batch?" }
+
+    Question { code: "RW-01", sign: .Kind("staking"), text: "Is the reward index updated before every change of a balance, for both sides of a transfer?" }
+    Question { code: "RW-02", sign: .Kind("staking"), text: "Can an account whose index is still zero claim from the beginning of time?" }
+    Question { code: "RW-05", sign: .Kind("staking"), text: "If the reward is the token staked, are rewards counted as stake?" }
+    Question { code: "RW-07", sign: .Kind("staking"), text: "When a rate or fee changes, is everything up to then settled at the old one?" }
+    Question { code: "SK-02", sign: .Kind("staking"), text: "Is an exit's rate fixed when it is asked for or when it is paid, and what does a loss in between do?" }
+    Question { code: "SK-03", sign: .Kind("staking"), text: "Does a loss reach those who are already leaving? Is stake subtracted twice when both sides leave?" }
+
+    Question { code: "NF-01", sign: .Kind("nft"), text: "What does a quantity of zero buy?" }
+    Question { code: "NF-03", sign: .Kind("nft"), text: "Can an order be filled twice, for another token or after it was cancelled?" }
+    Question { code: "DT-01", sign: .Kind("airdrop"), text: "Can a leaf be mistaken for an inner node, and is a claim marked for both index and account?" }
+    Question { code: "DT-04", sign: .Kind("airdrop"), text: "Can someone take a refund and the tokens as well?" }
+    Question { code: "DT-03", sign: .Kind("airdrop"), text: "Can tokens leave before the cliff through a transfer, a merge or a change of beneficiary?" }
+
+    Question { code: "AC-01", sign: .Kind("rwa"), text: "Do both twins (buy and sell, mint and redeem, transfer and transferFrom, user and agent) check compliance, pause and limits?" }
+    Question { code: "IN-06", sign: .Kind("rwa"), text: "Are signed quotes used once, with every field signed and an end to their life?" }
+    Question { code: "MA-04", sign: .Kind("rwa"), text: "Is the price stale or fixed, and are 6 and 18 decimals converted the same way everywhere?" }
+
+    Question { code: "PX-01", sign: .Kind("upgradeable"), text: "Can anyone initialise the implementation itself, and then upgrade or destroy it?" }
+    Question { code: "PX-02", sign: .Kind("upgradeable"), text: "After an upgrade, did every new initialiser run? Is a new threshold, oracle or limit still zero?" }
+    Question { code: "PX-03", sign: .Kind("upgradeable"), text: "Does the new layout keep every old variable in its place?" }
+
+    Question { code: "SM-02", sign: .Kind(""), text: "Is everything that is locked (funds, nonces, slots) freed on every way out: success, failure, cancel, refund, expiry?" }
+    Question { code: "SM-04", sign: .Kind(""), text: "Can a batch hold the same id twice, and is it checked inside the loop?" }
+    Question { code: "DS-02", sign: .Kind(""), text: "Is there a list others can lengthen, which someone must walk through to leave?" }
+]
+
+/// What makes a contract look like a kind: two of these functions.
+priv const KINDS: [(str, str); 12] = [
+    ("vault", "asset() totalAssets() convertToShares(uint256) convertToAssets(uint256) deposit(uint256,address) mint(uint256,address) withdraw(uint256,address,address) redeem(uint256,address,address)")
+    ("lending", "accrueInterest() borrow(uint256) repayBorrow(uint256) liquidateBorrow(address,uint256,address) getAccountLiquidity(address) enterMarkets(address[]) borrowIndex() borrow(address,uint256,uint256,uint16,address) repay(address,uint256,uint256,address) liquidationCall(address,address,address,uint256,bool) getUserAccountData(address) borrowBalanceCurrent(address) totalBorrows()")
+    ("dex", "getReserves() token0() token1() swap(uint256,uint256,address,bytes) swap(address,bool,int256,uint160,bytes) slot0() skim(address) sync() get_dy(int128,int128,uint256) exchange(int128,int128,uint256,uint256) get_virtual_price() createPair(address,address) createPool(address,address,uint24)")
+    ("hook", "getHookPermissions() beforeSwap(address,(address,address,uint24,int24,address),(bool,int256,uint160),bytes) afterSwap(address,(address,address,uint24,int24,address),(bool,int256,uint160),int256,bytes) beforeInitialize(address,(address,address,uint24,int24,address),uint160) poolManager()")
+    ("bridge", "lzReceive(uint16,bytes,uint64,bytes) lzReceive((uint32,bytes32,uint64),bytes32,bytes,address,bytes) handle(uint32,bytes32,bytes) ccipReceive((bytes32,uint64,bytes,bytes,(address,uint256)[])) parseAndVerifyVM(bytes) relayMessage(address,address,bytes,uint256) finalizeDeposit(address,address,address,address,uint256,bytes) receiveMessage(bytes,bytes) setPeer(uint32,bytes32) endpoint() trustedRemoteLookup(uint16) mailbox()")
+    ("governance", "propose(address[],uint256[],bytes[],string) propose(address[],uint256[],string[],bytes[],string) getActions(uint256) castVote(uint256,uint8) queue(address[],uint256[],bytes[],bytes32) execute(address[],uint256[],bytes[],bytes32) quorum(uint256) proposalThreshold() votingDelay() votingPeriod() schedule(address,uint256,bytes,bytes32,bytes32,uint256) execute(address,uint256,bytes,bytes32,bytes32) getMinDelay() queueTransaction(address,uint256,string,bytes,uint256)")
+    ("wallet", "execTransaction(address,uint256,bytes,uint8,uint256,uint256,uint256,address,address,bytes) execTransactionFromModule(address,uint256,bytes,uint8) getThreshold() getOwners() isOwner(address) submitTransaction(address,uint256,bytes) confirmTransaction(uint256) validateUserOp((address,uint256,bytes,bytes,bytes32,uint256,bytes32,bytes,bytes),bytes32,uint256) entryPoint() executeBatch(address[],uint256[],bytes[])")
+    ("staking", "stake(uint256) unstake(uint256) getReward() earned(address) rewardPerToken() rewardRate() notifyRewardAmount(uint256) rewardPerTokenStored() pendingReward(uint256,address) requestWithdraw(uint256) requestWithdrawals(uint256[],address) claimWithdrawal(uint256) finalize(uint256,uint256) submit(address) getPooledEthByShares(uint256) claimRewards() stakedBalance(address) exit() slash(address,uint256)")
+    ("nft", "ownerOf(uint256) tokenURI(uint256) safeTransferFrom(address,address,uint256) uri(uint256) safeTransferFrom(address,address,uint256,uint256,bytes) balanceOfBatch(address[],uint256[]) royaltyInfo(uint256,uint256)")
+    ("airdrop", "merkleRoot() isClaimed(uint256) claim(uint256,address,uint256,bytes32[]) claim(address,uint256,bytes32[]) vestedAmount(address,uint64) releasable() releasable(address) release() release(address) cliff() beneficiary()")
+    ("rwa", "detectTransferRestriction(address,address,uint256) messageForTransferRestriction(uint8) identityRegistry() compliance() forcedTransfer(address,address,uint256) canTransfer(address,address,uint256) setAddressFrozen(address,bool) freezePartialTokens(address,uint256) isVerified(address) recoveryAddress(address,address,address)")
+    ("upgradeable", "initialize() initialize(address) initialize(address,address) proxiableUUID() upgradeTo(address) upgradeToAndCall(address,bytes) UPGRADE_INTERFACE_VERSION() reinitialize()")
+]
+
+/// Calls that move tokens, for the line that says what a function does.
+priv const MOVES: str = "transfer(address,uint256) transferFrom(address,address,uint256) safeTransferFrom(address,address,uint256) safeTransferFrom(address,address,uint256,bytes) safeTransferFrom(address,address,uint256,uint256,bytes) mint(address,uint256) burn(uint256) burn(address,uint256) burnFrom(address,uint256) deposit(uint256,address) withdraw(uint256,address,address) redeem(uint256,address,address) withdraw(uint256) deposit()"
+
+/// Open to everyone by design, in every token.
+priv const EVERYONES: str = "approve(address,uint256) transfer(address,uint256) transferFrom(address,address,uint256)"

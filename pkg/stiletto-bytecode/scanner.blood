@@ -81,7 +81,7 @@ impl Visitor for Scan {
         match op {
             0xff => {
                 v.traits.destroys = true
-                if !p.guarded { add(mut v, "unprotected-selfdestruct", .High, p.pc, "SELFDESTRUCT is reached without a test of the caller") }
+                if !p.guarded { add(mut v, "unprotected-selfdestruct", .High, p.pc, "SELFDESTRUCT is reached without a test of the caller: the ether can be taken, and before Cancun the code destroyed") }
             }
             0xf4 | 0xf2 => {
                 v.traits.delegates = true

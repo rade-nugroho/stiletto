@@ -21,6 +21,9 @@ Commands that read a chain take `--rpc URL`, or `ETH_RPC_URL` from the environme
 A target is a contract address, `0x`-prefixed code, or a Foundry or Hardhat artifact.
 
 ```sh
+# Where to read first: what each function moves, the kind of protocol, and the audit questions its code raises
+stiletto map 0x83F20F44975D03b1b09e64809B757c47f942BEeA
+
 # Functions, proxy kind, compiler and likely weaknesses, from bytecode alone
 stiletto scan 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48
 
@@ -48,6 +51,12 @@ stiletto view 0xTARGET
 `encode`, `decode`, `hash`, `recover`, `unit`, `address` and `merkle` work offline. `stiletto COMMAND --help` lists the options.
 
 For an agent, `stiletto mcp` is a Model Context Protocol server on stdio, and [`skills/stiletto/SKILL.md`](skills/stiletto/SKILL.md) tells it how to audit with these tools.
+
+## The map
+
+`stiletto map` walks each function and lists the calls it prepares, whether it sends ether, checks signatures, writes after a call and more. From that it picks, out of a bank of about 90 audit questions, those that the code gives reason to ask, each with its functions and byte offsets. The kind of protocol (vault, lending, dex, hook, bridge, governance, wallet, staking, nft, airdrop, rwa, upgradeable) comes from the functions it offers, and adds questions about the whole; `--as KIND` names one yourself. It follows proxies to their implementation.
+
+It lists what it saw. Which contract a call goes to and with what amount is not known, a caller check it does not recognise reads as none, and jump tables of recent Vyper versions hide functions, which it says.
 
 ## What the fuzzer reports
 

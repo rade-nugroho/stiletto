@@ -17,6 +17,48 @@ pub fn scan(s: Setup, target: str, block: str) -> str needs { http.Client, std.s
     written() { mut w => r.write(mut w) }
 }
 
+/// A map of a contract, and the implementation it was made from when the address is a proxy's.
+pub struct Charted { pub map: stiletto.bytecode.Mapped, pub implementation: Option<stiletto.codec.Address> }
+
+pub fn chart(s: Setup, target: str, kinds: Vec<str>, block: str) -> Charted needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ToolError } {
+    for k in kinds { if !stiletto.bytecode.kind_names().contains(k) { fail no("no kind `$k`: there are ${std.text.join(stiletto.bytecode.kind_names(), ", ")}") } }
+    let l = load(s, target, block)?
+    let code = readable(l)?
+    let behind: Option<stiletto.codec.Address> = .None
+    if l.address is .Some(a) {
+        behind = lent_by_code(code)
+        if behind is .None {
+            let tag = stiletto.fork.block_tag(block) catch { e => fail rpc_failed(e) }
+            let url = s.url()?
+            let got = stiletto.fork.ask(url, "eth_getStorageAt", "[\"${a.hex()}\",\"${stiletto.codec.B256.from_word(IMPLEMENTATION).hex()}\",\"$tag\"]") catch { e => fail rpc_failed(e) }
+            let word = stiletto.codec.read_u256(std.json.Cursor.new(got), "slot") catch { _ => fail no("the node sent a bad slot") }
+            let to = stiletto.codec.Address.from_word(word)
+            if to != stiletto.codec.Address.ZERO { behind = .Some(to) } else if (stiletto.bytecode.disassemble(code).any { i => i.op == 0xf4 }) {
+                // Older proxies say it themselves. A contract that does not answer is none.
+                let said: Option<str> = try { stiletto.fork.ask(url, "eth_call", "[{\"to\":\"${a.hex()}\",\"data\":\"0x5c60da1b\"},\"$tag\"]")? }
+                if said is .Some(text) {
+                    let answer: Vec<u8> = stiletto.codec.read_data(std.json.Cursor.new(text), "answer") catch { _ => [] }
+                    if answer.len() == 32 && answer[0..12].to_vec() == Vec.filled(12, 0) && answer[12..32].to_vec() != Vec.filled(20, 0) { behind = .Some(stiletto.codec.Address.from_slice(answer[12..32])) }
+                }
+            }
+        }
+        if behind is .Some(to) { code = load(s, to.hex(), block)?.code }
+    }
+    let names: Vec<str> = []
+    for m in l.methods { names.push(m.function.signature()) }
+    Charted { map: stiletto.bytecode.map(code, names, kinds), implementation: behind }
+}
+
+pub fn Charted.json(c: Charted) -> str {
+    written() { mut w =>
+        w.begin_object()
+        if c.implementation is .Some(a) { w.field_str("implementation", a.hex()) }
+        w.key("map")
+        c.map.write(mut w)
+        w.end_object()
+    }
+}
+
 /// Deployed code to read.
 pub fn runtime_of(l: Loaded) -> Vec<u8> fails { ToolError } {
     if l.code.is_empty() { fail no("the artifact has no deployed code; is it an interface or an abstract contract?") }

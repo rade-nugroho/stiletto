@@ -1,6 +1,6 @@
 ---
 name: stiletto
-description: Audit Ethereum contracts with the stiletto command line or MCP server. Use when asked to scan or disassemble EVM bytecode, trace or replay a transaction, simulate a call on a live chain, fork a chain locally, fuzz a contract for broken invariants or stolen ether, or encode and decode ABI data, RLP transactions, EIP-191 and EIP-712 hashes.
+description: Audit Ethereum contracts with the stiletto command line or MCP server. Use when asked to map a contract's risky spots, scan or disassemble EVM bytecode, trace or replay a transaction, simulate a call on a live chain, fork a chain locally, fuzz a contract for broken invariants or stolen ether, or encode and decode ABI data, RLP transactions, EIP-191 and EIP-712 hashes.
 ---
 
 # Stiletto
@@ -13,6 +13,7 @@ A TARGET is a contract address, `0x`-prefixed runtime code, or the path of a com
 
 | Question | Command |
 |---|---|
+| Where do I start reading, and what do I ask there? | `stiletto map TARGET` |
 | What can this contract do, and what looks wrong? | `stiletto scan TARGET` |
 | What does the code say at a finding? | `stiletto disasm TARGET` |
 | What happened in this transaction? | `stiletto trace TX` |
@@ -22,23 +23,28 @@ A TARGET is a contract address, `0x`-prefixed runtime code, or the path of a com
 | Try an exploit script against real state | `stiletto node --rpc URL`, then point Foundry or ethers at `http://127.0.0.1:8545` |
 | Encode, decode, hash, recover | `stiletto encode`, `decode`, `hash`, `recover` |
 
-Add `--json` to `scan`, `trace`, `call` and `fuzz` for compact JSON.
+Add `--json` to `map`, `scan`, `trace`, `call` and `fuzz` for compact JSON.
 
 ## Audit in this order
 
-1. `scan` the target. If it is a proxy, read the implementation's address and scan that too: `stiletto call PROXY 'implementation()(address)'`, or for EIP-1967 the slot `0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc`.
-2. Treat each finding as a lead. Confirm it with `call --trace` from an ordinary account before reporting it. Scan reads bytecode only: a check or a reentrancy lock it does not recognise looks like none. `partial` means it could not follow all of the code, so "no findings" says nothing then.
+1. Read the program's scope, trust model and known issues. Write down what must always hold: who may take what out, and what the contract owes.
+2. `map` the target. It follows common proxies to the implementation and says which address that is; use it for the steps below. Functions that anyone may call and that move something come first. Work through `ask here`: each question has the functions and byte offsets that gave reason for it, and each answer should name the line that settles it. Then the questions about the whole, which nothing in the code was looked for. If the kind is wrong or missing, name it: `--as bridge`.
+   It says only what it saw. `prepares transfer(...)` means the function builds such a call, not to whom. A kind, or a check of the caller, is a guess from bytecode: an unlisted risk is not an absent one.
+3. `scan` it. Treat each finding as a lead. Confirm it with `call --trace` from an ordinary account before reporting it. Scan reads bytecode only: a check or a reentrancy lock it does not recognise looks like none. `partial` means it could not follow all of the code, so "no findings" says nothing then.
    `locked` (in text, `calls under a lock`) means that every CALL found in the function is made under a lock it took, so it has no `write-after-call`. It does not mean safe from reentrancy: look for functions that write or read the same state without testing that lock, for anything else that opens it, and for other contracts that read this one during the call.
    A caller without the ether a call sends is given it, and the output says so: such a call proves nothing about what that caller can afford.
-3. `fuzz` it. With sources, write properties first (below): without them only failed assertions, callers gaining ether and reachable selfdestruct are found.
-4. Reproduce a failure on a fork with the printed steps, and give those steps in the report.
+4. `fuzz` it. With sources, write properties first (below): without them only failed assertions, callers gaining ether and reachable selfdestruct are found. Most real losses are wrong bookkeeping, not missing checks: totals that no longer match the tokens held, rewards counted twice, shares priced wrongly. No tool finds these without a property, so turn what you wrote down in step 1 into some.
+5. Turn the failures into a proof of concept: `stiletto fuzz ... --poc test/Name.t.sol`, then run the `forge test` command in the file's first lines. Give the file with the report.
+6. Before you name a severity, answer [the questions that decide it](severity.md).
 
 ## Fuzzing
 
 - A property is a function without arguments whose name starts with `invariant`, `echidna_`, `property_` or `prop_`. It breaks by returning `false` or by reverting.
 - An artifact is deployed first, so its constructor must take no arguments; wrap the target in a harness contract that sets it up. `setUp()` is called if there is one. `--funds 10ether` pays a payable constructor.
 - A target without an ABI gets random words for every function that changes state. Name what you know: `--sig 'deposit(uint256)' --sig 'withdraw(uint256)'`.
-- Foundry cheatcodes (`vm.prank`, `assertEq` from recent forge-std) do nothing here. Stiletto warns when a contract calls them; use plain `assert` or a boolean property.
+- A Foundry test works as it is: build it with `forge build`, then `stiletto fuzz out/Name.t.sol/NameTest.json`. Tests run alone, invariants against their handlers. Lines that begin with `not tested` name tests that need a cheatcode Stiletto lacks (forks, files, `expectCall`): run those with forge.
+- `never succeeded` names functions of which every call failed. Nothing behind them was tried, so "no failures" says nothing about them: give the senders what they need in `setUp()`, or name other functions first.
+- `--poc FILE` writes a Foundry test for each failure, in a new file: it refuses one that exists, and writes none when nothing fails. Repeat the run with the same seed, runs and depth, and for a contract on a chain the same `--block NUMBER`, to get the same failures. The tests read the node from `ETH_RPC_URL`. Passing proves the fault, not its worth: the senders are given 2^90 wei each, and a `selfdestruct` since Cancun takes the ether but leaves the code. Say in the report what an attacker needs and gains. The MCP tool does not write files; use the command line for this.
 - It exits with 1 when something fails, 0 when nothing does and 2 on an error. The same `--seed` repeats a run exactly.
 - Finding nothing means only that: raise `--runs` and `--depth` before saying more.
 
@@ -55,7 +61,7 @@ It forks the node in `--rpc` or `ETH_RPC_URL`; `--empty` starts a blank chain in
 
 ## MCP
 
-`stiletto mcp` serves `scan`, `disassemble`, `encode`, `decode`, `hash`, `trace`, `call` and `fuzz` on stdio:
+`stiletto mcp` serves `map`, `scan`, `disassemble`, `encode`, `decode`, `hash`, `trace`, `call` and `fuzz` on stdio:
 
 ```json
 {"mcpServers": {"stiletto": {"command": "stiletto", "args": ["mcp"], "env": {"ETH_RPC_URL": "https://..."}}}}

@@ -15,6 +15,8 @@ priv enum Abs {
     Match { selector: u32, equal: bool }
     /// Chosen by whoever calls.
     Input
+    /// Such a value added to something, as an array's index is to its place.
+    Indexed
     Caller
     Origin
     /// Tells whether the caller is someone in particular, or has a permission stored under it: non-zero when so if
@@ -165,7 +167,9 @@ priv fn plain_binary(op: u8, a: Abs, b: Abs) -> Abs {
     if tests && (a is .Origin || b is .Origin) { return .OriginTest }
     if a is .OriginTest || b is .OriginTest { return .OriginTest }
     if a is .Chance || b is .Chance { return .Chance }
-    if a is .Input || b is .Input || a is .Head || b is .Head { return .Input }
+    if a is .Input | .Head | .Indexed || b is .Input | .Head | .Indexed {
+        return if op == 0x01 || a is .Indexed || b is .Indexed { .Indexed } else { .Input }
+    }
     if a is .Stored || b is .Stored { return .Stored }
     .Unknown
 }
@@ -288,6 +292,7 @@ priv fn state_of(p: Path) -> stiletto.codec.B256 {
                 b.push_u32_be(selector)
             }
             .Input => b.push(5)
+            .Indexed => b.push(99)
             .Caller => b.push(6)
             .Origin => b.push(7)
             .CallerTest(equal) => b.push(if equal { 8 } else { 9 })

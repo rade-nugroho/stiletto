@@ -43,6 +43,30 @@ priv fn finding_line(f: stiletto.bytecode.Finding) -> str {
     "${f.severity.name()}: ${f.kind} at pc ${f.pc}$where: ${f.note}"
 }
 
+priv fn print_map(c: stiletto.mcp.Charted) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let m = c.map
+    if c.implementation is .Some(a) { out("proxy; what follows is its implementation, ${a.checksum()}")? }
+    if m.partial { out("not all of the code could be followed: what is missing here may still be there")? }
+    if m.kinds.is_empty() { out("kind: not recognised (name one with --as)")? }
+    for k in m.kinds { out("kind: ${k.kind}${if k.by.is_empty() { ", as you say" } else { ", by ${std.text.join(k.by, " ")}" }}")? }
+    out("\nfunctions that change something")?
+    for f in m.functions {
+        if f.view { continue }
+        out("  ${m.title(f.selector)}  ${if f.guarded { "caller check seen" } else { "anyone, as far as seen" }}")?
+        if !f.sends.is_empty() { out("      prepares ${std.text.join(f.sends, " ")}")? }
+        if !f.does.is_empty() { out("      does ${std.text.join(f.does, ", ")}")? }
+    }
+    out("\nask here")?
+    for a in m.asks {
+        if a.at.is_empty() { continue }
+        let places: Vec<str> = []
+        for x in a.at { places.push(if x.1 > 0 { "${m.title(x.0)} at ${x.1}" } else { m.title(x.0) }) }
+        out("  ${a.code}  ${a.text}\n         ${std.text.join(places, "; ")}")?
+    }
+    out("\nask of the whole; nothing in the code was looked for")?
+    for a in m.asks { if a.at.is_empty() { out("  ${a.code}  ${a.text}")? } }
+}
+
 priv fn print_hunt(h: stiletto.mcp.Hunted, ms: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let r = h.report
     out("${r.runs} sequences, ${r.calls} calls, ${r.edges} branches, ${ms} ms (${r.calls * 1000 / std.num.max(ms, 1)} calls/s)")?
@@ -87,6 +111,10 @@ priv fn run(c: Command) -> u8
             if json { out(stiletto.mcp.scan(s, target, block)?)? } else {
                 print_scan(stiletto.bytecode.scan(stiletto.mcp.readable(stiletto.mcp.load(s, target, block)?)?))?
             }
+        }
+        .Map { target, kinds, rpc, block, json } => {
+            let c = stiletto.mcp.chart(setup(rpc, .None)?, target, kinds, block)?
+            if json { out(c.json())? } else { print_map(c)? }
         }
         .Disasm { target, rpc } => {
             let code = stiletto.mcp.runtime_of(stiletto.mcp.load(setup(rpc, .None)?, target, "latest")?)?

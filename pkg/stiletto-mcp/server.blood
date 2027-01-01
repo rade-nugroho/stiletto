@@ -16,6 +16,8 @@ priv fn catalog() -> mcp.Catalog fails { mcp.Error } {
     let tools: Vec<mcp.Tool> = []
     tools.push(tool("scan", "List a contract's functions, proxy kind, compiler and likely weaknesses (unprotected selfdestruct, controlled delegatecall, write after call, tx.origin, ...) from its bytecode.",
         r#"{"type":"object","properties":{"target":{"type":"string"},"block":{"type":"string","description":"default latest"}},"required":["target"],"additionalProperties":false}"#, true)?)
+    tools.push(tool("map", "Show where to read a contract first: what each function moves and calls, the kind of protocol it looks like, and the audit questions its code gives reason to ask, with places. Follows common proxies. Lists only what was seen.",
+        r#"{"type":"object","properties":{"target":{"type":"string"},"as":{"type":"array","items":{"type":"string"},"description":"kinds to ask about besides those recognised: vault, lending, dex, hook, bridge, governance, wallet, staking, nft, airdrop, rwa, upgradeable"},"block":{"type":"string","description":"default latest"}},"required":["target"],"additionalProperties":false}"#, true)?)
     tools.push(tool("disassemble", "Disassemble a contract's runtime code, a page at a time.",
         r#"{"type":"object","properties":{"target":{"type":"string"},"from":{"type":"integer","minimum":0,"description":"first byte offset"},"count":{"type":"integer","minimum":1,"maximum":2000,"description":"default 200"}},"required":["target"],"additionalProperties":false}"#, true)?)
     tools.push(tool("encode", "Encode a call: signature such as transfer(address,uint256) and one string per argument. Lists are [1,2], tuples (1,0xab); 1e18 and 1.5ether work.",
@@ -36,6 +38,10 @@ priv fn catalog() -> mcp.Catalog fails { mcp.Error } {
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct ScanArgs { target: str, block: str = "latest" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct MapArgs { target: str, @std.Json(rename: "as") kinds: Vec<str> = [], block: str = "latest" }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -90,6 +96,10 @@ priv fn dispatch(s: Setup, c: mcp.Tool.Call) -> str needs { http.Client, std.sys
         "scan" => {
             let a = c.decode<ScanArgs>()?
             scan(s, a.target, a.block)?
+        }
+        "map" => {
+            let a = c.decode<MapArgs>()?
+            chart(s, a.target, a.kinds, a.block)?.json()
         }
         "disassemble" => {
             let a = c.decode<DisassembleArgs>()?
