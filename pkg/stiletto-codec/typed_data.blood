@@ -27,16 +27,17 @@ priv fn members(types: std.json.Value, name: str) -> Vec<Member> fails { BadType
 priv fn base_of(ty: str) -> str { ty[0..ty.find("[") ?? ty.len()].clone() }
 
 /// Adds the structs `name` refers to, itself included, each once.
-priv fn collect(types: std.json.Value, name: str, mut seen: Vec<str>) fails { BadTypedData } {
+priv fn collect(types: std.json.Value, name: str, mut seen: Vec<str>, depth: u64) fails { BadTypedData } {
+    if depth > MAX_STRUCT_DEPTH { fail bad(name) }
     if seen.contains(name) || types.get_view(name) is .None { return }
     seen.push(name.clone())
-    for m in members(types, name)? { collect(types, base_of(m.ty), mut seen)? }
+    for m in members(types, name)? { collect(types, base_of(m.ty), mut seen, depth + 1)? }
 }
 
 /// `Mail(Person from,string contents)Person(string name)`: the type itself, then the rest by name.
 priv fn encode_type(types: std.json.Value, name: str) -> str fails { BadTypedData } {
     let seen: Vec<str> = []
-    collect(types, name, mut seen)?
+    collect(types, name, mut seen, 0)?
     let rest: Vec<str> = []
     for s in seen { if s != name { rest.push(s.clone()) } }
     rest.sort()

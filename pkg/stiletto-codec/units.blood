@@ -37,6 +37,7 @@ pub fn from_decimal(text: str, decimals: u64) -> uint.U256 fails { std.Malformed
     let dot = text.find(".") ?? text.len()
     let digits: str = text[0..dot].clone()
     let fraction: str = if dot < text.len() { text[dot + 1..].clone() } else { "" }
+    if digits.is_empty() && fraction.is_empty() { fail std.Malformed { at: 0 } }
     if fraction.len() > decimals || (dot < text.len() && fraction.is_empty()) { fail std.Malformed { at: dot } }
     digits.push(fraction)
     for _ in fraction.len()..decimals { digits.push("0") }

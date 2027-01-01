@@ -2,7 +2,17 @@ namespace stiletto.fork
 
 /// A node did not give a usable answer. Never holds the URL, which often contains an API key.
 @derive(Show)
-pub struct RpcError { pub what: str }
+pub struct RpcError {
+    pub what: str
+    /// The JSON-RPC error's code, when there was one.
+    pub code: i64 = 0
+}
+
+/// Codes hosts use to say that requests come too fast.
+priv fn is_pace_code(code: i64) -> bool { code == -32005 || code == 429 }
+
+/// The node does not understand the parameters' form.
+priv fn is_form_error(e: RpcError) -> bool { e.code == -32602 || e.code == -32700 || e.code == -32600 }
 
 /// One JSON-RPC call; `params` is a JSON array.
 pub struct Ask { pub method: str, pub params: str }
@@ -50,10 +60,11 @@ priv fn exchange(url: str, body: str) -> Vec<u8> needs { http.Client, std.sys.Cl
 
 /// Some hosts say so in a JSON-RPC error and not in the status.
 priv fn is_rate_limit(body: [u8]) -> bool {
-    let c = std.json.Cursor.new(body)
+    let all = std.json.Cursor.new(body)
+    // A batch is refused whole, so its first answer tells.
+    let c = if body.len() > 0 && body[0] == '[' { (all.next_elem() ?? .None) ?? return false } else { all }
     let error = (c.opt_field("error") ?? .None) ?? return false
-    let code = error.i64_or("code", 0) ?? 0
-    code == -32005 || code == 429
+    is_pace_code(error.i64_or("code", 0) ?? 0)
 }
 
 priv fn push_call(mut w: std.json.Writer, id: u64, a: Ask) fails { RpcError } {
@@ -69,7 +80,7 @@ priv fn push_call(mut w: std.json.Writer, id: u64, a: Ask) fails { RpcError } {
 priv fn result_of(c: std.json.Cursor, method: str) -> str fails { RpcError } {
     if (c.opt_field("error") ?? .None) is .Some(e) {
         let text = e.str_or("message", "no message") ?? "no message"
-        fail RpcError { what: "$method: $text" }
+        fail RpcError { what: "$method: $text", code: e.i64_or("code", 0) ?? 0 }
     }
     let raw = try { c.field("result")?.raw()? } catch { _ => fail RpcError { what: "$method: not a JSON-RPC reply" } }
     std.text.from_utf8_lossy(raw)
@@ -98,7 +109,12 @@ pub fn ask_all(url: str, calls: Vec<Ask>) -> Vec<str> needs { http.Client, std.s
         let c = std.json.Cursor.new(reply)
         while (c.next_elem() catch { _ => .None }) is .Some(one) {
             let id = one.u64_or("id", std.u64.MAX) ?? std.u64.MAX
-            if id < calls.len() { out[id] = .Some(result_of(one, calls[id].method)?) }
+            if id >= calls.len() { continue }
+            // Some hosts refuse only part of a batch; that part is asked again below, with pauses.
+            match try result_of(one, calls[id].method) {
+                .Ok(s) => out[id] = .Some(s.clone())
+                .Err(e) => if !is_pace_code(e.code) { fail RpcError { what: e.what.clone(), code: e.code } }
+            }
         }
     }
     let done: Vec<str> = []
@@ -149,21 +165,27 @@ priv fn ask_ahead(url: str, calls: Vec<Ask>, mut pace: Pace) -> Vec<Option<str>>
         let refused = false
         for k in 0..replies.len() {
             if replies[k] is .Ok(r) && r.is_ok() && !is_rate_limit(r.bytes()) {
-                take_answers(r.bytes(), calls, mut out)
-            } else {
-                refused = true
-                if sent[k].1 == 0 { waiting.push_back((sent[k].0, 1)) }
+                if take_answers(r.bytes(), calls, mut out) { continue }
             }
+            refused = true
+            if sent[k].1 == 0 { waiting.push_back((sent[k].0, 1)) }
         }
         if refused { pace = Pace { at_once: 1, most: 1, gap_ms: std.num.clamp(pace.gap_ms * 2, 100, 400) } } else { pace.at_once = std.num.min(pace.at_once * 2, pace.most) }
     }
     out
 }
 
-priv fn take_answers(body: [u8], calls: Vec<Ask>, mut out: Vec<Option<str>>) {
+/// False when the host refused some of them for coming too fast.
+priv fn take_answers(body: [u8], calls: Vec<Ask>, mut out: Vec<Option<str>>) -> bool {
+    let whole = true
     let c = std.json.Cursor.new(body)
     while (c.next_elem() catch { _ => .None }) is .Some(one) {
         let id = one.u64_or("id", std.u64.MAX) ?? std.u64.MAX
-        if id < calls.len() { out[id] = try result_of(one, calls[id].method) }
+        if id >= calls.len() { continue }
+        match try result_of(one, calls[id].method) {
+            .Ok(s) => out[id] = .Some(s.clone())
+            .Err(e) => if is_pace_code(e.code) { whole = false }
+        }
     }
+    whole
 }

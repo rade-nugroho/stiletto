@@ -1,7 +1,7 @@
 namespace stiletto.fork
 
-// Chain reads kept in SQLite. Keys begin with the hash of the block they were read at, so an entry never goes stale,
-// whatever happens to the chain.
+// Chain reads kept in SQLite. Keys begin with the hash of the block they were read at, so an entry never goes stale
+// when the chain is reorganised.
 
 /// Reads not yet written, and the database.
 priv linear struct Cache { db: bsqlite.Database, pending: Vec<(Vec<u8>, Vec<u8>)> }

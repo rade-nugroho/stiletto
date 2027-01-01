@@ -60,8 +60,11 @@ pub fn load(s: Setup, target: str, block: str) -> Loaded needs { http.Client, st
         return Loaded { address: .Some(address), code }
     }
     if t.starts_with("0x") { return Loaded { code: parse_hex(t)? } }
+    // A device or a pipe may never end, and standard input is the MCP connection.
+    let about = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(t)) catch { _ => fail no("not 0x-prefixed hex, and not a file that can be read: $t") }
+    if !(about.kind is .File) { fail no("not a regular file: $t") }
+    if about.len > 64 * 1024 * 1024 { fail no("$t is too large") }
     let file = std.sys.Fs.read(t) catch { _ => fail no("not 0x-prefixed hex, and not a file that can be read: $t") }
-    if file.len() > 64 * 1024 * 1024 { fail no("$t is too large") }
     let text = std.text.from_utf8_lossy(file)
     if text.trim_view().starts_with("{") { return artifact(text)? }
     if text.len() > MAX_CODE_HEX { fail no("$t is too large") }

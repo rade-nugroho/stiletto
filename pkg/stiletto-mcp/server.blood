@@ -26,7 +26,7 @@ priv fn catalog() -> mcp.Catalog fails { mcp.Error } {
         r#"{"type":"object","properties":{"kind":{"type":"string","enum":["keccak","selector","message","typed"]},"value":{"type":"string"}},"required":["kind","value"],"additionalProperties":false}"#, false)?)
     tools.push(tool("trace", "Run a mined transaction again and return its call tree with logs, storage writes and revert reasons. Replays the block's earlier transactions first unless alone=true.",
         r#"{"type":"object","properties":{"tx":{"type":"string"},"alone":{"type":"boolean"}},"required":["tx"],"additionalProperties":false}"#, true)?)
-    tools.push(tool("call", "Simulate a call from any account on the chain's state, without sending it, and return the result with its call tree.",
+    tools.push(tool("call", "Simulate a call from any account on the chain's state, without sending it, and return the result with its call tree. A caller short of the ether it sends is given it, and fundedCaller says so.",
         r#"{"type":"object","properties":{"to":{"type":"string"},"signature":{"type":"string","description":"with outputs to decode them: balanceOf(address)(uint256)"},"args":{"type":"array","items":{"type":"string"}},"data":{"type":"string","description":"raw call data, in place of a signature"},"from":{"type":"string"},"value":{"type":"string"},"block":{"type":"string"}},"required":["to"],"additionalProperties":false}"#, true)?)
     tools.push(tool("fuzz", "Fuzz a contract with sequences of calls. Finds broken properties (functions named invariant*, echidna_*, property_*), failed assertions, callers gaining ether and reachable selfdestruct, each with a minimal sequence.",
         r#"{"type":"object","properties":{"target":{"type":"string"},"signatures":{"type":"array","items":{"type":"string"},"description":"functions to call when there is no ABI"},"runs":{"type":"integer","minimum":1,"maximum":1000000,"description":"sequences, default 10000"},"depth":{"type":"integer","minimum":1,"maximum":200},"seed":{"type":"integer","minimum":0},"funds":{"type":"string","description":"ether to deploy an artifact with"},"block":{"type":"string"}},"required":["target"],"additionalProperties":false}"#, true)?)
@@ -34,32 +34,55 @@ priv fn catalog() -> mcp.Catalog fails { mcp.Error } {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct ScanArgs { target: str, block: str = "latest" }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct DisassembleArgs { target: str, from: u64 = 0, count: u64 = 200 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct EncodeArgs { signature: str, args: Vec<str> = [] }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct DecodeArgs { data: str, signature: str = "", output: bool = false }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct HashArgs { kind: str, value: str }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct TraceArgs { tx: str, alone: bool = false }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct CallArgs {
     to: str, signature: str = "", args: Vec<str> = [], data: str = "", from: str = "0x0000000000000000000000000000000000000000"
     value: str = "0", block: str = "latest"
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
 priv struct FuzzArgs {
     target: str, signatures: Vec<str> = [], runs: u64 = 10_000, depth: u64 = 16, seed: u64 = 1, funds: str = "0", block: str = "latest"
+}
+
+/// About 30,000 tokens; an agent cannot use more at once.
+priv const MOST_TEXT: u64 = 100_000
+
+/// The JSON, or the shorter text tree when that is too long, cut at a line's end if it must be.
+priv fn fitting(t: Traced, returns: Option<str>) -> str fails { ToolError } {
+    let json = t.json(returns)?
+    if json.len() <= MOST_TEXT { return json }
+    let text = t.trace.text()
+    let head = "${if t.applied.status.is_success() { "success" } else { "failed" }}, gas ${t.applied.gas_used}${if t.matches == .Some(false) { ", NOT as on the chain" } else { "" }}${if t.newer { "; $NEWER_WARNING" } else { "" }}${if t.funded { "; $FUNDED_WARNING" } else { "" }}${if t.trace.partial { "; $PARTIAL_WARNING" } else { "" }}. The JSON is ${json.len()} bytes, so this is the short form, with long data cut"
+    if text.len() <= MOST_TEXT { return "$head.\n$text" }
+    let end = MOST_TEXT
+    while text.byte(end) != '\n' { end -= 1 }
+    "$head; only the first $end of ${text.len()} bytes are shown. `stiletto trace --json` gives all.\n${text[0..end]}"
 }
 
 priv fn dispatch(s: Setup, c: mcp.Tool.Call) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ToolError, std.json.Bad } {
@@ -88,14 +111,16 @@ priv fn dispatch(s: Setup, c: mcp.Tool.Call) -> str needs { http.Client, std.sys
         "trace" => {
             let a = c.decode<TraceArgs>()?
             let t = stiletto.evm.CallTracer.new()
-            let (applied, same) = trace(s, a.tx, a.alone, mut t)?
-            Traced { applied, trace: t, matches: .Some(same) }.json(.None)?
+            let r = trace(s, a.tx, a.alone, mut t)?
+            fitting(Traced { applied: r.applied, trace: t, matches: .Some(r.matches), newer: r.newer }, .None)?
         }
         "call" => {
             let a = c.decode<CallArgs>()?
+            if a.signature.is_empty() && !a.args.is_empty() { fail no("args need a signature") }
+            if !a.signature.is_empty() && !a.data.is_empty() { fail no("give a signature or data, not both") }
             let data = if a.signature.is_empty() { parse_hex(a.data)? } else { encode_call(a.signature, a.args)? }
             let returns: Option<str> = if !a.signature.is_empty() && parse_function(a.signature)?.outputs.name() != "()" { .Some(a.signature.clone()) } else { .None }
-            call(s, Query { to: a.to.clone(), data, from: a.from.clone(), value: a.value.clone(), block: a.block.clone() })?.json(returns)?
+            fitting(call(s, Query { to: a.to.clone(), data, from: a.from.clone(), value: a.value.clone(), block: a.block.clone() })?, returns)?
         }
         "fuzz" => {
             let a = c.decode<FuzzArgs>()?

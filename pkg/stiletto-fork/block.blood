@@ -15,6 +15,8 @@ pub struct RemoteBlock {
     pub beacon_root: Option<stiletto.codec.B256>
     pub env: stiletto.evm.BlockEnv
     pub gas_used: u64
+    /// The block was made under Amsterdam's rules, which Stiletto does not have; it runs under Osaka's.
+    pub newer: bool
     /// Only filled in when asked for.
     pub transactions: Vec<RemoteTx>
 }
@@ -74,9 +76,15 @@ pub fn read_transaction(c: std.json.Cursor) -> RemoteTx fails { stiletto.codec.B
     }
 }
 
+/// Far beyond any real block number or time, and far from where counting on would overflow.
+priv const FARTHEST: u64 = 1u64 << 53
+
 priv fn read_block(c: std.json.Cursor, chain_id: u64, full: bool, fork: Option<stiletto.codec.Fork>) -> RemoteBlock fails { stiletto.codec.BadJson } {
     let time = stiletto.codec.read_u64(stiletto.codec.need(c, "timestamp")?, "timestamp")?
     let number = stiletto.codec.read_u64(stiletto.codec.need(c, "number")?, "number")?
+    // Later blocks are counted from these.
+    if time > FARTHEST { fail stiletto.codec.BadJson { what: "timestamp" } }
+    if number > FARTHEST { fail stiletto.codec.BadJson { what: "number" } }
     let rules = fork ?? stiletto.codec.Fork.at(chain_id, time)
     let beacon_root: Option<stiletto.codec.B256> = .None
     if stiletto.codec.maybe(c, "parentBeaconBlockRoot")? is .Some(v) { beacon_root = .Some(stiletto.codec.read_b256(v, "parentBeaconBlockRoot")?) }
@@ -88,7 +96,7 @@ priv fn read_block(c: std.json.Cursor, chain_id: u64, full: bool, fork: Option<s
     RemoteBlock {
         pin: Pin { chain_id, number, hash: stiletto.codec.read_b256(stiletto.codec.need(c, "hash")?, "hash")? }
         parent: stiletto.codec.read_b256(stiletto.codec.need(c, "parentHash")?, "parentHash")?
-        beacon_root, transactions, gas_used: stiletto.codec.read_u64(stiletto.codec.need(c, "gasUsed")?, "gasUsed")?
+        beacon_root, transactions, newer: stiletto.codec.maybe(c, "blockAccessListHash")? is .Some(_), gas_used: stiletto.codec.read_u64(stiletto.codec.need(c, "gasUsed")?, "gasUsed")?
         env: stiletto.evm.BlockEnv {
             fork: rules, chain_id, number, timestamp: time
             beneficiary: stiletto.codec.read_address(stiletto.codec.need(c, "miner")?, "miner")?
@@ -131,7 +139,9 @@ pub fn locate(url: str, hash: stiletto.codec.B256, fork: Option<stiletto.codec.F
         (stiletto.codec.read_u256(stiletto.codec.need(c, "blockNumber")?, "blockNumber")?, stiletto.codec.read_u64(stiletto.codec.need(c, "transactionIndex")?, "transactionIndex")?
         , stiletto.codec.read_u64(stiletto.codec.need(c, "gasUsed")?, "gasUsed")?, or_zero(c, "status")?)
     } catch { e => fail bad_json(e) }
+    if number.is_zero() { fail RpcError { what: "the genesis block has no transactions to run" } }
     let block = fetch_block(url, stiletto.codec.quantity(number), true, fork)?
+    if block.pin.number == 0 { fail RpcError { what: "the node gave another block than asked for" } }
     if index >= block.transactions.len() || block.transactions[index].hash != hash { fail RpcError { what: "the block does not list the transaction where its receipt says" } }
     Located { block, index, gas_used, success: ok.is_one() }
 }

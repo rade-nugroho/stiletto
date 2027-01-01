@@ -17,7 +17,10 @@ priv fn json_type(c: std.json.Cursor, depth: u64) -> Type fails { Error, std.jso
     let t: Type = json_tuple(c.field("components")?, depth + 1)?
     // What follows `tuple` is array suffixes, outermost last.
     let p = Parser { src: name, at: 5 }
+    let wraps = depth
     while take(mut p, '[') {
+        wraps += 1
+        if wraps > MAX_DEPTH { fail Error.TooLarge }
         if take(mut p, ']') {
             t = .List(Box.new(move t))
             continue

@@ -33,7 +33,22 @@ pub struct TracedCall {
 pub struct CallTracer {
     /// In the order they started; the first is the transaction's own.
     pub calls: Vec<TracedCall> = []
+    /// Data was left out, because there was more than `MOST_DATA`.
+    pub partial: bool = false
     priv open: Vec<u64> = []
+    priv room: u64 = MOST_DATA
+}
+
+/// Bytes of input and output kept. A contract can pass the same megabyte to another many thousand times for little gas.
+priv const MOST_DATA: u64 = 128 * 1024 * 1024
+
+priv fn record(mut t: CallTracer, b: [u8]) -> Vec<u8> {
+    if b.len() > t.room {
+        t.partial = true
+        return []
+    }
+    t.room -= b.len()
+    b.to_vec()
 }
 
 pub fn CallTracer.new() -> CallTracer { CallTracer {} }
@@ -44,15 +59,17 @@ impl Probe for CallTracer {
     fn enter(mut p: Self, e: Entering) {
         let at = p.calls.len()
         if p.open.len() > 0 { p.calls[p.open[p.open.len() - 1]].events.push(.Child(at)) }
+        let input = record(mut p, e.input)
         p.calls.push(TracedCall {
-            kind: e.kind, from: e.from, to: e.to, code_from: e.code_from, value: e.value, gas: e.gas, input: e.input.to_vec(), depth: e.depth
+            kind: e.kind, from: e.from, to: e.to, code_from: e.code_from, value: e.value, gas: e.gas, input, depth: e.depth
         })
         p.open.push(at)
     }
     fn leave(mut p: Self, o: Outcome) {
         let .Some(at) = p.open.try_pop() else { return }
         p.calls[at].gas_used = p.calls[at].gas.saturating_sub(o.gas_left)
-        p.calls[at].output = o.output.clone()
+        let output = record(mut p, o.output)
+        p.calls[at].output = output
         p.calls[at].status = o.status
     }
     fn log(mut p: Self, l: stiletto.codec.Log) {
@@ -173,7 +190,7 @@ priv fn text_call(t: CallTracer, at: u64, mut out: str) {
     }
     match c.status {
         .Success => if !c.output.is_empty() { out.push("$pad  return ${short(c.output, 64)}\n") }
-        .Reverted => out.push("$pad  revert ${stiletto.codec.revert_reason(c.output)}\n")
+        .Reverted => out.push("$pad  revert ${stiletto.codec.printable(stiletto.codec.revert_reason(c.output), false)}\n")
         .Halted(why) => out.push("$pad  halt $why\n")
     }
 }

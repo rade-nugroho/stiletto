@@ -24,8 +24,10 @@ pub enum Type {
     Int(u64)
     Address
     Bool
-    /// `bytes1` to `bytes32`, and `function` as 24.
+    /// `bytes1` to `bytes32`.
     FixedBytes(u64)
+    /// An address and a selector, encoded as `bytes24` but named `function` where it is hashed.
+    Function
     Bytes
     Text
     List(Box<Type>)
@@ -51,7 +53,7 @@ pub enum Value {
 pub struct Function { pub name: str, pub inputs: Type, pub outputs: Type }
 
 priv const MAX_DEPTH: u64 = 32
-/// Values one decoding may build. Zero-size elements would otherwise let a few bytes claim 2^64 items.
+/// Values one decoding may build, 32 bytes of text or data counting as one. Zero-size elements would otherwise let a few bytes claim 2^64 items.
 priv const MAX_VALUES: u64 = 1_000_000
 
 // ---- types ----
@@ -91,7 +93,7 @@ priv fn named(name: str, at: u64) -> Type fails { Error } {
         "uint" => return .Uint(256)
         "int" => return .Int(256)
         "byte" => return .FixedBytes(1)
-        "function" => return .FixedBytes(24)
+        "function" => return .Function
         _ => {}
     }
     let cut: u64 = if name.starts_with("uint") { 4 } else if name.starts_with("int") { 3 } else if name.starts_with("bytes") { 5 } else { fail .BadType { at } }
@@ -183,6 +185,7 @@ pub fn Type.name(t: Type) -> str {
         .Address => "address"
         .Bool => "bool"
         .FixedBytes(n) => "bytes$n"
+        .Function => "function"
         .Bytes => "bytes"
         .Text => "string"
         .List(of) => "${of.view().name()}[]"
@@ -231,6 +234,18 @@ priv fn head_size(t: Type) -> u64 fails { Error } {
     }
 }
 
+/// Bytes a tuple of these takes in call data before anything dynamic; `None` when that is beyond counting.
+pub fn Type.size(t: Type) -> Option<u64> {
+    let .Tuple(items) = t else { return try head_size(t) }
+    let sum: u64 = 0
+    for i in items {
+        let one: Option<u64> = try head_size(i)
+        let .Some(n) = one else { return .None }
+        sum = sum.saturating_add(n)
+    }
+    .Some(sum)
+}
+
 // ---- encoding ----
 
 priv fn put_padded(mut out: Vec<u8>, b: [u8]) {
@@ -258,6 +273,10 @@ priv fn encode_into(mut out: Vec<u8>, t: Type, v: Value) fails { Error } {
         (.Bool, .Bool(b)) => out.push_bytes((if b { uint.U256.ONE } else { uint.U256.ZERO }).to_be_bytes())
         (.FixedBytes(n), .Bytes(b)) => {
             if b.len() != n { fail .BadValue }
+            put_padded(mut out, b)
+        }
+        (.Function, .Bytes(b)) => {
+            if b.len() != 24 { fail .BadValue }
             put_padded(mut out, b)
         }
         (.Bytes, .Bytes(b)) | (.Text, .Text(b)) => {
@@ -356,8 +375,9 @@ priv fn decode_at(data: [u8], t: Type, mut budget: u64) -> Value fails { Error }
             if n < 32 && !w.shl(8 * n).is_zero() { fail .DirtyWord }
             .Bytes(data[0..n].to_vec())
         }
-        .Bytes => .Bytes(blob(data)?)
-        .Text => .Text(blob(data)?)
+        .Function => decode_at(data, .FixedBytes(24), mut budget)?
+        .Bytes => .Bytes(blob(data, mut budget)?)
+        .Text => .Text(blob(data, mut budget)?)
         .List(of) => {
             let w = word_of(data, 0)?
             if w.gt(uint.U256.from_u64(budget)) { fail .TooLarge }
@@ -368,9 +388,12 @@ priv fn decode_at(data: [u8], t: Type, mut budget: u64) -> Value fails { Error }
     }
 }
 
-priv fn blob(data: [u8]) -> Vec<u8> fails { Error } {
+priv fn blob(data: [u8], mut budget: u64) -> Vec<u8> fails { Error } {
     let n = size_of(data, 0)?
     if data.len() - 32 < n { fail .OutOfBounds }
+    // Many offsets may point at one long value, and each would get a copy.
+    if budget < n / 32 { fail .TooLarge }
+    budget -= n / 32
     data[32..32 + n].to_vec()
 }
 
@@ -458,6 +481,7 @@ pub fn Value.parse(t: Type, text: str) -> Value fails { Error } {
             if b.len() != n { fail .BadValue }
             .Bytes(b)
         }
+        .Function => Value.parse(.FixedBytes(24), s.to_owned())?
         .Bytes => .Bytes(stiletto.codec.from_hex(s) catch { _ => fail .BadValue })
         .Text => .Text(std.bytes.of_str(if s.len() >= 2 && s.byte(0) == '"' { inside(s, '"', '"')? } else { s.to_owned() }))
         .List(of) => .List(parse_items(split_items(inside(s, '[', ']')?)?) { _ => of.view() }?)

@@ -80,3 +80,32 @@ test "EIP-55 and EIP-191" {
     assert address_from_hex("0x5aaeb6053f3e94c9b9a09f33669435e7ef1beaed")?.checksum() == "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
     assert personal_hash("hello world").hex() == "0xd9eba16ed0ecae432b71fe008c98cc872bb4cc214d3220a36f365326cf807d68"
 }
+
+test "a few bytes cannot ask for much memory" {
+    // 4000 offsets to one value of 64000 bytes.
+    let n: u64 = 4000
+    let data: Vec<u8> = []
+    for x in [32u64, n] { data.push_bytes(uint.U256.from_u64(x).to_be_bytes()) }
+    for _ in 0..n { data.push_bytes(uint.U256.from_u64(32 * n).to_be_bytes()) }
+    data.push_bytes(uint.U256.from_u64(64000).to_be_bytes())
+    for _ in 0..8000 { data.push_u64_be(1) }
+    assert (try stiletto.codec.abi.decode(stiletto.codec.abi.Type.parse("(bytes[])")?, data)) is .Err(.TooLarge)
+}
+
+test "types nested without end are refused" {
+    let suffix = ""
+    for _ in 0..20000 { suffix.push("[]") }
+    let json = "[{\"type\":\"function\",\"name\":\"f\",\"inputs\":[{\"type\":\"tuple$suffix\",\"components\":[]}]}]"
+    assert (try { let _ = stiletto.codec.abi.methods(std.json.Cursor.new(json))?; true } catch { _ => false }) == false
+    let types = "\"EIP712Domain\":[]"
+    for i in 0..60000 { types.push(",\"T$i\":[{\"name\":\"a\",\"type\":\"T${i + 1}\"}]") }
+    assert (try typed_data_hash("{\"types\":{$types},\"primaryType\":\"T0\",\"domain\":{},\"message\":{}}")) is .Err(_)
+}
+
+test "function types, empty amounts and wide panic codes" {
+    assert to_hex(stiletto.codec.abi.Function.parse("f(function)")?.selector()) == "0xd6cd4974"
+    for s in ["ether", "e5", "", "."] { assert (parse_amount(s) ?? uint.U256.MAX) == uint.U256.MAX }
+    assert "${parse_amount(".5ether")?}" == "500000000000000000"
+    let data = from_hex("0x4e487b710000000000000000000000000000000000000000000000000000000000000101")?
+    assert panic_code(data) is .None
+}

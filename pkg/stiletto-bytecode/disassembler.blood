@@ -86,9 +86,6 @@ pub fn metadata(code: [u8]) -> Option<Metadata> {
     .Some(Metadata { start, solc })
 }
 
-/// The code without its metadata.
-pub fn runtime(code: [u8]) -> [u8] from { code } { if metadata(code) is .Some(m) { code[0..m.start] } else { code[0..] } }
-
 test "disassembly covers truncated immediates" {
     let code = stiletto.codec.from_hex("6001805f61ff")?
     let d = disassemble(code)

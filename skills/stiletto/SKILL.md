@@ -27,7 +27,8 @@ Add `--json` to `scan`, `trace`, `call` and `fuzz` for compact JSON.
 ## Audit in this order
 
 1. `scan` the target. If it is a proxy, read the implementation's address and scan that too: `stiletto call PROXY 'implementation()(address)'`, or for EIP-1967 the slot `0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc`.
-2. Treat each finding as a lead. Confirm it with `call --trace` from an ordinary account before reporting it. Scan reads bytecode only: it cannot see locks, and a check it does not recognise looks like no check.
+2. Treat each finding as a lead. Confirm it with `call --trace` from an ordinary account before reporting it. Scan reads bytecode only: it cannot see locks, and a check it does not recognise looks like no check. `partial` means it could not follow all of the code, so "no findings" says nothing then.
+   A caller without the ether a call sends is given it, and the output says so: such a call proves nothing about what that caller can afford.
 3. `fuzz` it. With sources, write properties first (below): without them only failed assertions, callers gaining ether and reachable selfdestruct are found.
 4. Reproduce a failure on a fork with the printed steps, and give those steps in the report.
 
@@ -42,13 +43,14 @@ Add `--json` to `scan`, `trace`, `call` and `fuzz` for compact JSON.
 
 ## Traces
 
-- A trace ends with `as on the chain` when gas and outcome equal the receipt. Without that line do not trust it.
+- A trace ends with `as on the chain` when gas and outcome equal the receipt; in JSON, `matchesChain` is true. With `--steps` only a mismatch is reported, on stderr. Do not trust a trace that differs.
+- Blocks made under the Amsterdam rules (Sepolia and Hoodi now, mainnet from 26 January 2027) run under Osaka's, with a warning. Their gas will differ.
 - The block's earlier transactions run first. `--alone` skips them: much faster, and wrong when one of them matters, as with sandwiches and arbitrage.
 - Old blocks need an archive node. Free nodes limit requests, so a first trace can take a minute; repeats come from `~/.cache/stiletto/reads.db`.
 
 ## The local node
 
-Any account can send without a key: `cast send --unlocked --from 0xWHALE ...`. It also takes `evm_snapshot`, `evm_revert`, `evm_mine`, `evm_increaseTime`, `anvil_setBalance`, `anvil_setCode`, `anvil_setStorageAt`, `anvil_setNonce` and `debug_traceTransaction`. Each transaction is mined at once.
+It forks the node in `--rpc` or `ETH_RPC_URL`; `--empty` starts a blank chain instead. Any account can send without a key: `cast send --unlocked --from 0xWHALE ...`. It also takes `evm_snapshot`, `evm_revert`, `evm_mine`, `evm_increaseTime`, `anvil_setBalance`, `anvil_setCode`, `anvil_setStorageAt`, `anvil_setNonce`, and `debug_traceTransaction` with `{"tracer":"callTracer"}`. Each transaction is mined at once.
 
 ## MCP
 

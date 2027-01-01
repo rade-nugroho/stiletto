@@ -101,8 +101,10 @@ priv fn view(s: stiletto.mcp.Setup, target: str) -> u8
 {
     let pages: Vec<Page> = if target.len() == 66 && target.starts_with("0x") {
         let t = stiletto.evm.CallTracer.new()
-        let _ = stiletto.mcp.trace(s, target, false, mut t)?
-        let lines: Vec<Line> = []
+        let r = stiletto.mcp.trace(s, target, false, mut t)?
+        let lines: Vec<Line> = [Line { text: if r.matches { "gas and outcome as on the chain" } else { "NOT AS ON THE CHAIN: gas or outcome differs, do not trust this trace" } }]
+        if r.newer { lines.push(Line { text: stiletto.mcp.NEWER_WARNING }) }
+        if t.partial { lines.push(Line { text: stiletto.mcp.PARTIAL_WARNING }) }
         for l in t.text().lines() { lines.push(Line { text: l.clone() }) }
         [Page { title: "Calls", lines }]
     } else {

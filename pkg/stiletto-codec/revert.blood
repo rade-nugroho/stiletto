@@ -1,5 +1,22 @@
 namespace stiletto.codec
 
+/// Text from a contract or a node, made safe to print: control characters, which move the cursor, start new lines or hide
+/// what was written, and marks that reverse the reading order become `\uXXXX`. That is how JSON writes them too, so
+/// with `lines` kept this also fits whole JSON documents.
+pub fn printable(s: str, lines: bool) -> str {
+    let out = ""
+    for c in s.chars() {
+        let u: u32 = c
+        let plain = u >= 32 && !(u >= 127 && u < 160) && !(u >= 0x200b && u <= 0x200f) && !(u >= 0x2028 && u <= 0x202e)
+            && !(u >= 0x2060 && u <= 0x206f) && u != 0xfeff
+        if plain || (lines && u == 10) { out.push_char(c) } else {
+            out.push("\\u")
+            for k in 0..4 { out.push_byte(std.enc.hex_digit_lower(u.to_u64() >> (12 - 4 * k) & 15)) }
+        }
+    }
+    out
+}
+
 /// What revert data says: the text of `Error(string)`, the meaning of `Panic(uint256)`, or the data itself.
 pub fn revert_reason(output: [u8]) -> str {
     if output.is_empty() { return "no reason" }
@@ -9,14 +26,16 @@ pub fn revert_reason(output: [u8]) -> str {
             let t = stiletto.codec.abi.Type.Tuple([.Text])
             if (try stiletto.codec.abi.decode(t, output[4..])) is .Ok(.Tuple(items)) && items[0] is .Text(b) { return std.text.from_utf8_lossy(b) }
         }
-        if head == "0x4e487b71" && output.len() == 36 { return "panic: ${panic_meaning(output[35])}" }
+        if panic_code(output) is .Some(code) { return "panic: ${panic_meaning(code)}" }
     }
     to_hex(output)
 }
 
-/// The code of a Solidity `Panic(uint256)`, if that is what the data is.
+/// The code of a Solidity `Panic(uint256)`, if that is what the data is. Solidity's own codes are below 256.
 pub fn panic_code(output: [u8]) -> Option<u8> {
-    if output.len() == 36 && to_hex(output[0..4]) == "0x4e487b71" { .Some(output[35]) } else { .None }
+    if output.len() != 36 || to_hex(output[0..4]) != "0x4e487b71" { return .None }
+    for i in 4..35 { if output[i] != 0 { return .None } }
+    .Some(output[35])
 }
 
 priv fn panic_meaning(code: u8) -> str {
@@ -39,4 +58,9 @@ test "revert reasons" {
     assert revert_reason(data) == "no"
     assert revert_reason(from_hex("0x4e487b710000000000000000000000000000000000000000000000000000000000000011")?) == "panic: arithmetic overflow"
     assert revert_reason([]) == "no reason" && revert_reason([1, 2, 3, 4, 5]) == "0x0102030405"
+}
+
+test "hostile text cannot forge lines or move the cursor" {
+    assert printable("ok\n\u{1b}[2Jdone\u{9b}\u{202e}", false) == "ok\\u000a\\u001b[2Jdone\\u009b\\u202e"
+    assert printable("a\nb \u{e9}", true) == "a\nb \u{e9}"
 }

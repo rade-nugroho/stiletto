@@ -162,8 +162,14 @@ priv fn message_of(mut m: Machine, env: BlockEnv, from: stiletto.codec.Address, 
 }
 
 /// Validates and runs one transaction from `from`, whose signature the caller has checked. An invalid transaction
-/// leaves the state as it was. After a `StateError` go back to a snapshot before using the machine again.
+/// leaves the state as it was, and so does one that a `StateError` cuts short.
 pub fn Machine.apply<P: Probe>(mut m: Machine, env: BlockEnv, tx: stiletto.codec.Transaction, from: stiletto.codec.Address, mut p: P)
+    -> Result<Applied, Invalid> needs { StateAccess } fails { StateError }
+{
+    apply_whole(mut m, env, tx, from, mut p) catch { e => { abandon(mut m.world); fail e } }
+}
+
+priv fn apply_whole<P: Probe>(mut m: Machine, env: BlockEnv, tx: stiletto.codec.Transaction, from: stiletto.codec.Address, mut p: P)
     -> Result<Applied, Invalid> needs { StateAccess } fails { StateError }
 {
     if check_static(tx, env) is .Some(why) { return .Err(why) }
@@ -211,8 +217,13 @@ pub struct Call {
     pub gas_price: uint.U256 = uint.U256.ZERO
 }
 
-/// Runs a call and keeps what it changed, as one transaction. `gas_used` leaves out intrinsic gas and refunds.
+/// Runs a call and keeps what it changed, as one transaction. `gas_used` leaves out intrinsic gas and refunds. A
+/// `StateError` leaves the state as it was.
 pub fn Machine.send<P: Probe>(mut m: Machine, env: BlockEnv, c: Call, mut p: P) -> Applied needs { StateAccess } fails { StateError } {
+    send_whole(mut m, env, c, mut p) catch { e => { abandon(mut m.world); fail e } }
+}
+
+priv fn send_whole<P: Probe>(mut m: Machine, env: BlockEnv, c: Call, mut p: P) -> Applied needs { StateAccess } fails { StateError } {
     let nonce = m.world.nonce(c.from)?
     let _ = warm_account(mut m.world, c.from)?
     if env.fork.at_least(.Shanghai) { let _ = warm_account(mut m.world, env.beneficiary)? }
@@ -232,7 +243,7 @@ pub fn Machine.send<P: Probe>(mut m: Machine, env: BlockEnv, c: Call, mut p: P) 
 pub fn Machine.simulate<P: Probe>(mut m: Machine, env: BlockEnv, c: Call, mut p: P) -> Applied needs { StateAccess } fails { StateError } {
     let keeps = m.world.keeps
     let before = m.world.snapshot()
-    let out = try { m.send(env, c, mut p)? } catch { e => { m.world.restore(before); fail e } }
+    let out = m.send(env, c, mut p) catch { e => { m.world.keeps = keeps; fail e } }
     m.world.restore(before)
     m.world.keeps = keeps
     out
@@ -252,8 +263,10 @@ priv const HISTORY: stiletto.codec.Address = stiletto.codec.Address { bytes: [
 pub fn Machine.begin_block(mut m: Machine, env: BlockEnv, parent: stiletto.codec.B256, beacon_root: Option<stiletto.codec.B256>)
     needs { StateAccess } fails { StateError }
 {
-    if beacon_root is .Some(root) && env.fork.at_least(.Cancun) { system_call(mut m, env, BEACON_ROOTS, root)? }
-    if env.fork.at_least(.Prague) { system_call(mut m, env, HISTORY, parent)? }
+    try {
+        if beacon_root is .Some(root) && env.fork.at_least(.Cancun) { system_call(mut m, env, BEACON_ROOTS, root)? }
+        if env.fork.at_least(.Prague) { system_call(mut m, env, HISTORY, parent)? }
+    } catch { e => { abandon(mut m.world); fail e } }
 }
 
 /// The protocol's own calls raise no nonce, so this does not go through `send`.

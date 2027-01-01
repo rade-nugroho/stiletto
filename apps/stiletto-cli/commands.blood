@@ -85,8 +85,10 @@ pub enum Command {
     }
     /// Serve a local chain over JSON-RPC, empty or forked
     Node {
-        @cli.Command(help: "Node to fork from", value_name: "URL")
+        @cli.Command(help: "Node to fork from", value_name: "URL", env: "ETH_RPC_URL")
         rpc: Option<str>
+        @cli.Command(help: "Start an empty chain even if ETH_RPC_URL is set")
+        empty: bool
         @cli.Command(help: "Block to fork at", default: "latest")
         block: str
         @cli.Command(help: "Port on 127.0.0.1", default: "8545")

@@ -13,6 +13,10 @@ priv const BANK_ABI: str = r#"[{"inputs":[],"stateMutability":"payable","type":"
 priv const SOUND: str = "0x6080604052600280546001600160a01b0319163317905561028e806100235f395ff3fe608060405260043610610054575f3560e01c806327e235e3146100585780632ddbd13a146100965780632e1a7d4d146100ab57806341c0e1b5146100cc5780634c976409146100e0578063d0e30db014610102575b5f5ffd5b348015610063575f5ffd5b506100836100723660046101d4565b5f6020819052908152604090205481565b6040519081526020015b60405180910390f35b3480156100a1575f5ffd5b5061008360015481565b3480156100b6575f5ffd5b506100ca6100c5366004610201565b61010a565b005b3480156100d7575f5ffd5b506100ca610173565b3480156100eb575f5ffd5b50600154471015604051901515815260200161008d565b6100ca610197565b335f908152602081905260408120805483929061012890849061022c565b925050819055508060015f828254610140919061022c565b9091555050604051339082156108fc029083905f818181858888f1935050505015801561016f573d5f5f3e3d5ffd5b5050565b6002546001600160a01b03163314610189575f5ffd5b6002546001600160a01b0316ff5b335f90815260208190526040812080543492906101b5908490610245565b925050819055503460015f8282546101cd9190610245565b9091555050565b5f602082840312156101e4575f5ffd5b81356001600160a01b03811681146101fa575f5ffd5b9392505050565b5f60208284031215610211575f5ffd5b5035919050565b634e487b7160e01b5f52601160045260245ffd5b8181038181111561023f5761023f610218565b92915050565b8082018082111561023f5761023f61021856fea26469706673582212207d63b8fd412717c81c575d8acd6d48a5e4d7e24c701b48490cee8c5a06a911f064736f6c634300081e0033"
 priv const SOUND_ABI: str = r#"[{"inputs":[],"stateMutability":"payable","type":"constructor"},{"inputs":[{"internalType":"address","name":"","type":"address"}],"name":"balances","outputs":[{"internalType":"uint256","name":"","type":"uint256"}],"stateMutability":"view","type":"function"},{"inputs":[],"name":"deposit","outputs":[],"stateMutability":"payable","type":"function"},{"inputs":[],"name":"invariant_solvent","outputs":[{"internalType":"bool","name":"","type":"bool"}],"stateMutability":"view","type":"function"},{"inputs":[],"name":"kill","outputs":[],"stateMutability":"nonpayable","type":"function"},{"inputs":[],"name":"total","outputs":[{"internalType":"uint256","name":"","type":"uint256"}],"stateMutability":"view","type":"function"},{"inputs":[{"internalType":"uint256","name":"n","type":"uint256"}],"name":"withdraw","outputs":[],"stateMutability":"nonpayable","type":"function"}]"#
 
+// Two breaks both of its invariants in go(), and bad(3) fails an assertion.
+priv const TWO: str = "0x6080604052348015600e575f5ffd5b5060f48061001b5f395ff3fe6080604052348015600e575f5ffd5b50600436106044575f3560e01c80630f59f83a14604857806321d3f5761460525780632c74669c1460675780636e106f28146052575b5f5ffd5b605060015f55565b005b5f546040805191158252519081900360200190f35b605060723660046085565b8060ff16600303608257608260aa565b50565b5f602082840312156094575f5ffd5b813560ff8116811460a3575f5ffd5b9392505050565b634e487b7160e01b5f52600160045260245ffdfea2646970667358221220ce29d47bdf246a8072bdf8a7a2ec66cd02003b688a0c04f899865431be57cc4564736f6c634300081e0033"
+priv const TWO_ABI: str = r#"[{"inputs":[{"internalType":"uint8","name":"n","type":"uint8"}],"name":"bad","outputs":[],"stateMutability":"nonpayable","type":"function"},{"inputs":[],"name":"go","outputs":[],"stateMutability":"nonpayable","type":"function"},{"inputs":[],"name":"invariant_a","outputs":[{"internalType":"bool","name":"","type":"bool"}],"stateMutability":"view","type":"function"},{"inputs":[],"name":"invariant_b","outputs":[{"internalType":"bool","name":"","type":"bool"}],"stateMutability":"view","type":"function"}]"#
+
 /// Deploys `code` with ten ether and fuzzes what its ABI can change.
 priv fn hunt(code: str, abi: str, runs: u64, seed: u64) -> (FuzzReport, FuzzTarget) needs { StateAccess } fails { StateError, std.Malformed, std.json.Bad, stiletto.codec.abi.Error } {
     let m = Machine.new(KEY)
@@ -47,7 +51,7 @@ test "a fault three dependent calls deep is found and shrunk" {
 
 test "theft and a failed assertion are found" {
     provide { StateAccess.Empty } {
-        let (r, t) = hunt(BANK, BANK_ABI, 1_000, 2)?
+        let (r, t) = hunt(BANK, BANK_ABI, 2_000, 5)?
         let .Some(theft) = found(r, "profit") else { fail std.Malformed { at: 0 } }
         assert theft.steps.len() == 1 && t.methods[theft.steps[0].method].label == "refund(uint256)"
         // withdraw() after refund() gains too, but says nothing new.
@@ -71,5 +75,48 @@ test "the same seed gives the same run" {
         let (a, _) = hunt(SOUND, SOUND_ABI, 300, 9)?
         let (b, _) = hunt(SOUND, SOUND_ABI, 300, 9)?
         assert a.calls == b.calls && a.edges == b.edges && a.corpus == b.corpus
+    }
+}
+
+test "a fault hides no other, however many share a call" {
+    provide { StateAccess.Empty } {
+        let (r, _) = hunt(TWO, TWO_ABI, 500, 1)?
+        let names: Vec<str> = []
+        for f in r.failures {
+            assert f.steps.len() == 1
+            names.push("${f.kind} ${f.what}")
+        }
+        names.sort()
+        assert names == ["assertion bad(uint8)", "property invariant_a()", "property invariant_b()"]
+    }
+}
+
+// Clock breaks invariant_time 20 days after it is made, and invariant_empty when make() deploys its first contract.
+// tryKill() and inner() reach SELFDESTRUCT; odd() reverts with Panic(0x101), which is no assertion.
+priv const CLOCK: str = "0x60a0604052426080523480156012575f5ffd5b506080516102b861002b5f395f61013c01526102b85ff3fe608060405234801561000f575f5ffd5b5060043610610085575f3560e01c80636293bfef116100585780636293bfef14610114578063c12363a21461011c578063c6dad08214610124578063f1e0b9c11461012c575f5ffd5b80632e52d606146100895780634adb7729146100a4578063547f91b7146100ac5780635c36b186146100aa575b5f5ffd5b6100915f5481565b6040519081526020015b60405180910390f35b6100aa33ff5b005b604080516135a560f21b6020808301919091526bffffffffffffffffffffffff193060601b166022830152600160f81b603683015282518083036017018152603790920190925280519101206001600160a01b03163b155b604051901515815260200161009b565b610104610136565b6100aa61016b565b6100aa610180565b6100aa6101a9565b565b5f6101647f0000000000000000000000000000000000000000000000000000000000000000621a5e00610205565b4210905090565b634e487b7160e01b5f5261010160045260245ffd5b60405161018c906101f9565b604051809103905ff0801580156101a5573d5f5f3e3d5ffd5b5050565b306001600160a01b0316634adb77296040518163ffffffff1660e01b81526004015f604051808303815f87803b1580156101e1575f5ffd5b505af19250505080156101f2575060015b1561013457565b60588061022b83390190565b8082018082111561022457634e487b7160e01b5f52601160045260245ffd5b9291505056fe6080604052348015600e575f5ffd5b50603e80601a5f395ff3fe60806040525f5ffdfea26469706673582212209742d959eea058dcdb432ae9c86d6c362cd928cbe141644a93a908463213653264736f6c634300081e0033a26469706673582212205132656884afef507d977d52b00ffec299944e86b5806a2e5085c9b410d02c8764736f6c634300081e0033"
+priv const CLOCK_ABI: str = r#"[{"inputs":[],"name":"inner","outputs":[],"stateMutability":"nonpayable","type":"function"},{"inputs":[],"name":"invariant_empty","outputs":[{"internalType":"bool","name":"","type":"bool"}],"stateMutability":"view","type":"function"},{"inputs":[],"name":"invariant_time","outputs":[{"internalType":"bool","name":"","type":"bool"}],"stateMutability":"view","type":"function"},{"inputs":[],"name":"make","outputs":[],"stateMutability":"nonpayable","type":"function"},{"inputs":[],"name":"n","outputs":[{"internalType":"uint256","name":"","type":"uint256"}],"stateMutability":"view","type":"function"},{"inputs":[],"name":"odd","outputs":[],"stateMutability":"pure","type":"function"},{"inputs":[],"name":"ping","outputs":[],"stateMutability":"nonpayable","type":"function"},{"inputs":[],"name":"tryKill","outputs":[],"stateMutability":"nonpayable","type":"function"}]"#
+
+test "time and deployments alone break properties" {
+    provide { StateAccess.Empty } {
+        let (r, _) = hunt(CLOCK, CLOCK_ABI, 1_000, 1)?
+        let names: Vec<str> = []
+        for f in r.failures { names.push("${f.kind} ${f.what}") }
+        names.sort()
+        assert names == ["property invariant_empty()", "property invariant_time()", "selfdestruct inner()", "selfdestruct tryKill()"]
+    }
+}
+
+test "a destruction that is reverted does not count" {
+    provide { StateAccess.Empty } {
+        // With call data: SELFDESTRUCT, in a frame of its own. Without: CALL itself with one byte, then REVERT.
+        let m = with_code("361560075733ff5b60006000600160006000305af160006000fd")?
+        let w = Watcher {
+            target: who(0x1000), seen: Vec.filled(EDGES, 0), edges: 0, fresh: false, learned: [], at: 0, wrote: false, destroyed: false, frames: [], invalid: false, cheats: false
+        }
+        let _ = m.send(BlockEnv {}, Call { from: who(1), to: .Some(who(0x1000)), data: [1] }, mut w)?
+        assert w.destroyed
+        w.destroyed = false
+        let out = m.send(BlockEnv {}, Call { from: who(1), to: .Some(who(0x1000)) }, mut w)?
+        assert out.status is .Reverted && !w.destroyed
     }
 }

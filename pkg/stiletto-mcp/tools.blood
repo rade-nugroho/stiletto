@@ -117,10 +117,25 @@ pub struct Traced {
     pub trace: stiletto.evm.CallTracer
     /// Gas and success are what the chain recorded; `None` for calls that were never mined.
     pub matches: Option<bool> = .None
+    pub newer: bool = false
+    /// The caller had less ether than the call sends and was given the rest.
+    pub funded: bool = false
+}
+
+pub const FUNDED_WARNING: str = "the caller does not own the ether this call sends, and was given it for the simulation"
+pub const PARTIAL_WARNING: str = "the trace is too large to keep whole: some calls are shown without their data"
+pub const NEWER_WARNING: str = "this block follows the Amsterdam rules, which Stiletto does not have: it ran under Osaka's, so gas and even results may differ"
+
+/// A mined transaction run again.
+pub struct Replayed {
+    pub applied: stiletto.evm.Applied
+    /// Gas and success are what the chain recorded.
+    pub matches: bool
+    pub newer: bool
 }
 
 /// Runs a mined transaction again in the state it met. `alone` skips the block's earlier transactions.
-pub fn trace<P: stiletto.evm.Probe>(s: Setup, hash: str, alone: bool, mut p: P) -> (stiletto.evm.Applied, bool)
+pub fn trace<P: stiletto.evm.Probe>(s: Setup, hash: str, alone: bool, mut p: P) -> Replayed
     needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ToolError }
 {
     let url = s.url()?
@@ -131,11 +146,11 @@ pub fn trace<P: stiletto.evm.Probe>(s: Setup, hash: str, alone: bool, mut p: P) 
     try {
         provide { stiletto.fork.Remote(url, pin, s.cache.clone(), .Replay { located: l.clone(), alone }) } {
             let a = l.replay(mut m, alone, mut p)?
-            (a, a.gas_used == l.gas_used && a.status.is_success() == l.success)
+            Replayed { applied: a, matches: a.gas_used == l.gas_used && a.status.is_success() == l.success, newer: l.block.newer }
         }
     } catch {
         stiletto.evm.StateError { what } => fail no(what)
-        stiletto.fork.ReplayError.Refused { index, why } => fail no("transaction $index of the block is refused ($why), so the state here differs from the chain's")
+        stiletto.fork.ReplayError.Refused { index, why } => fail no("transaction $index of the block is refused ($why), so the state here differs from the chain's${if l.block.newer { "; $NEWER_WARNING" } else { "" }}")
     }
 }
 
@@ -157,14 +172,18 @@ pub fn call(s: Setup, q: Query) -> Traced needs { http.Client, std.sys.Clock, st
     let b = stiletto.fork.fetch_block(url, q.block, false, s.fork) catch { e => fail rpc_failed(e) }
     let m = stiletto.evm.Machine.new(s.key)
     let t = stiletto.evm.CallTracer.new()
+    let funded = false
     let applied = try {
         provide { stiletto.fork.Remote(url, b.pin, s.cache.clone(), .Call { env: b.env, call: c.clone() }) } {
             // Without this a caller short of ether would only show that it is.
-            if m.world.balance(c.from)?.lt(c.value) { m.world.set_balance(c.from, c.value)? }
+            if m.world.balance(c.from)?.lt(c.value) {
+                m.world.set_balance(c.from, c.value)?
+                funded = true
+            }
             m.send(b.env, c, mut t)?
         }
     } catch { e => fail state_failed(e) }
-    Traced { applied, trace: t }
+    Traced { applied, trace: t, newer: b.newer, funded }
 }
 
 pub fn Traced.json(t: Traced, returns: Option<str>) -> str fails { ToolError } {
@@ -175,6 +194,9 @@ pub fn Traced.json(t: Traced, returns: Option<str>) -> str fails { ToolError } {
     w.field_str("status", if t.applied.status.is_success() { "success" } else if t.applied.status is .Reverted { "reverted" } else { "${t.applied.status}" })
     w.field_u64("gasUsed", t.applied.gas_used)
     if t.matches is .Some(same) { w.field_bool("matchesChain", same) }
+    if t.newer { w.field_str("warning", NEWER_WARNING) }
+    if t.funded { w.field_bool("fundedCaller", true) }
+    if t.trace.partial { w.field_bool("partial", true) }
     if t.applied.status is .Reverted { w.field_str("reason", stiletto.codec.revert_reason(t.applied.output)) }
     if value is .Some(v) { w.field_raw("returns", v) catch { _ => fail no("the return value is not JSON") } }
     w.key("trace")
@@ -195,7 +217,10 @@ pub struct Hunt {
     pub funds: str = "0"
 }
 
-pub struct Hunted { pub target: stiletto.evm.FuzzTarget, pub senders: Vec<stiletto.codec.Address>, pub report: stiletto.evm.FuzzReport }
+pub struct Hunted { pub newer: bool = false, pub target: stiletto.evm.FuzzTarget, pub senders: Vec<stiletto.codec.Address>, pub report: stiletto.evm.FuzzReport }
+
+/// The most call data nodes accept in a transaction.
+priv const MOST_CALL_DATA: u64 = 128 * 1024
 
 priv const DEPLOYER: stiletto.codec.Address = stiletto.codec.Address { bytes: [
     0xde, 0xb1, 0x0e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
@@ -209,7 +234,11 @@ pub fn hunt(s: Setup, h: Hunt) -> Hunted needs { http.Client, std.sys.Clock, std
         if l.address is .Some(_) {
             let url = s.url()?
             let b = stiletto.fork.fetch_block(url, h.block, false, s.fork) catch { e => fail rpc_failed(e) }
-            provide { stiletto.fork.Remote(url, b.pin, s.cache.clone(), .Unknown) } { hunt_in(s, h, l, b.env, config)? }
+            provide { stiletto.fork.Remote(url, b.pin, s.cache.clone(), .Unknown) } {
+                let done = hunt_in(s, h, l, b.env, config)?
+                done.newer = b.newer
+                done
+            }
         } else {
             let env = stiletto.evm.BlockEnv { fork: s.fork ?? .Osaka, chain_id: 31337, number: 1, timestamp: 1_700_000_000 }
             provide { stiletto.evm.StateAccess.Empty } { hunt_in(s, h, l, env, config)? }
@@ -260,6 +289,9 @@ priv fn hunt_in(s: Setup, h: Hunt, l: Loaded, env: stiletto.evm.BlockEnv, config
             if !x.is_view() { target.methods.push(stiletto.evm.FuzzMethod.unknown(stiletto.bytecode.Entry { selector: x.selector, pc: x.pc }.selector_bytes())) }
         }
     }
+    for x in target.methods {
+        if (x.inputs.size() ?? std.u64.MAX) > MOST_CALL_DATA { fail no("`${x.label}` takes more than $MOST_CALL_DATA bytes of arguments, more than a transaction can carry") }
+    }
     if target.methods.is_empty() { fail no("nothing to call: no function that changes state was found; name some with signatures") }
     let report = m.fuzz(env, target.clone(), config.clone())?
     Hunted { target, senders: config.senders.clone(), report }
@@ -274,6 +306,7 @@ pub fn Hunted.json(h: Hunted) -> str {
         w.field_u64("functions", h.target.methods.len())
         w.field_u64("properties", h.target.properties.len())
         if h.report.cheatcodes { w.field_str("warning", CHEATCODE_WARNING) }
+        if h.newer { w.field_str("forkWarning", NEWER_WARNING) }
         w.key("failures")
         w.begin_array()
         for f in h.report.failures {

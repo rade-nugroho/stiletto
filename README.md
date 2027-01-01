@@ -38,6 +38,7 @@ stiletto fuzz 0xVAULT --sig 'deposit()' --sig 'withdraw(uint256)'
 
 # A local chain on top of a real one, for cast, forge scripts and ethers
 stiletto node --rpc URL --block 21000000
+stiletto node --empty
 
 # A terminal browser for findings, functions and code, or for a trace
 stiletto view 0xTARGET
@@ -77,7 +78,7 @@ Two choices shape the interpreter:
 - **State is an effect.** Running code `needs { StateAccess }`, a service with three reads: an account, a storage slot and a block hash. An empty chain and a remote one are two layers of it, and the code between is the same. What execution changes stays in a journal, so a layer never writes. The codec, crypto, bytecode and EVM packages declare `caps: []`, and the compiler refuses them files, sockets and clocks.
 - **Watching is a type parameter.** Tracers and the fuzzer's coverage implement `Probe`, and the interpreter is compiled once for each. A run that watches nothing pays nothing for it.
 
-A fork rehearses a transaction on what it knows, notes every account and slot it had to guess, asks for all of them in batches, and repeats until nothing is missing. Then it runs the transaction for real. Reads are kept by block hash in `~/.cache/stiletto/reads.db`.
+A fork rehearses a transaction on what it knows, notes every account and slot it had to guess, asks for all of them in batches, and repeats until nothing is missing. Then it runs the transaction for real. Reads are kept by block hash in `~/.cache/stiletto/reads.db`, except those of development nodes, which change state without making a block.
 
 ## Checks
 
@@ -85,6 +86,7 @@ A fork rehearses a transaction on what it knows, notes every account and slot it
 blood test                  # every package
 tests/e2e/run.sh            # against Foundry's anvil, transaction by transaction
 python3 tests/e2e/mcp.py    # the MCP server, as a client sees it
+python3 tests/e2e/hostile.py    # nodes that reorganise, limit and lie
 ```
 
 `run.sh` needs `anvil`, `cast` and `solc`. It sends 26 transactions that cover precompiles, refunds, creation, destruction, transient storage, EIP-7702 and EIP-7623 to anvil and to Stiletto's node. Gas, status, logs, storage and balances must agree, and so must a replay of each with `stiletto trace`.
@@ -92,10 +94,11 @@ python3 tests/e2e/mcp.py    # the MCP server, as a client sees it
 ## Limits
 
 - State roots are not computed, so the local node's blocks carry zero roots and a hash of its own.
-- Proposed forks after Osaka, rollup fee rules and Foundry cheatcodes are missing. A rollup's deposit transactions run without fees.
+- **Amsterdam is missing.** Sepolia and Hoodi already follow it, and mainnet is to on 26 January 2027. Blocks made under it run under Osaka's rules, with a warning: gas differs, and results may.
+- Rollup fee rules and Foundry cheatcodes are missing. A rollup's deposit transactions run without fees.
 - A fork whose chain is not mainnet, Sepolia, Holesky or Hoodi runs under Osaka's rules; `trace --fork NAME` changes that.
-- The local node keeps state for its newest block only, and filters logs by one address and one topic.
-- The scanner does not recognise reentrancy locks, nor the jump tables that recent Vyper versions make.
+- The local node keeps state for its newest block only, takes no state overrides, and signs nothing: its accounts can send, but sign permits with a wallet in your script.
+- The scanner does not recognise reentrancy locks. It says so when it could not follow all of a contract, as with the jump tables that recent Vyper versions make.
 
 ## Credits
 

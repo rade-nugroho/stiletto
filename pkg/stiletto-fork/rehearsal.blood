@@ -79,11 +79,12 @@ priv fn rehearse(plan: Plan) needs { stiletto.evm.StateAccess } fails { stiletto
 
 /// Asks for everything in parallel and keeps what was answered. Says how much that was.
 priv fn fetch_all(url: str, pin: Pin, mut c: Cache, wants: Vec<Want>, mut pace: Pace) -> u64 needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let at_block = by_hash(pin)
     let calls: Vec<Ask> = []
     for w in wants {
         match w {
-            .Account(a) => for q in ask_account(pin, a) { calls.push(q.clone()) }
-            .Slot { account, slot } => calls.push(ask_slot(pin, account, slot))
+            .Account(a) => for q in ask_account(at_block, a) { calls.push(q.clone()) }
+            .Slot { account, slot } => calls.push(ask_slot(at_block, account, slot))
         }
     }
     let got = ask_ahead(url, calls, mut pace)
@@ -120,7 +121,7 @@ priv fn fetch_all(url: str, pin: Pin, mut c: Cache, wants: Vec<Want>, mut pace: 
 priv fn start_cache(url: str, pin: Pin, path: Option<str>, plan: Plan) -> Shared<Mutex<Cache>>
     needs { std.sys.Fs, std.sys.Clock, http.Client } fails { stiletto.evm.StateError }
 {
-    let c = open_cache(path)?
+    let c = open_cache(if is_lasting(url, pin) { path.clone() } else { .None })?
     if plan is .Unknown { return c }
     let r = Shared.new_mutex(Rehearsal { known: std.SecureMap.with_key(TABLE_KEY), missing: std.SecureMap.with_key(TABLE_KEY) })
     // One request may fail for a passing reason; two rounds without an answer are not worth a third.

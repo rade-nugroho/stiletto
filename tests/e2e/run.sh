@@ -99,6 +99,44 @@ check "estimate" "$(cast estimate --rpc-url $s --from $me $to 'store(uint256)' 3
 check "call" "$(cast call --rpc-url $s $to 'slots(uint256)(uint256)' 1)" "$(cast call --rpc-url $a $to 'slots(uint256)(uint256)' 1)"
 check "simulated call" "$(./stiletto call $to 'slots(uint256)(uint256)' 1 --rpc $a)" "[\"$(cast call --rpc-url $a $to 'slots(uint256)(uint256)' 1)\"]"
 
+# Logs by address, by lists and by later topics; and answers that must not be guessed.
+seen=$(cast keccak 'Seen(address,uint256,bytes)')
+logs() { cast rpc --rpc-url "$1" eth_getLogs "$2" | python3 -c '
+import json,sys
+print([(l["blockNumber"],l["transactionHash"],l["topics"],l["data"]) for l in json.load(sys.stdin)])'; }
+n32=0x0000000000000000000000000000000000000000000000000000000000000022
+for filter in "{\"fromBlock\":\"0x0\",\"address\":\"$to\"}" "{\"fromBlock\":\"0x0\",\"address\":[\"$me\",\"$to\"],\"topics\":[[\"$seen\"],null,\"$n32\"]}" \
+    "{\"fromBlock\":\"0x0\",\"topics\":[\"$n32\"]}" "{\"fromBlock\":\"0x2\",\"toBlock\":\"0x6\"}"; do
+    check "logs $filter" "$(logs $s "$filter")" "$(logs $a "$filter")"
+done
+pick='import json,sys; t=json.load(sys.stdin); print([(k,t.get(k)) for k in ("type","from","to","nonce","input","value","yParity","r","s","authorizationList","accessList")])'
+check "delegation as the node gives it" "$(cast rpc --rpc-url $s eth_getTransactionByHash "$hash" | python3 -c "$pick")" "$(cast rpc --rpc-url $a eth_getTransactionByHash "$hash" | python3 -c "$pick")"
+check "a block to come" "$(cast rpc --rpc-url $s eth_getBlockByNumber 0xffff false)" "null"
+refused() { cast rpc --rpc-url $s "$@" 2>&1 | grep -c "error code"; }
+check "state overrides are refused" "$(refused eth_call "{\"to\":\"$to\"}" latest "{\"$to\":{\"balance\":\"0x1\"}}")" "1"
+check "earlier state is refused" "$(refused eth_call "{\"to\":\"$to\"}" 0x2)" "1"
+check "other tracers are refused" "$(refused debug_traceTransaction "$hash" '{"tracer":"prestateTracer"}')" "1"
+check "time does not run out" "$(refused evm_setNextBlockTimestamp 0xffffffffffffffff)$(refused evm_increaseTime 0xffffffffffffffff)" "11"
+check "a fee below the base fee" "$(refused eth_sendTransaction "{\"from\":\"$me\",\"to\":\"$to\",\"gas\":\"0x10000\",\"gasPrice\":\"0x1\"}")" "1"
+check "an unknown block hash" "$(cast rpc --rpc-url $s eth_getBlockByHash 0x$(printf 'de%.0s' $(seq 32)) false)" "null"
+check "the first block by its hash" "$(cast rpc --rpc-url $s eth_getBlockByHash "$(cast block 0 -f hash --rpc-url $s)" false | python3 -c 'import json,sys;print(json.load(sys.stdin)["number"])')" "0x0"
+# GASPRICE PUSH0 MSTORE PUSH1 32 PUSH0 RETURN, as init code.
+price="{\"from\":\"$me\",\"data\":\"0x3a5f5260205ff3\",\"gasPrice\":\"0xb2d05e00\"}"
+check "the gas price a call sees" "$(cast rpc --rpc-url $s eth_call "$price" latest)" "$(cast rpc --rpc-url $a eth_call "$price" latest)"
+for url in $a $s; do
+    from=$(cast block latest -f timestamp --rpc-url $url)
+    cast rpc --rpc-url $url anvil_mine 0xa 0xe10 >/dev/null
+    echo $(($(cast block latest -f timestamp --rpc-url $url) - from)) >"$work/apart.$(echo $url | tail -c 2)"
+done
+check "blocks an hour apart" "$(($(cat "$work/apart.6") / 3600))" "$(($(cat "$work/apart.5") / 3600))"
+check "time does not go back" "$(refused evm_setNextBlockTimestamp 5)" "1"
+
+# A development node changes state without a block, which no cached read may hide.
+slot() { ./stiletto call $to 'counter()(uint256)' --rpc $a; }
+slot >/dev/null
+cast rpc --rpc-url $a anvil_setStorageAt $to 0x1 0x000000000000000000000000000000000000000000000000000000000000002a >/dev/null
+check "no stale read" "$(slot)" '["42"]'
+
 # A node forked from anvil sees its state, changes its own copy, and takes changes back.
 ./stiletto node --rpc $a --port 18547 2>/dev/null & fork_pid=$!
 trap 'kill $anvil_pid $node_pid $fork_pid 2>/dev/null; rm -rf "$work"' EXIT
@@ -116,6 +154,28 @@ cast rpc --rpc-url $f evm_revert "$snap" >/dev/null
 check "fork: snapshot taken back" "$(cast storage --rpc-url $f $to 0)" "$before"
 check "fork: remote untouched" "$(cast storage --rpc-url $a $to 0)" "$before"
 check "fork: balance taken back" "$(cast balance --rpc-url $f 0x00000000000000000000000000000000000000aa)" "0"
+
+# Logs from before the fork and after it, in one answer.
+cast rpc --rpc-url $f eth_sendTransaction "{\"from\":\"$me\",\"to\":\"$to\",\"data\":\"$(cast calldata 'logs(bytes)' 0x01)\"}" >/dev/null
+count() { cast rpc --rpc-url "$1" eth_getLogs "{\"fromBlock\":\"0x0\",\"address\":\"$to\"}" | python3 -c 'import json,sys;print(len(json.load(sys.stdin)))'; }
+check "fork: logs of both chains" "$(count $f)" "$(($(count $a) + 2))"
+
+# When the remote node fails in the middle of a transaction, nothing of it stays.
+python3 "$here/flaky.py" $a 18548 "$work/broken" & flaky_pid=$!
+sleep 1
+./stiletto node --rpc http://127.0.0.1:18548 --port 18549 2>/dev/null & weak_pid=$!
+trap 'kill $anvil_pid $node_pid $fork_pid $flaky_pid $weak_pid 2>/dev/null; rm -rf "$work"' EXIT
+w=http://127.0.0.1:18549
+i=0; until cast chain-id --rpc-url $w >/dev/null 2>&1; do i=$((i + 1)); [ $i -gt 50 ] && { echo "no weak fork"; exit 1; }; sleep 0.2; done
+who() { echo "$(cast nonce --rpc-url $w $me) $(cast balance --rpc-url $w $me) $(cast block-number --rpc-url $w)"; }
+before=$(who)
+touch "$work/broken"
+ask="{\"from\":\"$me\",\"to\":\"$to\",\"gas\":\"0x100000\",\"data\":\"$(cast calldata 'store(uint256)' 50)\"}"
+check "failing remote: the error is passed on" "$(cast rpc --rpc-url $w eth_sendTransaction "$ask" 2>&1 | grep -c 'out of order')" "1"
+check "failing remote: nothing stays" "$(who)" "$before"
+rm "$work/broken"
+cast rpc --rpc-url $w eth_sendTransaction "$ask" >/dev/null
+check "failing remote: works again" "$(cast call --rpc-url $w $to 'slots(uint256)(uint256)' 49)" "50"
 
 echo "$checks checks, $failed failed"
 [ $failed -eq 0 ]

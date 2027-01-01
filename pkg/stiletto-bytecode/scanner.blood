@@ -42,6 +42,8 @@ pub struct Report {
     pub functions: Vec<Traits>
     /// Worst first.
     pub findings: Vec<Finding>
+    /// The code has more paths than were followed, so something may be missing.
+    pub partial: bool
 }
 
 priv struct Scan {
@@ -68,7 +70,8 @@ priv fn add(mut s: Scan, kind: str, severity: Severity, pc: u64, note: str) {
 }
 
 impl Visitor for Scan {
-    fn matched(mut _v: Self, _selector: u32, _entry: Path) {}
+    // The selector may be looked at again inside its function. Other functions have walks of their own.
+    fn matched(mut v: Self, selector: u32, _entry: Path) -> bool { v.selector == .Some(selector) }
     fn visit(mut v: Self, p: Path, op: u8) {
         let sensitive = op == 0x55 || op == 0xf1 || op == 0xf2 || op == 0xf4 || op == 0xff || op == 0xf0 || op == 0xf5
         if sensitive && !p.guarded { v.traits.guarded = false }
@@ -97,7 +100,8 @@ impl Visitor for Scan {
                 if peek(p, 0) is .Input && !p.guarded { add(mut v, "controlled-storage-slot", .High, p.pc, "SSTORE to a slot taken straight from the call data") }
                 if p.called { add(mut v, "write-after-call", .Medium, p.pc, "SSTORE after an external call: reentrancy, unless a lock is held") }
             }
-            0x5d => v.traits.writes = true
+            // A new contract is a change, and raises the nonce.
+            0x5d | 0xf0 | 0xf5 => v.traits.writes = true
             0x50 => if peek(p, 0) is .Success(at) && !v.dropped.contains(at) { v.dropped.push(at) }
             0x57 => {
                 if peek(p, 1) is .Success(at) && !v.tested.contains(at) { v.tested.push(at) }
@@ -141,22 +145,25 @@ priv fn proxy_kind(code: [u8]) -> Option<str> {
 /// Reads deployed (runtime) code.
 pub fn scan(code: [u8]) -> Report {
     let meta = metadata(code)
-    let body = runtime(code)
+    // All of it, whatever the trailer claims: code can lie in what looks like metadata, and run.
+    let body = code
     let targets = jump_targets(body)
-    let found = find_functions(body, targets)
+    let budget = SCAN_STEPS
+    let found = find_functions(body, targets, mut budget)
     let findings: Vec<Finding> = []
     let list: Vec<Traits> = []
+    let whole = found.whole
     for i in 0..found.found.len() {
         let e = found.found[i]
         let s = new_scan(.Some(e.selector), fresh(e.selector, e.pc))
-        walk(body, targets, found.paths[i].clone(), mut s)
+        if !walk(body, targets, found.paths[i].clone(), mut s, mut budget) { whole = false }
         report_dropped(mut s)
         list.push(s.traits)
         for f in s.findings { merge(mut findings, f) }
     }
     // The dispatcher itself and what it falls through to.
     let rest = new_scan(.None, fresh(0, 0))
-    walk(body, targets, entry_path(), mut rest)
+    if !walk(body, targets, entry_path(), mut rest, mut budget) { whole = false }
     report_dropped(mut rest)
     for f in rest.findings { merge(mut findings, f) }
     let solc = if meta is .Some(m) { m.solc.clone() } else { Option<str>.None }
@@ -164,7 +171,7 @@ pub fn scan(code: [u8]) -> Report {
         findings.push(Finding { kind: "unchecked-arithmetic", severity: .Low, pc: 0, selector: .None, note: "solc $v does not check arithmetic for overflow" })
     }
     findings.sort_by { a, b => if a.severity == b.severity { a.pc.cmp(b.pc) } else { b.severity.cmp(a.severity) } }
-    Report { size: code.len(), solc, proxy: proxy_kind(body), functions: list, findings }
+    Report { size: code.len(), solc, proxy: proxy_kind(body), functions: list, findings, partial: !whole }
 }
 
 priv fn fresh(selector: u32, pc: u64) -> Traits {
@@ -183,6 +190,7 @@ pub fn Traits.is_view(t: Traits) -> bool { !t.writes && !t.calls && !t.delegates
 pub fn Report.write(r: Report, mut w: std.json.Writer) {
     w.begin_object()
     w.field_u64("size", r.size)
+    if r.partial { w.field_bool("partial", true) }
     if r.solc is .Some(v) { w.field_str("solc", v) }
     if r.proxy is .Some(v) { w.field_str("proxy", v) }
     w.key("functions")
