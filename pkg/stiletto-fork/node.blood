@@ -160,6 +160,7 @@ priv fn run_mined(mut n: Node, tx: stiletto.codec.Transaction, from: stiletto.co
     needs { stiletto.evm.StateAccess } fails { Fault, stiletto.evm.StateError }
 {
     let env = next_env(n)
+    if tx.gas_limit > std.num.min(env.gas_limit, MOST_GAS) { fail fault(-32003, "transaction refused: its gas limit is above the block's") }
     let t = stiletto.evm.CallTracer.new()
     match n.m.apply(env, tx, from, mut t)? {
         .Err(why) => fail fault(-32003, "transaction refused: $why")
@@ -187,9 +188,12 @@ priv fn send_asked(mut n: Node, a: Asked) -> stiletto.codec.B256 needs { stilett
     run_mined(mut n, tx, a.from, stiletto.codec.keccak(b))?
 }
 
+/// One request holds up all others while it runs, and some chains set no real limit to a block's gas.
+priv const MOST_GAS: u64 = 200_000_000
+
 priv fn call_of(a: Asked, gas: u64, base_fee: uint.U256) -> stiletto.evm.Call {
     let gas_price = if a.price is .Some(most) { most.min(base_fee.saturating_add(a.tip ?? uint.U256.ZERO)) } else { uint.U256.ZERO }
-    stiletto.evm.Call { from: a.from, to: a.to, value: a.value, data: a.data.clone(), gas, gas_price }
+    stiletto.evm.Call { from: a.from, to: a.to, value: a.value, data: a.data.clone(), gas: std.num.min(gas, MOST_GAS), gas_price }
 }
 
 priv fn reverted(a: stiletto.evm.Applied) -> Fault {
@@ -791,9 +795,23 @@ pub fn Node.handle(mut n: Node, body: [u8]) -> std.bytes.Bytes needs { stiletto.
     out
 }
 
+/// Whether a request is from a program on this computer and not from a web page, which could otherwise change the chain
+/// and spend the remote node's quota. A page names itself in `Origin`, and one whose own name was pointed at 127.0.0.1
+/// gives that name in `Host`. Wallet extensions may ask: they reach any address anyway.
+priv fn is_local(host: Option<str>, origin: Option<str>) -> bool {
+    if origin is .Some(o) && !o.starts_with("chrome-extension://") && !o.starts_with("moz-extension://") { return false }
+    let .Some(h) = host else { return true }
+    for name in ["127.0.0.1", "localhost", "[::1]"] {
+        if h.len() < name.len() || !std.text.eq_ignore_ascii_case(h[..name.len()], name) { continue }
+        if h.len() == name.len() || h[name.len()..].starts_with(":") { return true }
+    }
+    false
+}
+
 priv layer Desk(move node: Shared<Mutex<Node>>): http.App needs { stiletto.evm.StateAccess, http.Client, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/", 1)? }
     fn handle(mut req: http.Request) -> http.Response {
+        if !is_local(req.header("host"), req.header("origin")) { return http.Response.text(403, "only programs on this computer may ask, at 127.0.0.1 or localhost\n") }
         if http.unmatched_response(req) is .Some(r) { return r }
         let body = Shared.with_mutex(node) { mut n => n.handle(req.body_bytes()) }
         http.Response.bytes(200, body.view_of().to_vec()).with_content_type("application/json")

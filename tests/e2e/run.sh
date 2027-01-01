@@ -166,6 +166,17 @@ cast rpc --rpc-url $f eth_sendTransaction "{\"from\":\"$me\",\"to\":\"$to\",\"da
 count() { cast rpc --rpc-url "$1" eth_getLogs "{\"fromBlock\":\"0x0\",\"address\":\"$to\"}" | python3 -c 'import json,sys;print(len(json.load(sys.stdin)))'; }
 check "fork: logs of both chains" "$(count $f)" "$(($(count $a) + 2))"
 
+# Web pages must not reach the node, and no single request may hold it up.
+code_for() { curl -s -m 20 -o /dev/null -w '%{http_code}' $s -H "$1" -d '{"jsonrpc":"2.0","id":1,"method":"evm_mine","params":[]}'; }
+height=$(cast block-number --rpc-url $s)
+check "a web page is refused" "$(code_for 'Origin: https://evil.example')" "403"
+check "a name pointed at this computer is refused" "$(code_for 'Host: evil.example')" "403"
+check "neither mined a block" "$(cast block-number --rpc-url $s)" "$height"
+spin=0x00000000000000000000000000000000005b6000
+cast rpc --rpc-url $s anvil_setCode $spin 0x5b600056 >/dev/null
+check "an endless call ends" "$(curl -s -m 20 $s -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_call\",\"params\":[{\"to\":\"$spin\",\"gas\":\"0xffffffffffffffff\"},\"latest\"]}" | grep -c 'execution failed')" "1"
+check "a transaction above the block's gas is refused" "$(cast rpc --rpc-url $s eth_sendTransaction "{\"from\":\"$me\",\"to\":\"$spin\",\"gas\":\"0xffffffffff\"}" 2>&1 | grep -c 'refused')" "1"
+
 # When the remote node fails in the middle of a transaction, nothing of it stays.
 python3 "$here/flaky.py" $a $((port + 3)) "$work/broken" & flaky_pid=$!
 sleep 1

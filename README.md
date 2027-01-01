@@ -96,6 +96,7 @@ python3 tests/e2e/hostile.py    # nodes that reorganise, limit and lie
 - State roots are not computed, so the local node's blocks carry zero roots and a hash of its own.
 - Rollup fee rules and Foundry cheatcodes are missing. A rollup's deposit transactions run without fees.
 - Amsterdam's rules apply to every block that carries an access list, whatever its chain. Other blocks of chains besides mainnet, Sepolia, Holesky and Hoodi run under Osaka's. `--fork NAME` overrides this, and tries a contract under rules its chain does not have yet.
+- The local node answers programs on this computer, not web pages: requests with a web `Origin`, or a `Host` other than 127.0.0.1 or localhost, get 403. One call may use 200 million gas at most.
 - The local node keeps state for its newest block only, takes no state overrides, and signs nothing: its accounts can send, but sign permits with a wallet in your script.
 - The scanner does not recognise reentrancy locks. It says so when it could not follow all of a contract, as with the jump tables that recent Vyper versions make.
 

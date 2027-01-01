@@ -45,3 +45,11 @@ test "block names" {
     assert block_tag("latest")? == "latest" && block_tag("255")? == "0xff" && block_tag("0x10")? == "0x10"
     assert (try block_tag("pending now")) is .Err(_)
 }
+
+test "web pages may not ask the local node" {
+    for host in ["127.0.0.1:8545", "localhost:8545", "LOCALHOST", "[::1]:8545"] { assert is_local(.Some(host.clone()), .None) }
+    for host in ["evil.example:8545", "localhost.evil.example", "127.0.0.1.evil.example:8545", "127.0.0.10", ""] { assert !is_local(.Some(host.clone()), .None) }
+    for origin in ["https://evil.example", "http://localhost:3000", "null", ""] { assert !is_local(.Some("localhost:8545"), .Some(origin.clone())) }
+    assert is_local(.Some("localhost:8545"), .Some("chrome-extension://nkbihfbeogaeaoehlefnkodbefgpgknn"))
+    assert is_local(.None, .None)
+}
