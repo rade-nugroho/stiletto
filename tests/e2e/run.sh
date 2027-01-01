@@ -2,7 +2,11 @@
 # Compares Stiletto with Foundry's anvil, transaction by transaction. Needs anvil, cast, solc and a built ./stiletto.
 #   1. Sends each transaction to anvil, runs it again with `stiletto trace`, and compares gas and outcome.
 #   2. Sends the same transactions to `stiletto node` and compares receipts, logs and the final storage.
+#
+# tests/e2e/run.sh [HARDFORK] [FIRST PORT]: osaka unless named; two runs need ports of their own.
 set -u
+hardfork=${1:-osaka}
+port=${2:-18545}
 cd "$(dirname "$0")/../.." || exit 1
 here=tests/e2e
 work=$(mktemp -d) || exit 1
@@ -11,13 +15,13 @@ export XDG_CACHE_HOME="$HOME_CACHE"
 unset ETH_RPC_URL
 key=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
 me=0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
-a=http://127.0.0.1:18545
-s=http://127.0.0.1:18546
+a=http://127.0.0.1:$((port + 0))
+s=http://127.0.0.1:$((port + 1))
 failed=0
 checks=0
 
-anvil --port 18545 --hardfork osaka --silent & anvil_pid=$!
-./stiletto node --port 18546 2>"$work/node.log" & node_pid=$!
+anvil --port $((port + 0)) --hardfork $hardfork --silent & anvil_pid=$!
+./stiletto node --fork $hardfork --port $((port + 1)) 2>"$work/node.log" & node_pid=$!
 trap 'kill $anvil_pid $node_pid 2>/dev/null; rm -rf "$work"' EXIT
 for url in $a $s; do
     i=0
@@ -50,18 +54,19 @@ send() { # name, then cast mktx arguments
     name=$1; shift
     raw=$(cast mktx --private-key $key --chain 31337 --nonce $nonce --gas-price 3gwei --priority-gas-price 0 "$@" 2>&1) || { echo "cannot sign $name: $raw"; exit 1; }
     nonce=$((nonce + 1))
-    for url in $a $s; do cast rpc --rpc-url $url eth_sendRawTransaction "$raw" >"$work/hash.$(echo $url | tail -c 2)" 2>&1; done
-    hash=$(tr -d '"' <"$work/hash.5")
-    check "$name: hash" "$(tr -d '"' <"$work/hash.6")" "$hash"
+    cast rpc --rpc-url $a eth_sendRawTransaction "$raw" >"$work/hash.a" 2>&1
+    cast rpc --rpc-url $s eth_sendRawTransaction "$raw" >"$work/hash.s" 2>&1
+    hash=$(tr -d '"' <"$work/hash.a")
+    check "$name: hash" "$(tr -d '"' <"$work/hash.s")" "$hash"
     theirs=$(cast rpc --rpc-url $a eth_getTransactionReceipt "$hash" | fields)
     check "$name: receipt" "$(cast rpc --rpc-url $s eth_getTransactionReceipt "$hash" | fields)" "$theirs"
-    traced=$(./stiletto trace "$hash" --rpc $a --fork osaka 2>&1 | tail -1)
+    traced=$(./stiletto trace "$hash" --rpc $a --fork $hardfork 2>&1 | tail -1)
     case $traced in *", as on the chain") checks=$((checks + 1)) ;; *) failed=$((failed + 1)); echo "FAIL $name: trace: $traced" ;; esac
 }
 
-send deploy --gas-limit 5000000 --create "$code"
+send deploy --gas-limit 16000000 --create "$code"
 to=$(cast compute-address $me --nonce 0 | awk '{print $NF}')
-g="--gas-limit 3000000"
+g="--gas-limit 15000000"
 send fund $g --value 1ether $to
 send store $g $to 'store(uint256)' 12
 send clear $g $to 'clear(uint256)' 9
@@ -123,12 +128,13 @@ check "the first block by its hash" "$(cast rpc --rpc-url $s eth_getBlockByHash 
 # GASPRICE PUSH0 MSTORE PUSH1 32 PUSH0 RETURN, as init code.
 price="{\"from\":\"$me\",\"data\":\"0x3a5f5260205ff3\",\"gasPrice\":\"0xb2d05e00\"}"
 check "the gas price a call sees" "$(cast rpc --rpc-url $s eth_call "$price" latest)" "$(cast rpc --rpc-url $a eth_call "$price" latest)"
+apart=
 for url in $a $s; do
     from=$(cast block latest -f timestamp --rpc-url $url)
     cast rpc --rpc-url $url anvil_mine 0xa 0xe10 >/dev/null
-    echo $(($(cast block latest -f timestamp --rpc-url $url) - from)) >"$work/apart.$(echo $url | tail -c 2)"
+    apart="$apart $((($(cast block latest -f timestamp --rpc-url $url) - from) / 3600))"
 done
-check "blocks an hour apart" "$(($(cat "$work/apart.6") / 3600))" "$(($(cat "$work/apart.5") / 3600))"
+check "blocks an hour apart" "${apart##* }" "$(echo $apart | cut -d' ' -f1)"
 check "time does not go back" "$(refused evm_setNextBlockTimestamp 5)" "1"
 
 # A development node changes state without a block, which no cached read may hide.
@@ -138,9 +144,9 @@ cast rpc --rpc-url $a anvil_setStorageAt $to 0x1 0x00000000000000000000000000000
 check "no stale read" "$(slot)" '["42"]'
 
 # A node forked from anvil sees its state, changes its own copy, and takes changes back.
-./stiletto node --rpc $a --port 18547 2>/dev/null & fork_pid=$!
+./stiletto node --fork $hardfork --rpc $a --port $((port + 2)) 2>/dev/null & fork_pid=$!
 trap 'kill $anvil_pid $node_pid $fork_pid 2>/dev/null; rm -rf "$work"' EXIT
-f=http://127.0.0.1:18547
+f=http://127.0.0.1:$((port + 2))
 i=0; until cast chain-id --rpc-url $f >/dev/null 2>&1; do i=$((i + 1)); [ $i -gt 50 ] && { echo "no fork"; exit 1; }; sleep 0.2; done
 check "fork reads" "$(cast storage --rpc-url $f $to 1)" "$(cast storage --rpc-url $a $to 1)"
 before=$(cast storage --rpc-url $a $to 0)
@@ -161,21 +167,38 @@ count() { cast rpc --rpc-url "$1" eth_getLogs "{\"fromBlock\":\"0x0\",\"address\
 check "fork: logs of both chains" "$(count $f)" "$(($(count $a) + 2))"
 
 # When the remote node fails in the middle of a transaction, nothing of it stays.
-python3 "$here/flaky.py" $a 18548 "$work/broken" & flaky_pid=$!
+python3 "$here/flaky.py" $a $((port + 3)) "$work/broken" & flaky_pid=$!
 sleep 1
-./stiletto node --rpc http://127.0.0.1:18548 --port 18549 2>/dev/null & weak_pid=$!
+./stiletto node --fork $hardfork --rpc http://127.0.0.1:$((port + 3)) --port $((port + 4)) 2>/dev/null & weak_pid=$!
 trap 'kill $anvil_pid $node_pid $fork_pid $flaky_pid $weak_pid 2>/dev/null; rm -rf "$work"' EXIT
-w=http://127.0.0.1:18549
+w=http://127.0.0.1:$((port + 4))
 i=0; until cast chain-id --rpc-url $w >/dev/null 2>&1; do i=$((i + 1)); [ $i -gt 50 ] && { echo "no weak fork"; exit 1; }; sleep 0.2; done
 who() { echo "$(cast nonce --rpc-url $w $me) $(cast balance --rpc-url $w $me) $(cast block-number --rpc-url $w)"; }
 before=$(who)
 touch "$work/broken"
-ask="{\"from\":\"$me\",\"to\":\"$to\",\"gas\":\"0x100000\",\"data\":\"$(cast calldata 'store(uint256)' 50)\"}"
+ask="{\"from\":\"$me\",\"to\":\"$to\",\"gas\":\"0xe00000\",\"data\":\"$(cast calldata 'store(uint256)' 50)\"}"
 check "failing remote: the error is passed on" "$(cast rpc --rpc-url $w eth_sendTransaction "$ask" 2>&1 | grep -c 'out of order')" "1"
 check "failing remote: nothing stays" "$(who)" "$before"
 rm "$work/broken"
 cast rpc --rpc-url $w eth_sendTransaction "$ask" >/dev/null
 check "failing remote: works again" "$(cast call --rpc-url $w $to 'slots(uint256)(uint256)' 49)" "50"
+
+# Amsterdam, which anvil cannot be compared with: its two kinds of gas must be estimated so that transactions succeed.
+./stiletto node --empty --fork amsterdam --port $((port + 5)) 2>/dev/null & new_pid=$!
+trap 'kill $anvil_pid $node_pid $fork_pid $flaky_pid $weak_pid $new_pid 2>/dev/null; rm -rf "$work"' EXIT
+v=http://127.0.0.1:$((port + 5))
+i=0; until cast chain-id --rpc-url $v >/dev/null 2>&1; do i=$((i + 1)); [ $i -gt 50 ] && { echo "no Amsterdam node"; exit 1; }; sleep 0.2; done
+field() { python3 -c "import json,sys;print(json.load(sys.stdin)['$1'])"; }
+made=$(cast send --json --rpc-url $v --private-key $key --create "$code")
+check "amsterdam: deployment by estimate" "$(echo "$made" | field status)" "0x1"
+at=$(echo "$made" | field contractAddress)
+check "amsterdam: new state by estimate" "$(cast send --json --rpc-url $v --private-key $key $at 'store(uint256)' 60 | field status)" "0x1"
+check "amsterdam: transfer to a new account" "$(cast send --json --rpc-url $v --private-key $key --value 5 0x00000000000000000000000000000000000abcde | python3 -c 'import json,sys;r=json.load(sys.stdin);print(r["status"],int(r["gasUsed"],16),len(r["logs"]))')" "0x1 204600 1"
+tx=$(cast send --json --rpc-url $v --private-key $key --value 3 $at 'shortLived()' | field transactionHash)
+check "amsterdam: trace of a contract made and destroyed" "$(cast rpc --rpc-url $v debug_traceTransaction $tx '{"tracer":"callTracer"}' | python3 -c '
+import json,sys
+def walk(c): return [c["type"]]+[t for x in c.get("calls",[]) for t in walk(x)]
+t=json.load(sys.stdin); print("error" in t, walk(t))')" "False ['CALL', 'CREATE', 'CALL', 'SELFDESTRUCT']"
 
 echo "$checks checks, $failed failed"
 [ $failed -eq 0 ]

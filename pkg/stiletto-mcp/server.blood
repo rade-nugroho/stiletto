@@ -78,7 +78,7 @@ priv fn fitting(t: Traced, returns: Option<str>) -> str fails { ToolError } {
     let json = t.json(returns)?
     if json.len() <= MOST_TEXT { return json }
     let text = t.trace.text()
-    let head = "${if t.applied.status.is_success() { "success" } else { "failed" }}, gas ${t.applied.gas_used}${if t.matches == .Some(false) { ", NOT as on the chain" } else { "" }}${if t.newer { "; $NEWER_WARNING" } else { "" }}${if t.funded { "; $FUNDED_WARNING" } else { "" }}${if t.trace.partial { "; $PARTIAL_WARNING" } else { "" }}. The JSON is ${json.len()} bytes, so this is the short form, with long data cut"
+    let head = "${if t.applied.status.is_success() { "success" } else { "failed" }}, gas ${t.applied.gas_used}${if t.matches == .Some(false) { ", NOT as on the chain" } else { "" }}${if t.funded { "; $FUNDED_WARNING" } else { "" }}${if t.trace.partial { "; $PARTIAL_WARNING" } else { "" }}. The JSON is ${json.len()} bytes, so this is the short form, with long data cut"
     if text.len() <= MOST_TEXT { return "$head.\n$text" }
     let end = MOST_TEXT
     while text.byte(end) != '\n' { end -= 1 }
@@ -112,7 +112,7 @@ priv fn dispatch(s: Setup, c: mcp.Tool.Call) -> str needs { http.Client, std.sys
             let a = c.decode<TraceArgs>()?
             let t = stiletto.evm.CallTracer.new()
             let r = trace(s, a.tx, a.alone, mut t)?
-            fitting(Traced { applied: r.applied, trace: t, matches: .Some(r.matches), newer: r.newer }, .None)?
+            fitting(Traced { applied: r.applied, trace: t, matches: .Some(r.matches) }, .None)?
         }
         "call" => {
             let a = c.decode<CallArgs>()?

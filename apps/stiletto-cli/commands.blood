@@ -34,7 +34,7 @@ pub enum Command {
         steps: Option<u64>
         @cli.Command(help: "Print JSON")
         json: bool
-        @cli.Command(help: "Rules to run under: paris, shanghai, cancun, prague or osaka", value_name: "NAME")
+        @cli.Command(help: "Rules to run under: paris, shanghai, cancun, prague, osaka or amsterdam", value_name: "NAME")
         fork: Option<str>
     }
     /// Simulate a call on the chain's state
@@ -57,6 +57,8 @@ pub enum Command {
         trace: bool
         @cli.Command(help: "Print JSON with the call tree")
         json: bool
+        @cli.Command(help: "Rules to run under: paris, shanghai, cancun, prague, osaka or amsterdam", value_name: "NAME")
+        fork: Option<str>
     }
     /// Fuzz a contract with sequences of calls
     Fuzz {
@@ -82,6 +84,8 @@ pub enum Command {
         block: str
         @cli.Command(help: "Print JSON")
         json: bool
+        @cli.Command(help: "Rules to run under: paris, shanghai, cancun, prague, osaka or amsterdam", value_name: "NAME")
+        fork: Option<str>
     }
     /// Serve a local chain over JSON-RPC, empty or forked
     Node {
@@ -95,6 +99,8 @@ pub enum Command {
         port: u16
         @cli.Command(help: "Chain id of an empty chain", default: "31337")
         chain_id: u64
+        @cli.Command(help: "Rules to run under: paris, shanghai, cancun, prague, osaka or amsterdam", value_name: "NAME")
+        fork: Option<str>
     }
     /// Browse a contract or a transaction's trace in the terminal
     View {

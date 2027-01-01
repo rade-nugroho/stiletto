@@ -135,6 +135,7 @@ priv fn head_hash(n: Node) -> stiletto.codec.B256 { if n.blocks.is_empty() { n.b
 priv fn next_env(n: Node) -> stiletto.evm.BlockEnv {
     let e = n.env
     e.number += 1
+    e.slot += 1
     e.timestamp = n.next_time ?? (n.env.timestamp + 1)
     e.base_fee = stiletto.evm.next_base_fee(n.env, n.used)
     e
@@ -149,7 +150,7 @@ priv fn seal(mut n: Node, env: stiletto.evm.BlockEnv, tx: Option<u64>) {
     if tx is .Some(i) { b.push_bytes(n.txs[i].hash.bytes) }
     let hash = stiletto.codec.keccak(b)
     n.blocks.push(LocalBlock { number: env.number, hash, parent, time: env.timestamp, base_fee: env.base_fee, tx })
-    n.used = if tx is .Some(i) { n.txs[i].applied.gas_used } else { 0 }
+    n.used = if tx is .Some(i) { n.txs[i].applied.block_gas } else { 0 }
     n.m.world.set_block_hash(env.number, hash)
     n.env = env
     n.next_time = .None
@@ -206,8 +207,10 @@ priv fn estimate(mut n: Node, a: Asked) -> u64 needs { stiletto.evm.StateAccess 
         max_fee: uint.U256.ZERO, priority_fee: uint.U256.ZERO, gas_limit: 0, to: a.to, value: a.value, data: a.data.clone(), access_list: []
         max_blob_fee: uint.U256.ZERO, blob_hashes: [], authorizations: [], y_parity: 0, r: uint.U256.ZERO, s: uint.U256.ZERO
     }
-    let (intrinsic, floor) = stiletto.evm.intrinsic_gas(shape, env.fork)
-    let most = stiletto.evm.MAX_TX_GAS - std.num.min(intrinsic, stiletto.evm.MAX_TX_GAS)
+    let (intrinsic, floor) = stiletto.evm.intrinsic_gas(shape, a.from, env.fork)
+    // From Amsterdam a transaction may bring more than it can execute with, to pay for new state.
+    let limit = if env.fork.at_least(.Amsterdam) { std.num.max(env.gas_limit, stiletto.evm.MAX_TX_GAS) } else { stiletto.evm.MAX_TX_GAS }
+    let most = limit - std.num.min(intrinsic, limit)
     let whole = n.m.simulate(env, call_of(a, most, env.base_fee), mut blind)?
     if !whole.status.is_success() { fail reverted(whole) }
     let low = whole.gas_used
@@ -340,7 +343,7 @@ priv fn write_receipt(n: Node, i: u64, mut w: std.json.Writer) {
 
 /// Roots are zero: this chain keeps no trie.
 priv fn write_block(n: Node, b: LocalBlock, full: bool, mut w: std.json.Writer) {
-    let used: u64 = if b.tx is .Some(i) { n.txs[i].applied.gas_used } else { 0 }
+    let used: u64 = if b.tx is .Some(i) { n.txs[i].applied.block_gas } else { 0 }
     let logs: Vec<stiletto.codec.Log> = if b.tx is .Some(i) { n.txs[i].applied.logs.clone() } else { [] }
     w.begin_object()
     field_num(mut w, "number", b.number)

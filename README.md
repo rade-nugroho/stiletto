@@ -38,7 +38,7 @@ stiletto fuzz 0xVAULT --sig 'deposit()' --sig 'withdraw(uint256)'
 
 # A local chain on top of a real one, for cast, forge scripts and ethers
 stiletto node --rpc URL --block 21000000
-stiletto node --empty
+stiletto node --empty --fork amsterdam
 
 # A terminal browser for findings, functions and code, or for a trace
 stiletto view 0xTARGET
@@ -67,7 +67,7 @@ Foundry cheatcodes are not implemented. Stiletto warns when a contract calls the
 | --- | --- |
 | [`stiletto-codec`](pkg/stiletto-codec) | ABI with a strict decoder, RLP transactions, Keccak, EIP-191 and EIP-712 |
 | [`stiletto-crypto`](pkg/stiletto-crypto) | secp256k1, P-256, BN254, BLS12-381, KZG proofs, modexp, OpenZeppelin Merkle proofs |
-| [`stiletto-evm`](pkg/stiletto-evm) | Interpreter from Paris to Osaka, tracers, snapshots, fuzzer |
+| [`stiletto-evm`](pkg/stiletto-evm) | Interpreter from Paris to Amsterdam, tracers, snapshots, fuzzer |
 | [`stiletto-fork`](pkg/stiletto-fork) | Lazy state over JSON-RPC, SQLite cache, replay of mined transactions, local node |
 | [`stiletto-bytecode`](pkg/stiletto-bytecode) | Disassembler, function finder, risk scanner |
 | [`stiletto-mcp`](pkg/stiletto-mcp) | The tools, their JSON, and the MCP server |
@@ -78,25 +78,24 @@ Two choices shape the interpreter:
 - **State is an effect.** Running code `needs { StateAccess }`, a service with three reads: an account, a storage slot and a block hash. An empty chain and a remote one are two layers of it, and the code between is the same. What execution changes stays in a journal, so a layer never writes. The codec, crypto, bytecode and EVM packages declare `caps: []`, and the compiler refuses them files, sockets and clocks.
 - **Watching is a type parameter.** Tracers and the fuzzer's coverage implement `Probe`, and the interpreter is compiled once for each. A run that watches nothing pays nothing for it.
 
-A fork rehearses a transaction on what it knows, notes every account and slot it had to guess, asks for all of them in batches, and repeats until nothing is missing. Then it runs the transaction for real. Reads are kept by block hash in `~/.cache/stiletto/reads.db`, except those of development nodes, which change state without making a block.
+A fork rehearses a transaction on what it knows, notes every account and slot it had to guess, asks for all of them in batches, and repeats until nothing is missing; blocks from Amsterdam on list what they touched, so there one request is enough. Then it runs the transaction for real. Reads are kept by block hash in `~/.cache/stiletto/reads.db`, except those of development nodes, which change state without making a block.
 
 ## Checks
 
 ```sh
 blood test                  # every package
-tests/e2e/run.sh            # against Foundry's anvil, transaction by transaction
+tests/e2e/run.sh            # against Foundry's anvil, transaction by transaction; `run.sh prague` for other rules
 python3 tests/e2e/mcp.py    # the MCP server, as a client sees it
 python3 tests/e2e/hostile.py    # nodes that reorganise, limit and lie
 ```
 
-`run.sh` needs `anvil`, `cast` and `solc`. It sends 26 transactions that cover precompiles, refunds, creation, destruction, transient storage, EIP-7702 and EIP-7623 to anvil and to Stiletto's node. Gas, status, logs, storage and balances must agree, and so must a replay of each with `stiletto trace`.
+`run.sh` needs `anvil`, `cast` and `solc`. It sends 26 transactions that cover precompiles, refunds, creation, destruction, transient storage, EIP-7702 and EIP-7623 to anvil and to Stiletto's node. Gas, status, logs, storage and balances must agree, and so must a replay of each with `stiletto trace`. anvil 1.8.4 does not have Amsterdam's gas prices, so those rules were checked against live blocks of Sepolia and Hoodi instead: gas, logs, and every balance and slot their access lists give.
 
 ## Limits
 
 - State roots are not computed, so the local node's blocks carry zero roots and a hash of its own.
-- **Amsterdam is missing.** Sepolia and Hoodi already follow it, and mainnet is to on 26 January 2027. Blocks made under it run under Osaka's rules, with a warning: gas differs, and results may.
 - Rollup fee rules and Foundry cheatcodes are missing. A rollup's deposit transactions run without fees.
-- A fork whose chain is not mainnet, Sepolia, Holesky or Hoodi runs under Osaka's rules; `trace --fork NAME` changes that.
+- Amsterdam's rules apply to every block that carries an access list, whatever its chain. Other blocks of chains besides mainnet, Sepolia, Holesky and Hoodi run under Osaka's. `--fork NAME` overrides this, and tries a contract under rules its chain does not have yet.
 - The local node keeps state for its newest block only, takes no state overrides, and signs nothing: its accounts can send, but sign permits with a wallet in your script.
 - The scanner does not recognise reentrancy locks. It says so when it could not follow all of a contract, as with the jump tables that recent Vyper versions make.
 

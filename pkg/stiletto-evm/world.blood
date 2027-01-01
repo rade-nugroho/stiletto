@@ -84,6 +84,8 @@ pub struct World {
     priv keeps: bool
     priv logs: Vec<stiletto.codec.Log>
     priv refund: i64
+    /// Amsterdam's rule: destruction leaves the balance, which can have come after it.
+    priv spares: bool
     /// Current transaction number, from 1.
     priv tx: u64
 }
@@ -101,7 +103,7 @@ pub fn World.new(key: std.crypto.SipKey) -> World {
         slots: [], slot_index: std.SecureMap.with_key(key), transient: std.SecureMap.with_key(key)
         codes: [Deployed { hash: EMPTY_CODE, bytes: [] }], code_index: std.SecureMap.with_key(key)
         block_hashes: std.SecureMap.with_key(key)
-        undo: [], begun: 0, removed: [], keeps: false, logs: [], refund: 0, tx: 1
+        undo: [], begun: 0, removed: [], keeps: false, logs: [], refund: 0, spares: false, tx: 1
     }
 }
 
@@ -376,7 +378,7 @@ pub fn World.finish_tx(mut w: World) -> Vec<stiletto.codec.Log> {
                     w.removed.push(w.accounts[i])
                 }
                 w.accounts[i].nonce = 0
-                w.accounts[i].balance = uint.U256.ZERO
+                if !w.spares { w.accounts[i].balance = uint.U256.ZERO }
                 w.accounts[i].code = 0
                 w.accounts[i].generation += 1
                 w.accounts[i].fresh = true

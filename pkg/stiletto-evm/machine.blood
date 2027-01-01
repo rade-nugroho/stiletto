@@ -23,38 +23,44 @@ pub enum Status {
 
 pub fn Status.is_success(s: Status) -> bool { s is .Success }
 
-pub struct Outcome { pub status: Status, pub gas_left: u64, pub output: Vec<u8> }
+pub struct Outcome { pub status: Status, pub gas_left: u64, pub output: Vec<u8>, priv state: StateGas = StateGas {} }
 
 priv const MAX_DEPTH: u64 = 1024
 
-priv fn failed(why: Halt) -> Outcome { Outcome { status: .Halted(why), gas_left: 0, output: [] } }
+/// Nothing is left of the gas, but `state` goes back to what the call began with.
+priv fn failed(why: Halt, state: StateGas) -> Outcome {
+    Outcome { status: .Halted(why), gas_left: 0, output: [], state: StateGas { left: state.base, base: state.base } }
+}
 
 priv enum Started { Running(Frame), Ended(Outcome) }
 
 /// Moves value and finds the code for a call with `input`. Precompiles, empty code and collisions end at once.
-priv fn start(mut m: Machine, env: BlockEnv, move msg: Message, input: [u8]) -> Started needs { StateAccess } fails { StateError } {
+priv fn start<P: Probe>(mut m: Machine, env: BlockEnv, move msg: Message, input: [u8], mut p: P) -> Started needs { StateAccess } fails { StateError } {
     let at = checkpoint(m.world)
     let code: Option<u64> = .None
     if msg.creates {
         let _ = warm_account(mut m.world, msg.address)?
-        if !can_create(mut m.world, msg.address)? { return .Ended(failed(.CreateCollision)) }
+        if !can_create(mut m.world, msg.address)? { return .Ended(failed(.CreateCollision, msg.state)) }
         at = checkpoint(m.world)
         mark_created(mut m.world, msg.address)?
         m.world.set_nonce(msg.address, 1)?
     }
     // The caller's balance was checked before the message was made.
-    if msg.moves_value { transfer(mut m.world, msg.caller, msg.address, msg.value)? }
+    if msg.moves_value {
+        transfer(mut m.world, msg.caller, msg.address, msg.value)?
+        if env.fork.at_least(.Amsterdam) { log_transfer(mut m.world, msg.caller, msg.address, msg.value, mut p) }
+    }
     if !msg.creates {
         // A delegation to a precompile runs its empty code instead (EIP-7702).
         if !msg.delegated && precompile_at(msg.code_from, env.fork) is .Some(n) {
             if run_precompile(n, input, msg.gas, env.fork) is .Some(ran) {
-                return .Ended(Outcome { status: .Success, gas_left: msg.gas - ran.gas, output: ran.output.clone() })
+                return .Ended(Outcome { status: .Success, gas_left: msg.gas - ran.gas, output: ran.output.clone(), state: msg.state })
             }
             revert(mut m.world, at)
-            return .Ended(failed(.PrecompileFailed))
+            return .Ended(failed(.PrecompileFailed, msg.state))
         }
         let id = code_id(mut m.world, msg.code_from)?
-        if id == 0 { return .Ended(Outcome { status: .Success, gas_left: msg.gas, output: [] }) }
+        if id == 0 { return .Ended(Outcome { status: .Success, gas_left: msg.gas, output: [], state: msg.state }) }
         while m.programs.len() <= id { m.programs.push(analyse(m.world.codes[m.programs.len()].bytes.clone())) }
         code = .Some(id)
     }
@@ -64,6 +70,7 @@ priv fn start(mut m: Machine, env: BlockEnv, move msg: Message, input: [u8]) -> 
         input_at: msg.input_at, input_len: msg.input_len
         code, creates: msg.creates, checkpoint: at, out_at: msg.out_at, out_len: msg.out_len
         pc: 0, gas: msg.gas, stack: Vec.with_capacity(32), memory: [], returned: []
+        state: msg.state, makes_account: msg.makes_account
     })
 }
 
@@ -75,16 +82,19 @@ priv fn deploy(mut m: Machine, f: Frame, gas: u64, move code: Vec<u8>) -> Outcom
     if code.len() > MAX_CODE || gas < cost { bad = .Some(.OutOfGas) }
     if bad is .Some(why) {
         revert(mut m.world, f.checkpoint)
-        return failed(why)
+        return failed(why, f.state)
     }
     m.world.set_code(f.address, code)?
     Outcome { status: .Success, gas_left: gas - cost, output: code }
 }
 
 /// Hands a finished child's result to its parent.
-priv fn resume(mut f: Frame, move o: Outcome, created: Option<stiletto.codec.Address>, out_at: u64, out_len: u64) {
+priv fn resume(mut f: Frame, move o: Outcome, created: Option<stiletto.codec.Address>, makes_account: bool, out_at: u64, out_len: u64) {
     f.gas += o.gas_left
+    f.state.left += o.state.left
+    f.state.spilled += o.state.spilled
     let ok = o.status is .Success
+    if ok { repay_state(mut f.gas, mut f.state) } else if makes_account { credit_state(mut f.gas, mut f.state, NEW_ACCOUNT) }
     if created is .Some(a) {
         f.stack.push(if ok { a.to_word() } else { uint.U256.ZERO })
         // Deployed code is not return data.
@@ -112,7 +122,7 @@ priv fn execute<P: Probe>(mut m: Machine, env: BlockEnv, tx: TxEnv, move msg: Me
     announce(mut p, msg, msg.input, 0)
     // The outermost call's data; every other call reads its own from the caller's memory.
     let data = if msg.creates { [] } else { std.mem.take(mut msg.input) }
-    let f = match move start(mut m, env, move msg, data)? {
+    let f = match move start(mut m, env, move msg, data, mut p)? {
         .Ended(o) => {
             Probe.leave(mut p, o)
             return o
@@ -131,6 +141,7 @@ priv fn execute<P: Probe>(mut m: Machine, env: BlockEnv, tx: TxEnv, move msg: Me
         let done = match move step {
             .Start(next) => {
                 let made: Option<stiletto.codec.Address> = if next.creates { .Some(next.address) } else { .None }
+                let makes = next.makes_account
                 let at = next.out_at
                 let len = next.out_len
                 let from = next.input_at
@@ -142,39 +153,43 @@ priv fn execute<P: Probe>(mut m: Machine, env: BlockEnv, tx: TxEnv, move msg: Me
                 if next.moves_value && !next.value.is_zero() && m.world.balance(next.caller)?.lt(next.value) { why = .Some(.InsufficientBalance) }
                 if why is .Some(halt) {
                     // Nothing ran, so all of its gas comes back.
-                    let o = Outcome { status: .Halted(halt), gas_left: next.gas, output: [] }
+                    let o = Outcome { status: .Halted(halt), gas_left: next.gas, output: [], state: next.state }
                     Probe.leave(mut p, o)
-                    resume(mut f, o, made, at, len)
+                    resume(mut f, o, made, makes, at, len)
                     continue
                 }
                 if made is .Some(_) { m.world.set_nonce(next.caller, m.world.nonce(next.caller)? + 1)? }
-                match move start(mut m, env, move next, f.memory.view_of()[from..to])? {
+                match move start(mut m, env, move next, f.memory.view_of()[from..to], mut p)? {
                     .Ended(o) => {
                         Probe.leave(mut p, o)
-                        resume(mut f, o, made, at, len)
+                        resume(mut f, o, made, makes, at, len)
                     }
                     .Running(child) => parents.push(std.mem.replace(mut f, child))
                 }
                 continue
             }
-            .Return(out) => if f.creates { deploy(mut m, f, f.gas, out)? } else { Outcome { status: .Success, gas_left: f.gas, output: out } }
+            .Return(out) => if f.creates {
+                if env.fork.at_least(.Amsterdam) { deploy_now(mut m, f, out)? } else { deploy(mut m, f, f.gas, out)? }
+            } else { Outcome { status: .Success, gas_left: f.gas, output: out, state: f.state } }
             .Revert(out) => {
                 revert(mut m.world, f.checkpoint)
-                Outcome { status: .Reverted, gas_left: f.gas, output: out }
+                restore_state(mut f.gas, mut f.state)
+                Outcome { status: .Reverted, gas_left: f.gas, output: out, state: f.state }
             }
             .Halt(why) => {
                 revert(mut m.world, f.checkpoint)
-                failed(why)
+                failed(why, f.state)
             }
         }
         Probe.leave(mut p, done)
         if f.creates { m.init.truncate(m.init.len() - 1) }
         let .Some(parent) = parents.try_pop() else { return done }
         let made: Option<stiletto.codec.Address> = if f.creates { .Some(f.address) } else { .None }
+        let makes = f.makes_account
         let at = f.out_at
         let len = f.out_len
         f = parent
-        resume(mut f, done, made, at, len)
+        resume(mut f, done, made, makes, at, len)
     }
-    failed(.OutOfGas)
+    failed(.OutOfGas, StateGas {})
 }

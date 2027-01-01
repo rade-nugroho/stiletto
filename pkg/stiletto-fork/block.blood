@@ -15,8 +15,6 @@ pub struct RemoteBlock {
     pub beacon_root: Option<stiletto.codec.B256>
     pub env: stiletto.evm.BlockEnv
     pub gas_used: u64
-    /// The block was made under Amsterdam's rules, which Stiletto does not have; it runs under Osaka's.
-    pub newer: bool
     /// Only filled in when asked for.
     pub transactions: Vec<RemoteTx>
 }
@@ -85,7 +83,9 @@ priv fn read_block(c: std.json.Cursor, chain_id: u64, full: bool, fork: Option<s
     // Later blocks are counted from these.
     if time > FARTHEST { fail stiletto.codec.BadJson { what: "timestamp" } }
     if number > FARTHEST { fail stiletto.codec.BadJson { what: "number" } }
-    let rules = fork ?? stiletto.codec.Fork.at(chain_id, time)
+    // Only blocks from Amsterdam on have an access list.
+    let amsterdam = stiletto.codec.maybe(c, "blockAccessListHash")? is .Some(_)
+    let rules = fork ?? if amsterdam { stiletto.codec.Fork.Amsterdam } else { stiletto.codec.Fork.at(chain_id, time) }
     let beacon_root: Option<stiletto.codec.B256> = .None
     if stiletto.codec.maybe(c, "parentBeaconBlockRoot")? is .Some(v) { beacon_root = .Some(stiletto.codec.read_b256(v, "parentBeaconBlockRoot")?) }
     let transactions: Vec<RemoteTx> = []
@@ -96,13 +96,13 @@ priv fn read_block(c: std.json.Cursor, chain_id: u64, full: bool, fork: Option<s
     RemoteBlock {
         pin: Pin { chain_id, number, hash: stiletto.codec.read_b256(stiletto.codec.need(c, "hash")?, "hash")? }
         parent: stiletto.codec.read_b256(stiletto.codec.need(c, "parentHash")?, "parentHash")?
-        beacon_root, transactions, newer: stiletto.codec.maybe(c, "blockAccessListHash")? is .Some(_), gas_used: stiletto.codec.read_u64(stiletto.codec.need(c, "gasUsed")?, "gasUsed")?
+        beacon_root, transactions, gas_used: stiletto.codec.read_u64(stiletto.codec.need(c, "gasUsed")?, "gasUsed")?
         env: stiletto.evm.BlockEnv {
             fork: rules, chain_id, number, timestamp: time
             beneficiary: stiletto.codec.read_address(stiletto.codec.need(c, "miner")?, "miner")?
             gas_limit: stiletto.codec.read_u64(stiletto.codec.need(c, "gasLimit")?, "gasLimit")?
             base_fee: or_zero(c, "baseFeePerGas")?
-            prev_randao: stiletto.codec.B256.from_word(or_zero(c, "mixHash")?)
+            prev_randao: stiletto.codec.B256.from_word(or_zero(c, "mixHash")?), slot: or_zero(c, "slotNumber")?.to_u64_saturating()
             blob_base_fee: stiletto.evm.blob_base_fee(or_zero(c, "excessBlobGas")?.to_u64_saturating(), stiletto.evm.blob_update_fraction(chain_id, time, rules))
         }
     }

@@ -19,6 +19,7 @@ priv fn rank(f: stiletto.codec.Fork) -> u8 {
         .Cancun => 2
         .Prague => 3
         .Osaka => 4
+        .Amsterdam => 5
     }
 }
 
@@ -36,16 +37,19 @@ priv struct Gate {
 }
 
 /// Gates by `rank` of the fork, then opcode.
-priv const GATES: [[Gate; 256]; 5] = build_gates()
+priv const GATES: [[Gate; 256]; 6] = build_gates()
 
-priv fn build_gates() -> [[Gate; 256]; 5] {
-    let out: [[Gate; 256]; 5] = [[Gate { needs: 0xffff, room: 0, gas: 0 }; 256]; 5]
-    for f in 0..5 {
+priv fn build_gates() -> [[Gate; 256]; 6] {
+    let out: [[Gate; 256]; 6] = [[Gate { needs: 0xffff, room: 0, gas: 0 }; 256]; 6]
+    for f in 0..6 {
         for i in 0..256 {
             let o = OPS[i]
             if o.since.to_u64() <= f { out[f][i] = Gate { needs: o.pops.to_u32(), room: 1024 - o.pushes.to_u32(), gas: o.gas.to_u64() } }
         }
     }
+    // EIP-8038 reprices creation; everything else that changed is not a fixed cost.
+    out[5][0xf0].gas = 12000
+    out[5][0xf5].gas = 12000
     out
 }
 
@@ -96,6 +100,7 @@ priv fn build_ops() -> [Op; 256] {
     t[0x48] = op(0, 1, 2)
     t[0x49] = op_since(1, 1, 3, 2)
     t[0x4a] = op_since(0, 1, 2, 2)
+    t[0x4b] = op_since(0, 1, 2, 5)
     t[0x50] = op(1, 0, 2)
     t[0x51] = op(1, 1, 3)
     t[0x52] = op(2, 0, 3)
@@ -119,6 +124,10 @@ priv fn build_ops() -> [Op; 256] {
         t[0x90 + i] = op(k + 2, k + 2, 3)
     }
     for i in 0..5 { t[0xa0 + i] = op(i.to_u16() + 2, 0, 375 * (i.to_u16() + 1)) }
+    // EIP-8024's operands name how deep they reach, so `deep_stack` checks that.
+    t[0xe6] = op_since(0, 1, 3, 5)
+    t[0xe7] = op_since(0, 0, 3, 5)
+    t[0xe8] = op_since(0, 0, 3, 5)
     t[0xf0] = op(3, 1, 32000)
     t[0xf1] = op(7, 1, 0)
     t[0xf2] = op(7, 1, 0)

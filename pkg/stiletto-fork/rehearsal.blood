@@ -117,6 +117,47 @@ priv fn fetch_all(url: str, pin: Pin, mut c: Cache, wants: Vec<Want>, mut pace: 
     kept
 }
 
+/// From Amsterdam every block comes with a list of the accounts and slots it reached (EIP-7928), which spares the
+/// rehearsing. Empty when the node does not give it.
+priv fn listed(url: str, pin: Pin, mut c: Cache, block: RemoteBlock) -> Vec<Want> needs { http.Client, std.sys.Clock, std.sys.Fs } {
+    let out: Vec<Want> = []
+    let text = ask(url, "eth_getBlockAccessList", "[\"${block.pin.hash.hex()}\"]") catch { _ => return out }
+    let found: Vec<Want> = []
+    read_listed(text, mut found) catch { _ => return out }
+    for w in found {
+        let key = match w {
+            .Account(a) => key_of(pin, 0, a.bytes, b"")
+            .Slot { account, slot } => key_of(pin, 1, account.bytes, slot.to_be_bytes())
+        }
+        if cached(mut c, key) is .None { out.push(w) }
+    }
+    out
+}
+
+priv fn read_listed(text: str, mut out: Vec<Want>) fails { stiletto.codec.BadJson } {
+    let list = std.json.Cursor.new(text)
+    while stiletto.codec.next_item(mut list, "access list")? is .Some(item) {
+        let a = stiletto.codec.read_address(stiletto.codec.need(item, "address")?, "address")?
+        out.push(.Account(a))
+        let reads = stiletto.codec.need(item, "storageReads")?
+        while stiletto.codec.next_item(mut reads, "storageReads")? is .Some(k) { out.push(.Slot { account: a, slot: stiletto.codec.read_u256(k, "storageReads")? }) }
+        let changes = stiletto.codec.need(item, "storageChanges")?
+        while stiletto.codec.next_item(mut changes, "storageChanges")? is .Some(change) {
+            // Clients do not agree on the name.
+            let name = if stiletto.codec.maybe(change, "slot")? is .Some(_) { "slot" } else { "key" }
+            out.push(.Slot { account: a, slot: stiletto.codec.read_u256(stiletto.codec.need(change, name)?, name)? })
+        }
+    }
+}
+
+test "access lists of two clients" {
+    for name in ["slot", "key"] {
+        let out: Vec<Want> = []
+        read_listed("[{\"address\":\"0x00000000000000000000000000000000000000aa\",\"storageReads\":[\"0x1\"],\"storageChanges\":[{\"$name\":\"0x2\",\"changes\":[]}]}]", mut out)?
+        assert out.len() == 3 && out[2] is .Slot { slot, .. } && slot == uint.U256.from_u64(2)
+    }
+}
+
 /// Opens the cache and fills it with what `plan` needs.
 priv fn start_cache(url: str, pin: Pin, path: Option<str>, plan: Plan) -> Shared<Mutex<Cache>>
     needs { std.sys.Fs, std.sys.Clock, http.Client } fails { stiletto.evm.StateError }
@@ -127,6 +168,12 @@ priv fn start_cache(url: str, pin: Pin, path: Option<str>, plan: Plan) -> Shared
     // One request may fail for a passing reason; two rounds without an answer are not worth a third.
     let empty: u64 = 0
     let pace = new_pace()
+    if plan is .Replay { located, alone } && !alone && located.block.env.fork.at_least(.Amsterdam) {
+        Shared.with_mutex(c) { mut x =>
+            let wants = listed(url, pin, mut x, located.block)
+            if !wants.is_empty() { let _ = fetch_all(url, pin, mut x, wants, mut pace) }
+        }
+    }
     for _ in 0..MAX_ROUNDS {
         provide { Guess(r.share(), c.share(), pin) } { rehearse(plan) ?? () }
         let wants: Vec<Want> = []

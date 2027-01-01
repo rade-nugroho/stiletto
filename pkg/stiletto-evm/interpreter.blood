@@ -43,6 +43,9 @@ pub struct Frame {
     priv out_len: u64
     priv pc: u64
     priv gas: u64
+    priv state: StateGas
+    /// The caller paid for a new account at `address`, and is paid back if it does not come to be.
+    priv makes_account: bool
 }
 
 /// A call or creation about to start.
@@ -66,6 +69,8 @@ priv struct Message {
     out_len: u64 = 0
     input_at: u64 = 0
     input_len: u64 = 0
+    state: StateGas = StateGas {}
+    makes_account: bool = false
 }
 
 /// Why the interpreter handed control back.
@@ -142,20 +147,22 @@ priv fn take_memory(f: Frame, at: uint.U256, len: uint.U256) -> Vec<u8> {
     f.memory.view_of()[at.low_u64()..at.low_u64() + len.low_u64()].to_vec()
 }
 
-/// The price of reaching an account for the first time in a transaction.
+/// The price of reaching an account for the first time in a transaction, before Amsterdam.
 priv const COLD_ACCOUNT: u64 = 2600
+
+priv fn cold_account(env: BlockEnv) -> u64 { if env.fork.at_least(.Amsterdam) { COLD_ACCOUNT_NOW } else { COLD_ACCOUNT } }
 
 /// Cost of reaching an account: 100 once it is warm.
 priv fn account_cost(mut w: World, a: stiletto.codec.Address, env: BlockEnv) -> u64 needs { StateAccess } fails { StateError } {
     if precompile_at(a, env.fork) is .Some(_) { return 100 }
-    if warm_account(mut w, a)? { 100 } else { COLD_ACCOUNT }
+    if warm_account(mut w, a)? { 100 } else { cold_account(env) }
 }
 
 /// Whether the frame can pay to reach `a`. Asked before anything is read, so that a frame without
 /// the gas for a cold access cannot make the node do one.
 @inline
 priv fn can_reach(f: Frame, w: World, a: stiletto.codec.Address, env: BlockEnv) -> bool {
-    f.gas >= COLD_ACCOUNT || (f.gas >= 100 && (precompile_at(a, env.fork) is .Some(_) || is_warm(w, a)))
+    f.gas >= cold_account(env) || (f.gas >= 100 && (precompile_at(a, env.fork) is .Some(_) || is_warm(w, a)))
 }
 
 /// Hands control back with the frame ready to go on at `pc`.
@@ -171,6 +178,7 @@ priv fn run<P: Probe>(mut f: Frame, depth: u64, input: [u8], code: Code, mut w: 
     needs { StateAccess } fails { StateError }
 {
     let fork = rank(env.fork)
+    let amsterdam = fork >= 5
     let size = code.bytes.len()
     // Locals, because going through memory for every opcode sets the pace of the whole loop. `f.gas` is
     // out of date except where an opcode copies `gas` there for a helper, and back.
@@ -278,6 +286,12 @@ priv fn run<P: Probe>(mut f: Frame, depth: u64, input: [u8], code: Code, mut w: 
             0x3a => give(mut f, 0, tx.gas_price)
             0x3b | 0x3c => {
                 f.gas = gas
+                if amsterdam {
+                    if read_code_now(mut f, mut w, env, op == 0x3c)? is .Some(why) { return .Halt(why) }
+                    pc += 1
+                    gas = f.gas
+                    continue
+                }
                 let a = stiletto.codec.Address.from_word(top(f, 0))
                 if !can_reach(f, w, a, env) { return .Halt(.OutOfGas) }
                 if !charge(mut f, account_cost(mut w, a, env)?) { return .Halt(.OutOfGas) }
@@ -325,6 +339,7 @@ priv fn run<P: Probe>(mut f: Frame, depth: u64, input: [u8], code: Code, mut w: 
                 give(mut f, 1, v)
             }
             0x4a => give(mut f, 0, env.blob_base_fee)
+            0x4b => give(mut f, 0, uint.U256.from_u64(env.slot))
             0x50 => drop_top(mut f, 1)
             0x51 => {
                 let at = top(f, 0)
@@ -369,7 +384,7 @@ priv fn run<P: Probe>(mut f: Frame, depth: u64, input: [u8], code: Code, mut w: 
             0x55 => {
                 f.gas = gas
                 if f.is_static { return .Halt(.StaticViolation) }
-                if !sstore(mut f, mut w, mut p)? { return .Halt(.OutOfGas) }
+                if !(if amsterdam { sstore_now(mut f, mut w, mut p)? } else { sstore(mut f, mut w, mut p)? }) { return .Halt(.OutOfGas) }
                 gas = f.gas
             }
             0x56 | 0x57 => {
@@ -418,9 +433,14 @@ priv fn run<P: Probe>(mut f: Frame, depth: u64, input: [u8], code: Code, mut w: 
                 drop_top(mut f, 2 + count)
                 gas = f.gas
             }
+            0xe6 | 0xe7 | 0xe8 => {
+                if deep_stack(mut f, op, if pc + 1 < size { code.bytes[pc + 1] } else { 0 }) is .Some(why) { return .Halt(why) }
+                pc += 2
+                continue
+            }
             0xf0 | 0xf5 => {
                 f.gas = gas
-                let next = begin_create(mut f, mut w, env, op == 0xf5)?
+                let next = if amsterdam { begin_create_now(mut f, mut w, op == 0xf5, depth)? } else { begin_create(mut f, mut w, env, op == 0xf5)? }
                 pc += 1
                 if next is .Some(step) { return pause(mut f, pc, step) }
                 gas = f.gas
@@ -428,6 +448,7 @@ priv fn run<P: Probe>(mut f: Frame, depth: u64, input: [u8], code: Code, mut w: 
             }
             0xf1 | 0xf2 | 0xf4 | 0xfa => {
                 f.gas = gas
+                if amsterdam { return pause(mut f, pc + 1, begin_call_now(mut f, mut w, env, op)?) }
                 let a = stiletto.codec.Address.from_word(top(f, 1))
                 if !can_reach(f, w, a, env) { return .Halt(.OutOfGas) }
                 let target: Option<stiletto.codec.Address> = .None
@@ -445,6 +466,7 @@ priv fn run<P: Probe>(mut f: Frame, depth: u64, input: [u8], code: Code, mut w: 
             0xff => {
                 f.gas = gas
                 if f.is_static { return .Halt(.StaticViolation) }
+                if amsterdam { return selfdestruct_now(mut f, mut w, env, depth, mut p)? }
                 let to = stiletto.codec.Address.from_word(top(f, 0))
                 if f.gas < 2600 && precompile_at(to, env.fork) is .None && !is_warm(w, to) { return .Halt(.OutOfGas) }
                 let balance = w.balance(f.address)?

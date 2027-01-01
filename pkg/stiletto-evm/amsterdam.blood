@@ -1,0 +1,482 @@
+namespace stiletto.evm
+
+// The rules of Amsterdam, from Beth. Gas: EIP-8037 prices new state in a second dimension, EIP-8038 and EIP-2780 reprice
+// access and transactions. Where an opcode's cost depends on state, whatever can be known without
+// reading is checked first, because what is read shows up in the block access list.
+
+/// State gas of one call. A transaction's gas above `MAX_TX_GAS` starts out in `left` and pays only
+/// for state; when it is used up, state is paid for with ordinary gas.
+@derive(Copy)
+priv struct StateGas {
+    left: u64 = 0
+    /// What `left` returns to when the call fails.
+    base: u64 = 0
+    /// Ordinary gas spent on state, returned first when that state is undone.
+    spilled: u64 = 0
+}
+
+priv const STATE_BYTE: u64 = 1530
+priv const NEW_ACCOUNT: u64 = 120 * STATE_BYTE
+priv const NEW_SLOT: u64 = 64 * STATE_BYTE
+priv const NEW_DELEGATION: u64 = 23 * STATE_BYTE
+priv const COLD_ACCOUNT_NOW: u64 = 3000
+priv const COLD_SLOT: u64 = 2100
+priv const WARM: u64 = 100
+priv const ACCOUNT_WRITE: u64 = 9000
+priv const SLOT_WRITE: u64 = 10000
+priv const SLOT_CLEARED: i64 = 11616
+/// State gas of a system call, enough for 16 new slots.
+priv const SYSTEM_STATE_GAS: u64 = 16 * NEW_SLOT
+priv const MAX_CODE_NOW: u64 = 65536
+priv const MAX_INIT_CODE_NOW: u64 = 2 * MAX_CODE_NOW
+priv const MAX_TOTAL_GAS: u64 = 4294967295
+
+/// `keccak256("Transfer(address,address,uint256)")`
+priv const TRANSFER_TOPIC: stiletto.codec.B256 = stiletto.codec.B256 { bytes: [
+    0xdd, 0xf2, 0x52, 0xad, 0x1b, 0xe2, 0xc8, 0x9b, 0x69, 0xc2, 0xb0, 0x68, 0xfc, 0x37, 0x8d, 0xaa,
+    0x95, 0x2b, 0xa7, 0xf1, 0x63, 0xc4, 0xa1, 0x16, 0x28, 0xf5, 0x5a, 0x4d, 0xf5, 0x23, 0xb3, 0xef,
+] }
+
+/// Pays for new state. False when both kinds of gas together do not cover it.
+priv fn charge_state(mut gas: u64, mut s: StateGas, n: u64) -> bool {
+    if s.left >= n {
+        s.left -= n
+        return true
+    }
+    let rest = n - s.left
+    if gas < rest { return false }
+    gas -= rest
+    s.left = 0
+    s.spilled += rest
+    true
+}
+
+/// Returns the price of state that will not exist after all, to where it was taken from last.
+priv fn credit_state(mut gas: u64, mut s: StateGas, n: u64) {
+    let to_gas = std.num.min(n, s.spilled)
+    gas += to_gas
+    s.spilled -= to_gas
+    s.left += n - to_gas
+}
+
+/// Undoes every state charge since `base` was set.
+priv fn restore_state(mut gas: u64, mut s: StateGas) {
+    gas += s.spilled
+    s.spilled = 0
+    s.left = s.base
+}
+
+/// Lets a credit that landed in another call than its charge pay that charge's gas back.
+priv fn repay_state(mut gas: u64, mut s: StateGas) {
+    let n = std.num.min(s.left, s.spilled)
+    gas += n
+    s.left -= n
+    s.spilled -= n
+}
+
+/// EIP-7708: every transfer of ether to another account leaves a log.
+priv fn log_transfer<P: Probe>(mut w: World, from: stiletto.codec.Address, to: stiletto.codec.Address, v: uint.U256, mut p: P) {
+    if v.is_zero() || from == to { return }
+    let topics: Vec<stiletto.codec.B256> = [
+        TRANSFER_TOPIC, stiletto.codec.B256.from_word(from.to_word()), stiletto.codec.B256.from_word(to.to_word()),
+    ]
+    let l = stiletto.codec.Log { address: SYSTEM, topics, data: v.to_be_bytes().to_vec() }
+    Probe.log(mut p, l)
+    w.logs.push(l)
+}
+
+priv fn access_cost(w: World, a: stiletto.codec.Address, env: BlockEnv) -> u64 {
+    if precompile_at(a, env.fork) is .Some(_) || is_warm(w, a) { WARM } else { COLD_ACCOUNT_NOW }
+}
+
+/// Bytes of memory once both ranges are in use, and the gas that growth costs. `None` beyond 4 GiB,
+/// which no gas pays for.
+priv fn growth(f: Frame, at: uint.U256, len: uint.U256, at2: uint.U256, len2: uint.U256) -> Option<(u64, u64)> {
+    let have = f.memory.len() / 32
+    let need = have
+    let limit = uint.U256.from_u64(0xffff_ffff)
+    let ranges: [(uint.U256, uint.U256); 2] = [(at, len), (at2, len2)]
+    for r in ranges {
+        if r.1.is_zero() { continue }
+        if r.0.gt(limit) || r.1.gt(limit) { return .None }
+        need = std.num.max(need, words(r.0.low_u64() + r.1.low_u64()))
+    }
+    .Some((need * 32, memory_cost(need) - memory_cost(have)))
+}
+
+/// EXTCODESIZE and EXTCODECOPY, which pay a second access for the code itself.
+priv fn read_code_now(mut f: Frame, mut w: World, env: BlockEnv, copies: bool) -> Option<Halt>
+    needs { StateAccess } fails { StateError }
+{
+    let a = stiletto.codec.Address.from_word(top(f, 0))
+    let zero = uint.U256.ZERO
+    let at = if copies { top(f, 1) } else { zero }
+    let len = if copies { top(f, 3) } else { zero }
+    let .Some((size, more)) = growth(f, at, len, zero, zero) else { return .Some(.OutOfGas) }
+    let cost = access_cost(w, a, env) + WARM + more + if copies { 3 * words(len.low_u64()) } else { 0 }
+    if f.gas < cost { return .Some(.OutOfGas) }
+    let id = code_id(mut w, a)?
+    f.gas -= cost
+    let _ = warm_account(mut w, a)?
+    if copies {
+        f.memory.resize_u8(size, 0)
+        if !len.is_zero() { copy_in(mut f, at.low_u64(), w.codes[id].bytes, top(f, 2), len.low_u64()) }
+        drop_top(mut f, 4)
+    } else {
+        give(mut f, 1, uint.U256.from_u64(w.codes[id].bytes.len()))
+    }
+    .None
+}
+
+/// SSTORE. False when gas runs out.
+priv fn sstore_now<P: Probe>(mut f: Frame, mut w: World, mut p: P) -> bool needs { StateAccess } fails { StateError } {
+    let at = top(f, 0)
+    let new = top(f, 1)
+    let access = if is_warm_slot(w, f.address, at) { WARM } else { COLD_SLOT }
+    // EIP-2200's rule that a call stipend cannot write.
+    if f.gas <= 2300 { return false }
+    let (i, _) = warm_slot(mut w, f.address, at)?
+    let s = w.slots[i]
+    let first = s.original == s.current && s.current != new
+    let cost = access + if first { SLOT_WRITE } else { 0 }
+    if s.current != new {
+        if !s.original.is_zero() {
+            if s.current.is_zero() { w.refund += -SLOT_CLEARED } else if new.is_zero() { w.refund += SLOT_CLEARED }
+        }
+        if s.original == new {
+            w.refund += SLOT_WRITE.to_i64()
+            if s.original.is_zero() { credit_state(mut f.gas, mut f.state, NEW_SLOT) }
+        }
+    }
+    if !charge(mut f, cost) { return false }
+    if first && s.original.is_zero() && !charge_state(mut f.gas, mut f.state, NEW_SLOT) { return false }
+    drop_top(mut f, 2)
+    if s.current != new {
+        Probe.write(mut p, f.address, at, s.current, new)
+        write_slot(mut w, i, new)
+    }
+    true
+}
+
+priv fn selfdestruct_now<P: Probe>(mut f: Frame, mut w: World, env: BlockEnv, depth: u64, mut p: P) -> Step needs { StateAccess } fails { StateError } {
+    let to = stiletto.codec.Address.from_word(top(f, 0))
+    let cost: u64 = if access_cost(w, to, env) == WARM { 0 } else { COLD_ACCOUNT_NOW }
+    if f.gas < cost { return .Halt(.OutOfGas) }
+    let _ = warm_account(mut w, to)?
+    let balance = w.balance(f.address)?
+    let makes = w.is_empty(to)? && !balance.is_zero()
+    if !charge(mut f, cost + if makes { ACCOUNT_WRITE } else { 0 }) { return .Halt(.OutOfGas) }
+    if makes && !charge_state(mut f.gas, mut f.state, NEW_ACCOUNT) { return .Halt(.OutOfGas) }
+    let _ = destroy(mut w, f.address, true)?
+    if to != f.address {
+        transfer(mut w, f.address, to, balance)?
+        log_transfer(mut w, f.address, to, balance, mut p)
+    }
+    Probe.enter(mut p, Entering { kind: .SelfDestruct, from: f.address, to, code_from: to, value: balance, gas: 0, input: b"", depth: depth + 1 })
+    Probe.leave(mut p, Outcome { status: .Success, gas_left: 0, output: [] })
+    .Return([])
+}
+
+/// The call family up to the point where the callee starts.
+priv fn begin_call_now(mut f: Frame, mut w: World, env: BlockEnv, op: u8) -> Step
+    needs { StateAccess } fails { StateError }
+{
+    let has_value = op == 0xf1 || op == 0xf2
+    let wanted = top(f, 0)
+    let to = stiletto.codec.Address.from_word(top(f, 1))
+    let value = if has_value { top(f, 2) } else { uint.U256.ZERO }
+    let k: u64 = if has_value { 3 } else { 2 }
+    let in_at = top(f, k)
+    let in_len = top(f, k + 1)
+    let out_at = top(f, k + 2)
+    let out_len = top(f, k + 3)
+    if op == 0xf1 && f.is_static && !value.is_zero() { return .Halt(.StaticViolation) }
+
+    let .Some((size, more)) = growth(f, in_at, in_len, out_at, out_len) else { return .Halt(.OutOfGas) }
+    let cost = more + access_cost(w, to, env) + if value.is_zero() { 0 } else { ACCOUNT_WRITE + 2300 }
+    if f.gas < cost { return .Halt(.OutOfGas) }
+    let _ = warm_account(mut w, to)?
+    let target = delegate_of(w.codes[code_id(mut w, to)?].bytes)
+    if target is .Some(t) {
+        cost += access_cost(w, t, env)
+        if f.gas < cost { return .Halt(.OutOfGas) }
+        let _ = warm_account(mut w, t)?
+    }
+    if !charge(mut f, cost) { return .Halt(.OutOfGas) }
+    f.memory.resize_u8(size, 0)
+    let makes = op == 0xf1 && !value.is_zero() && w.is_empty(to)?
+    if makes && !charge_state(mut f.gas, mut f.state, NEW_ACCOUNT) { return .Halt(.OutOfGas) }
+
+    let most = f.gas - f.gas / 64
+    let gas = if wanted.lt(uint.U256.from_u64(most)) { wanted.low_u64() } else { most }
+    f.gas -= gas
+    if !value.is_zero() { gas += 2300 }
+    drop_top(mut f, k + 4)
+    let delegates = op == 0xf4
+    .Start(Message {
+        kind: if op == 0xf1 { .Call } else if op == 0xf2 { .CallCode } else if delegates { .DelegateCall } else { .StaticCall }
+        caller: if delegates { f.caller } else { f.address }
+        address: if op == 0xf2 || delegates { f.address } else { to }
+        code_from: target ?? to
+        delegated: target is .Some(_)
+        value: if delegates { f.value } else { value }
+        moves_value: has_value
+        input: [], gas
+        input_at: if in_len.is_zero() { 0 } else { in_at.low_u64() }
+        input_len: in_len.low_u64()
+        is_static: f.is_static || op == 0xfa
+        creates: false
+        out_at: if out_len.is_zero() { 0 } else { out_at.low_u64() }
+        out_len: out_len.low_u64()
+        state: lend_state(mut f), makes_account: makes
+    })
+}
+
+/// A callee gets all the state gas there is; what it leaves comes back.
+priv fn lend_state(mut f: Frame) -> StateGas {
+    let all = f.state.left
+    f.state.left = 0
+    StateGas { left: all, base: all }
+}
+
+/// CREATE and CREATE2 up to the point where the init code starts. `None` means the attempt
+/// ended early with a zero on the stack.
+priv fn begin_create_now(mut f: Frame, mut w: World, salted: bool, depth: u64) -> Option<Step>
+    needs { StateAccess } fails { StateError }
+{
+    if f.is_static { return .Some(.Halt(.StaticViolation)) }
+    let value = top(f, 0)
+    let at = top(f, 1)
+    let len = top(f, 2)
+    let salt = if salted { top(f, 3) } else { uint.U256.ZERO }
+    let .Some((size, more)) = growth(f, at, len, uint.U256.ZERO, uint.U256.ZERO) else { return .Some(.Halt(.OutOfGas)) }
+    let per_word: u64 = if salted { 8 } else { 2 }
+    if !charge(mut f, more + per_word * words(len.low_u64())) || len.low_u64() > MAX_INIT_CODE_NOW { return .Some(.Halt(.OutOfGas)) }
+    f.memory.resize_u8(size, 0)
+    f.returned = []
+    let init = take_memory(f, at, len)
+    drop_top(mut f, if salted { 4 } else { 3 })
+
+    let nonce = w.nonce(f.address)?
+    if w.balance(f.address)?.lt(value) || nonce == std.u64.MAX || depth >= MAX_DEPTH {
+        f.stack.push(uint.U256.ZERO)
+        return .None
+    }
+    let address = if salted { stiletto.crypto.create2_address(f.address, salt, stiletto.codec.keccak(init)) } else { stiletto.crypto.create_address(f.address, nonce) }
+    let _ = warm_account(mut w, address)?
+    let makes = w.is_empty(address)?
+    if makes && !charge_state(mut f.gas, mut f.state, NEW_ACCOUNT) { return .Some(.Halt(.OutOfGas)) }
+    let gas = f.gas - f.gas / 64
+    f.gas -= gas
+    if !can_create(mut w, address)? {
+        w.set_nonce(f.address, nonce + 1)?
+        f.stack.push(uint.U256.ZERO)
+        return .None
+    }
+    .Some(.Start(Message {
+        kind: if salted { .Create2 } else { .Create }, caller: f.address, address, code_from: address, value, moves_value: true
+        input: init, gas, is_static: false, creates: true
+        state: lend_state(mut f), makes_account: makes
+    }))
+}
+
+/// Stores the deployed code, or fails the creation.
+priv fn deploy_now(mut m: Machine, f: Frame, move code: Vec<u8>) -> Outcome needs { StateAccess } fails { StateError } {
+    let gas = f.gas
+    let state = f.state
+    let hashing = 6 * words(code.len())
+    let bad: Option<Halt> = .None
+    if code.len() > 0 && code[0] == 0xef { bad = .Some(.InvalidCode) }
+    if bad is .None && (code.len() > MAX_CODE_NOW || gas < hashing) { bad = .Some(.OutOfGas) }
+    if bad is .None {
+        gas -= hashing
+        if !charge_state(mut gas, mut state, STATE_BYTE * code.len()) { bad = .Some(.OutOfGas) }
+    }
+    if bad is .Some(why) {
+        revert(mut m.world, f.checkpoint)
+        return failed(why, f.state)
+    }
+    m.world.set_code(f.address, code)?
+    Outcome { status: .Success, gas_left: gas, output: code, state }
+}
+
+/// DUPN, SWAPN and EXCHANGE (EIP-8024).
+priv fn deep_stack(mut f: Frame, op: u8, operand: u8) -> Option<Halt> {
+    let n = f.stack.len()
+    if op == 0xe8 {
+        let .Some((a, b)) = stiletto.bytecode.deep_pair(operand) else { return .Some(.InvalidOpcode) }
+        if std.num.max(a, b) + 1 > n { return .Some(.StackUnderflow) }
+        f.stack.swap(n - 1 - a, n - 1 - b)
+        return .None
+    }
+    let .Some(d) = stiletto.bytecode.deep_index(operand) else { return .Some(.InvalidOpcode) }
+    if op == 0xe6 {
+        if d > n { return .Some(.StackUnderflow) }
+        f.stack.push(f.stack[n - d])
+    } else {
+        if d + 1 > n { return .Some(.StackUnderflow) }
+        f.stack.swap(n - 1, n - 1 - d)
+    }
+    .None
+}
+
+/// What a transaction pays before it runs, and the least it pays for the data it carries.
+priv fn intrinsic_now(tx: stiletto.codec.Transaction, from: stiletto.codec.Address) -> (u64, u64) {
+    let base: u64 = 12000
+    let gas: u64 = 0
+    if tx.to is .Some(to) {
+        if to != from { base += COLD_ACCOUNT_NOW + if tx.value.is_zero() { 0 } else { 6000 } }
+    } else {
+        base += ACCOUNT_WRITE + COLD_ACCOUNT_NOW
+        gas += 2 * words(tx.data.len())
+    }
+    for b in tx.data { gas += if b == 0 { 4 } else { 16 } }
+    let listed: u64 = 0
+    for item in tx.access_list {
+        gas += COLD_ACCOUNT_NOW - WARM + (COLD_SLOT - WARM) * item.keys.len()
+        listed += 16 * (80 + 128 * item.keys.len())
+    }
+    // The tuple's bytes, its signature, the authority's account and two warm accesses.
+    gas += (101 * 16 + 3000 + COLD_ACCOUNT_NOW + 2 * WARM) * tx.authorizations.len()
+    (base + gas + listed, base + 64 * tx.data.len() + listed)
+}
+
+/// An authority met in this transaction's authorizations.
+priv struct Authority { address: stiletto.codec.Address, delegated_before: bool, written: bool, set: bool }
+
+/// Applies EIP-7702 authorizations; each invalid one is skipped. False when gas runs out.
+priv fn authorize_now(
+    mut m: Machine, tx: stiletto.codec.Transaction, from: stiletto.codec.Address, env: BlockEnv, mut gas: u64, mut state: StateGas,
+) -> bool needs { StateAccess } fails { StateError } {
+    let seen: Vec<Authority> = []
+    for a in tx.authorizations {
+        let .Some(who) = authority_of(a, env.chain_id) else { continue }
+        let _ = warm_account(mut m.world, who)?
+        let id = code_id(mut m.world, who)?
+        let delegated = delegate_of(m.world.codes[id].bytes) is .Some(_)
+        if id != 0 && !delegated { continue }
+        if m.world.nonce(who)? != a.nonce { continue }
+        let i = seen.find_index({ s => s.address == who }) ?? seen.len()
+        if i == seen.len() {
+            // The transaction has already paid to write its sender and the account it sends value to.
+            let paid = who == from || (tx.to == .Some(who) && !tx.value.is_zero())
+            seen.push(Authority { address: who, delegated_before: delegated, written: paid, set: false })
+        }
+        if m.world.is_empty(who)? && !charge_state(mut gas, mut state, NEW_ACCOUNT) { return false }
+        if !seen[i].written {
+            if gas < ACCOUNT_WRITE { return false }
+            gas -= ACCOUNT_WRITE
+            seen[i].written = true
+        }
+        if a.address == stiletto.codec.Address.ZERO {
+            m.world.set_code(who, [])?
+        } else {
+            if !seen[i].delegated_before && !seen[i].set && !charge_state(mut gas, mut state, NEW_DELEGATION) { return false }
+            seen[i].set = true
+            m.world.set_code(who, delegation_to(a.address))?
+        }
+        m.world.set_nonce(who, a.nonce + 1)?
+    }
+    true
+}
+
+/// Prepares a checked transaction's outermost call and runs it. `state` is updated to what is left,
+/// and the result says how much state gas went into state that stayed.
+priv fn run_top<P: Probe>(
+    mut m: Machine, env: BlockEnv, tx: stiletto.codec.Transaction, from: stiletto.codec.Address, price: uint.U256, gas: u64, reservoir: u64, mut p: P,
+) -> (Outcome, i64) needs { StateAccess } fails { StateError } {
+    let before = checkpoint(m.world)
+    let left = gas
+    let state = StateGas { left: reservoir, base: reservoir }
+    let kept: u64 = 0
+    if tx.ty == 4 {
+        if !authorize_now(mut m, tx, from, env, mut left, mut state)? { return never_ran(mut m, before, reservoir, tx, from, gas, mut p) }
+        // Delegations outlive a failure of the call, so their state gas does too.
+        kept = state.spilled
+        state = StateGas { left: state.left, base: state.left }
+    }
+    let msg = Message {
+        kind: if tx.to is .None { .Create } else { .Call }, caller: from, address: from, code_from: from, value: tx.value, moves_value: true
+        input: tx.data.clone(), gas: 0, is_static: false, creates: tx.to is .None
+    }
+    if tx.to is .Some(to) {
+        let _ = warm_account(mut m.world, to)?
+        if !tx.value.is_zero() && m.world.is_empty(to)? && !charge_state(mut left, mut state, NEW_ACCOUNT) {
+            return never_ran(mut m, before, reservoir, tx, from, gas, mut p)
+        }
+        msg.address = to
+        msg.code_from = to
+        if delegate_of(m.world.codes[code_id(mut m.world, to)?].bytes) is .Some(t) {
+            let cost = access_cost(m.world, t, env)
+            if left < cost { return never_ran(mut m, before, reservoir, tx, from, gas, mut p) }
+            left -= cost
+            let _ = warm_account(mut m.world, t)?
+            msg.code_from = t
+            msg.delegated = true
+        }
+    } else {
+        let a = stiletto.crypto.create_address(from, tx.nonce)
+        let _ = warm_account(mut m.world, a)?
+        if !can_create(mut m.world, a)? || (m.world.is_empty(a)? && !charge_state(mut left, mut state, NEW_ACCOUNT)) {
+            return never_ran(mut m, before, reservoir, tx, from, gas, mut p)
+        }
+        msg.address = a
+        msg.code_from = a
+    }
+    msg.gas = left
+    msg.state = state
+    let txe = TxEnv { origin: from, gas_price: price, blob_hashes: tx.blob_hashes.clone() }
+    let out = execute(mut m, env, txe, move msg, mut p)?
+    let used = reservoir.to_i64() - out.state.left.to_i64() + out.state.spilled.to_i64() + kept.to_i64()
+    (out, used)
+}
+
+/// The transaction could not pay to begin: everything but its fee is undone.
+priv fn never_ran<P: Probe>(
+    mut m: Machine, before: Checkpoint, reservoir: u64, tx: stiletto.codec.Transaction, from: stiletto.codec.Address, gas: u64, mut p: P,
+) -> (Outcome, i64) {
+    revert(mut m.world, before)
+    let to = tx.to ?? stiletto.crypto.create_address(from, tx.nonce)
+    let out = failed(.OutOfGas, StateGas { left: reservoir, base: reservoir })
+    Probe.enter(mut p, Entering { kind: if tx.to is .None { .Create } else { .Call }, from, to, code_from: to, value: tx.value, gas, input: tx.data, depth: 0 })
+    Probe.leave(mut p, out)
+    (out, 0)
+}
+
+/// Runs a transaction that passed every check and whose fee is paid.
+priv fn apply_now<P: Probe>(
+    mut m: Machine, env: BlockEnv, tx: stiletto.codec.Transaction, from: stiletto.codec.Address, price: uint.U256, mut p: P,
+) -> Applied needs { StateAccess } fails { StateError } {
+    let (intrinsic, floor) = intrinsic_now(tx, from)
+    let gas = std.num.min(tx.gas_limit, MAX_TX_GAS) - intrinsic
+    let (out, for_state) = run_top(mut m, env, tx, from, price, gas, tx.gas_limit - intrinsic - gas, mut p)?
+    let spent = tx.gas_limit - out.gas_left - out.state.left
+    let refund = std.num.min(std.num.max(m.world.refund, 0).to_u64(), spent / 5)
+    let used = std.num.max(spent - refund, floor)
+    let state_gas = std.num.max(for_state, 0).to_u64()
+    credit(mut m.world, from, uint.U256.from_u64(tx.gas_limit - used).wrapping_mul(price))?
+    credit(mut m.world, env.beneficiary, uint.U256.from_u64(used).wrapping_mul(price.saturating_sub(env.base_fee)))?
+    let logs = m.world.finish_tx()
+    Applied {
+        status: out.status, gas_used: used, logs, output: out.output, created: if tx.to is .None { .Some(stiletto.crypto.create_address(from, tx.nonce)) } else { .None }
+        block_gas: std.num.max(std.num.max(spent - state_gas, floor), state_gas)
+    }
+}
+
+/// `send` under these rules. Gas beyond what one transaction may execute with pays for new state only.
+priv fn send_now<P: Probe>(mut m: Machine, env: BlockEnv, c: Call, nonce: u64, mut p: P) -> Applied needs { StateAccess } fails { StateError } {
+    let tx = stiletto.codec.Transaction {
+        nonce, max_fee: c.gas_price, priority_fee: c.gas_price, gas_limit: c.gas, to: c.to, value: c.value, data: c.data.clone(), access_list: []
+        max_blob_fee: uint.U256.ZERO, blob_hashes: [], authorizations: [], y_parity: 0, r: uint.U256.ZERO, s: uint.U256.ZERO
+    }
+    let (intrinsic, _) = intrinsic_now(tx, c.from)
+    let gas = std.num.min(c.gas, MAX_TX_GAS - std.num.min(intrinsic, MAX_TX_GAS))
+    let (out, for_state) = run_top(mut m, env, tx, c.from, c.gas_price, gas, c.gas - gas, mut p)?
+    let logs = m.world.finish_tx()
+    let spent = c.gas - out.gas_left - out.state.left
+    let state_gas = std.num.max(for_state, 0).to_u64()
+    Applied {
+        status: out.status, gas_used: spent, logs, output: out.output, created: if c.to is .None { .Some(stiletto.crypto.create_address(c.from, nonce)) } else { .None }
+        block_gas: std.num.max(spent - std.num.min(state_gas, spent), state_gas)
+    }
+}

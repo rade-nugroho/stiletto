@@ -205,6 +205,26 @@ priv fn apply(mut p: Path, op: u8) {
     if pushes == 1 { replace(mut p, pops, v) } else { p.stack.truncate(p.stack.len() - std.num.min(pops, p.stack.len())) }
 }
 
+/// DUPN, SWAPN and EXCHANGE. False for an operand that halts.
+priv fn deep_stack(mut p: Path, op: u8, operand: u8) -> bool {
+    // Places from the top, the top being 0.
+    let (a, b) = if op == 0xe8 {
+        let .Some(pair) = deep_pair(operand) else { return false }
+        pair
+    } else {
+        let .Some(d) = deep_index(operand) else { return false }
+        if op == 0xe6 {
+            p.stack.push(peek(p, d - 1))
+            return true
+        }
+        (0u64, d)
+    }
+    while p.stack.len() <= b { let _ = p.stack.insert(0, .Unknown) ?? () }
+    let top = p.stack.len() - 1
+    p.stack.swap(top - a, top - b)
+    true
+}
+
 /// Everything a path's future depends on. Hashed with Keccak, so that hostile code cannot make two states pass for one.
 priv fn state_of(p: Path) -> stiletto.codec.B256 {
     let b: Vec<u8> = []
@@ -318,6 +338,11 @@ priv fn walk<V: Visitor>(code: [u8], targets: Vec<bool>, move first: Path, mut v
                 continue
             }
             if ends(op) { break }
+            if op >= 0xe6 && op <= 0xe8 {
+                if !deep_stack(mut p, op, if p.pc + 1 < code.len() { code[p.pc + 1] } else { 0 }) { break }
+                p.pc += 2
+                continue
+            }
             apply(mut p, op)
             p.pc += 1
         }

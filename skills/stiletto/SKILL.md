@@ -44,7 +44,7 @@ Add `--json` to `scan`, `trace`, `call` and `fuzz` for compact JSON.
 ## Traces
 
 - A trace ends with `as on the chain` when gas and outcome equal the receipt; in JSON, `matchesChain` is true. With `--steps` only a mismatch is reported, on stderr. Do not trust a trace that differs.
-- Blocks made under the Amsterdam rules (Sepolia and Hoodi now, mainnet from 26 January 2027) run under Osaka's, with a warning. Their gas will differ.
+- From Amsterdam (Sepolia and Hoodi now, mainnet from 26 January 2027) new storage slots, accounts and code cost far more gas, paid apart from execution, and every ether transfer leaves a `Transfer` log from `0xffff...fffe`. To see what that does to a contract before its chain changes, pass `--fork amsterdam` to `call`, `fuzz` or `node`: fixed gas amounts in calls are what breaks.
 - The block's earlier transactions run first. `--alone` skips them: much faster, and wrong when one of them matters, as with sandwiches and arbitrage.
 - Old blocks need an archive node. Free nodes limit requests, so a first trace can take a minute; repeats come from `~/.cache/stiletto/reads.db`.
 

@@ -32,13 +32,17 @@ pub struct Applied {
     pub output: Vec<u8>
     /// The contract a creation transaction deployed to, successful or not.
     pub created: Option<stiletto.codec.Address>
+    /// What it adds to the block's gas: `gas_used`, until Amsterdam counts the larger of execution and new state there,
+    /// before refunds.
+    pub block_gas: u64
 }
 
 /// EIP-7825's limit on one transaction's gas, from Osaka.
 pub const MAX_TX_GAS: u64 = 16777216
 
 /// Gas charged before execution, and EIP-7623's minimum for the data carried.
-pub fn intrinsic_gas(tx: stiletto.codec.Transaction, fork: stiletto.codec.Fork) -> (u64, u64) {
+pub fn intrinsic_gas(tx: stiletto.codec.Transaction, from: stiletto.codec.Address, fork: stiletto.codec.Fork) -> (u64, u64) {
+    if fork.at_least(.Amsterdam) { return intrinsic_now(tx, from) }
     let zeros: u64 = 0
     for b in tx.data { if b == 0 { zeros += 1 } }
     let tokens = zeros + 4 * (tx.data.len() - zeros)
@@ -58,17 +62,25 @@ pub fn effective_gas_price(tx: stiletto.codec.Transaction, base_fee: uint.U256) 
     tx.max_fee.min(tx.priority_fee.saturating_add(base_fee))
 }
 
+/// The highest gas limit a transaction may set. From Amsterdam only the part up to `MAX_TX_GAS` can pay for execution;
+/// the rest pays for new state.
+pub fn max_gas_limit(fork: stiletto.codec.Fork) -> u64 {
+    if fork.at_least(.Amsterdam) { MAX_TOTAL_GAS } else if fork.at_least(.Osaka) { MAX_TX_GAS } else { std.u64.MAX }
+}
+
 /// The checks that need no state.
-priv fn check_static(tx: stiletto.codec.Transaction, env: BlockEnv) -> Option<Invalid> {
+priv fn check_static(tx: stiletto.codec.Transaction, from: stiletto.codec.Address, env: BlockEnv) -> Option<Invalid> {
     let newest: u8 = if env.fork.at_least(.Prague) { 4 } else if env.fork.at_least(.Cancun) { 3 } else { 2 }
     if tx.ty > newest { return .Some(.TypeNotSupported) }
     if tx.chain_id is .Some(id) && id != env.chain_id { return .Some(.WrongChain) }
-    if env.fork.at_least(.Osaka) && tx.gas_limit > MAX_TX_GAS { return .Some(.GasAboveCap) }
+    let amsterdam = env.fork.at_least(.Amsterdam)
+    if tx.gas_limit > max_gas_limit(env.fork) { return .Some(.GasAboveCap) }
     if tx.priority_fee.gt(tx.max_fee) { return .Some(.PriorityAboveMax) }
-    if tx.to is .None && env.fork.at_least(.Shanghai) && tx.data.len() > MAX_INIT_CODE { return .Some(.InitCodeTooLarge) }
-    let (gas, floor) = intrinsic_gas(tx, env.fork)
+    if tx.to is .None && env.fork.at_least(.Shanghai) && tx.data.len() > (if amsterdam { MAX_INIT_CODE_NOW } else { MAX_INIT_CODE }) { return .Some(.InitCodeTooLarge) }
+    let (gas, floor) = intrinsic_gas(tx, from, env.fork)
     if tx.gas_limit < gas { return .Some(.IntrinsicGas) }
     if tx.gas_limit < floor { return .Some(.FloorGas) }
+    if amsterdam && std.num.max(gas, floor) > MAX_TX_GAS { return .Some(.GasAboveCap) }
     if tx.nonce == std.u64.MAX { return .Some(.NonceMax) }
     if tx.ty == 3 {
         if tx.to is .None { return .Some(.BlobCreate) }
@@ -172,7 +184,7 @@ pub fn Machine.apply<P: Probe>(mut m: Machine, env: BlockEnv, tx: stiletto.codec
 priv fn apply_whole<P: Probe>(mut m: Machine, env: BlockEnv, tx: stiletto.codec.Transaction, from: stiletto.codec.Address, mut p: P)
     -> Result<Applied, Invalid> needs { StateAccess } fails { StateError }
 {
-    if check_static(tx, env) is .Some(why) { return .Err(why) }
+    if check_static(tx, from, env) is .Some(why) { return .Err(why) }
     if check_sender(mut m, tx, from)? is .Some(why) { return .Err(why) }
 
     let price = effective_gas_price(tx, env.base_fee)
@@ -187,9 +199,11 @@ priv fn apply_whole<P: Probe>(mut m: Machine, env: BlockEnv, tx: stiletto.codec.
         let _ = warm_account(mut m.world, item.address)?
         for k in item.keys { let _ = warm_slot(mut m.world, item.address, k)? }
     }
+    m.world.spares = env.fork.at_least(.Amsterdam)
+    if m.world.spares { return .Ok(apply_now(mut m, env, tx, from, price, mut p)?) }
     let auth_refund: i64 = if tx.ty == 4 { authorize(mut m, tx, env)? } else { 0 }
 
-    let (intrinsic, floor) = intrinsic_gas(tx, env.fork)
+    let (intrinsic, floor) = intrinsic_gas(tx, from, env.fork)
     let msg = message_of(mut m, env, from, tx.to, tx.nonce, tx.value, tx.data.clone(), tx.gas_limit - intrinsic)?
     let created: Option<stiletto.codec.Address> = if msg.creates { .Some(msg.address) } else { .None }
     let txe = TxEnv { origin: from, gas_price: price, blob_hashes: tx.blob_hashes.clone() }
@@ -202,7 +216,7 @@ priv fn apply_whole<P: Probe>(mut m: Machine, env: BlockEnv, tx: stiletto.codec.
     credit(mut m.world, from, uint.U256.from_u64(tx.gas_limit - used).wrapping_mul(price))?
     credit(mut m.world, env.beneficiary, uint.U256.from_u64(used).wrapping_mul(price.saturating_sub(env.base_fee)))?
     let logs = m.world.finish_tx()
-    .Ok(Applied { status: out.status, gas_used: used, logs, output: out.output, created })
+    .Ok(Applied { status: out.status, gas_used: used, logs, output: out.output, created, block_gas: used })
 }
 
 /// A call from any account, without a signature, nonce check or fee.
@@ -231,12 +245,14 @@ priv fn send_whole<P: Probe>(mut m: Machine, env: BlockEnv, c: Call, mut p: P) -
         Outcome { status: .Halted(.InsufficientBalance), gas_left: c.gas, output: [] }
     } else {
         m.world.set_nonce(c.from, nonce.saturating_add(1))?
+        m.world.spares = env.fork.at_least(.Amsterdam)
+        if m.world.spares { return send_now(mut m, env, c, nonce, mut p)? }
         let msg = message_of(mut m, env, c.from, c.to, nonce, c.value, c.data.clone(), c.gas)?
         execute(mut m, env, TxEnv { origin: c.from, gas_price: c.gas_price, blob_hashes: [] }, move msg, mut p)?
     }
     let logs = m.world.finish_tx()
     let created: Option<stiletto.codec.Address> = if c.to is .None { .Some(stiletto.crypto.create_address(c.from, nonce)) } else { .None }
-    Applied { status: out.status, gas_used: c.gas - out.gas_left, logs, output: out.output, created }
+    Applied { status: out.status, gas_used: c.gas - out.gas_left, logs, output: out.output, created, block_gas: c.gas - out.gas_left }
 }
 
 /// Runs a call, then undoes it: `eth_call`.
@@ -275,6 +291,7 @@ priv fn system_call(mut m: Machine, env: BlockEnv, to: stiletto.codec.Address, d
     let msg = Message {
         kind: .Call, caller: SYSTEM, address: to, code_from: to, value: uint.U256.ZERO, moves_value: false
         input: data.bytes.to_vec(), gas: 30_000_000, is_static: false, creates: false
+        state: StateGas { left: SYSTEM_STATE_GAS, base: SYSTEM_STATE_GAS }
     }
     let p = Blind {}
     let _ = execute(mut m, env, TxEnv { origin: SYSTEM, gas_price: uint.U256.ZERO, blob_hashes: [] }, move msg, mut p)?
