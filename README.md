@@ -1,10 +1,10 @@
 # Stiletto
 
-Fast, zero-GC Ethereum security auditing and EVM Swissknife toolkit written in [Blood](https://github.com/anomalyco/blood). Built for transaction tracing, local RPC forking, bytecode analysis, and stateful fuzzing.
+Fast, zero-GC Ethereum security auditing and EVM Swissknife toolkit written in [Blood](https://github.com/anomalyco/blood). Built for transaction tracing, local RPC forking, bytecode and source analysis, decompiling, and stateful fuzzing.
 
 One binary, for the command line and for AI agents over MCP. The interpreter, the curves and pairings, the fuzzer and the local node are all Blood; the only foreign code linked in is AWS-LC, which secures the connection to your node. An optional solver, z3, is a program of its own that you install and name.
 
-> **Blood is pre-alpha, and neither Stiletto's cryptography nor Blood's own has been audited.** Use Stiletto to study contracts, not to hold keys. Scan findings are leads, and a fuzzer that finds nothing proves nothing.
+> **Blood is pre-alpha, and neither Stiletto's cryptography nor Blood's own has been audited.** Use Stiletto to study contracts, and its `key` and `sign` only with keys made for tests. Scan findings are leads, and a fuzzer that finds nothing proves nothing.
 
 ## Build
 
@@ -14,7 +14,7 @@ You need [Blood](https://github.com/anomalyco/blood) 0.0.28 and Clang 16 or newe
 blood build stiletto.cli.main -o stiletto
 ```
 
-Commands that read a chain take `--rpc URL`, or `ETH_RPC_URL` from the environment.
+Commands that read a chain take `--rpc URL`, or `ETH_RPC_URL` from the environment. `fuzz --solver` needs [z3](https://github.com/Z3Prover/z3), and `source` a build made by Foundry or solc; nothing else has to be installed.
 
 ## Use
 
@@ -49,6 +49,7 @@ stiletto node --empty --fork amsterdam
 # Deployed code as something like Solidity, or as Yul that compiles and does the same
 stiletto decompile 0xVAULT
 stiletto decompile 0xVAULT --yul --function 'withdraw(uint256)'
+stiletto disasm 0xVAULT
 
 # What the sources show and bytecode cannot, with file and line (after `forge build --ast`)
 stiletto source out
@@ -70,13 +71,40 @@ stiletto view 0xTARGET
 
 `encode`, `decode`, `hash`, `recover`, `unit`, `address` and `merkle` work offline. `stiletto COMMAND --help` lists the options.
 
-For an agent, `stiletto mcp` is a Model Context Protocol server on stdio, and [`skills/stiletto/SKILL.md`](skills/stiletto/SKILL.md) tells it how to audit with these tools.
+## With an agent
+
+`stiletto mcp` is a Model Context Protocol server on stdio, with `map`, `scan`, `source`, `decompile`, `disassemble`, `trace`, `call`, `fuzz`, `encode`, `decode` and `hash`. In Claude Code, for the project you are in:
+
+```sh
+claude mcp add stiletto --env ETH_RPC_URL=https://... -- /path/to/stiletto mcp --solver z3
+```
+
+Leave out `--env` to work without a chain, and `--solver z3` without z3. Other clients take the same command and arguments in their settings. [`skills/stiletto/SKILL.md`](skills/stiletto/SKILL.md) tells an agent how to audit with these tools; link or copy its folder to where yours looks for skills.
+
+No tool signs or sends anything, and none takes a node's URL or a program's name: whoever starts the server chooses those.
 
 ## The map
 
 `stiletto map` walks each function and lists the calls it prepares, whether it sends ether, checks signatures, writes after a call and more. From that it picks, out of a bank of about 90 audit questions, those that the code gives reason to ask, each with its functions and byte offsets. The kind of protocol (vault, lending, dex, hook, bridge, governance, wallet, staking, nft, airdrop, rwa, upgradeable) comes from the functions it offers, and adds questions about the whole; `--as KIND` names one yourself. It follows proxies to their implementation.
 
 It lists what it saw. Which contract a call goes to and with what amount is not known, and a caller check it does not recognise reads as none.
+
+## What `source` looks for
+
+`stiletto source` reads the syntax tree that solc leaves in a build, follows calls from each function that anyone can call, and gives file, line and the way there. Dependencies, tests and scripts are left out unless `--all` is given.
+
+| About | Kinds |
+| --- | --- |
+| Reentrancy | `reentrancy`, `cross-function-reentrancy`, `read-only-reentrancy` |
+| Who may call | `missing-access-check`, `open-initialiser`, `implementation-open`, `tx-origin` |
+| Arithmetic | `divide-before-multiply`, `rounding-differs`, `narrowing-cast`, `unchecked-math`, `rate-without-accrual` |
+| Calls and ether | `unchecked-call`, `unchecked-transfer`, `unbounded-loop`, `value-in-loop`, `value-in-multicall` |
+| Signatures and hashes | `zero-signer`, `signature-replay`, `packed-hash` |
+| Values from outside | `stale-oracle`, `weak-randomness` |
+| Storage | `shadowed-variable`, `missing-gap`, `never-written`, `never-read`, `unused-variable`, `silent-change` |
+| The next version, with `--next` | `layout-moved`, `layout-retyped`, `layout-changed` |
+
+With `--contract NAME` it also shows what each function of that contract reads, writes and calls, and where its variables lie in storage. Each finding is a place to read: whether it matters there is for you to say, and silence does not mean that a function is protected.
 
 ## What the fuzzer reports
 
@@ -118,18 +146,18 @@ An artifact that inherits from forge-std's `Test` runs as Foundry runs it: each 
 
 | Package | What it does |
 | --- | --- |
-| [`stiletto-codec`](pkg/stiletto-codec) | ABI with a strict decoder, RLP transactions, Keccak, EIP-191 and EIP-712 |
-| [`stiletto-crypto`](pkg/stiletto-crypto) | secp256k1, P-256, BN254, BLS12-381, KZG proofs, modexp, OpenZeppelin Merkle proofs |
+| [`stiletto-codec`](pkg/stiletto-codec) | ABI with a strict decoder, RLP transactions, Keccak, EIP-191 and EIP-712, state and transaction roots |
+| [`stiletto-crypto`](pkg/stiletto-crypto) | secp256k1, P-256, BN254, BLS12-381, KZG proofs, modexp, OpenZeppelin Merkle proofs, BIP-39 accounts, keystore files |
 | [`stiletto-evm`](pkg/stiletto-evm) | Interpreter from Paris to Amsterdam, tracers, snapshots, fuzzer, symbolic shadow |
-| [`stiletto-fork`](pkg/stiletto-fork) | Lazy state over JSON-RPC, SQLite cache, replay of mined transactions, local node |
-| [`stiletto-bytecode`](pkg/stiletto-bytecode) | Disassembler, function finder, risk scanner |
+| [`stiletto-fork`](pkg/stiletto-fork) | Lazy state over JSON-RPC, SQLite cache, replay of mined transactions, rollup fees, state overrides, local node |
+| [`stiletto-bytecode`](pkg/stiletto-bytecode) | Disassembler, function finder, map, risk scanner, decompiler to Yul and a Solidity-like form |
 | [`stiletto-source`](pkg/stiletto-source) | Contracts from solc's syntax tree: control flow, what functions read and write, detectors, storage layout |
 | [`stiletto-mcp`](pkg/stiletto-mcp) | The tools, their JSON, and the MCP server |
 | [`stiletto-cli`](apps/stiletto-cli) | The `stiletto` program |
 
 Three choices shape the interpreter:
 
-- **State is an effect.** Running code `needs { StateAccess }`, a service with three reads: an account, a storage slot and a block hash. An empty chain and a remote one are two layers of it, and the code between is the same. What execution changes stays in a journal, so a layer never writes. The codec, crypto, bytecode and EVM packages declare `caps: []`, and the compiler refuses them files, sockets and clocks.
+- **State is an effect.** Running code `needs { StateAccess }`, a service with three reads: an account, a storage slot and a block hash. A fourth function is for test contracts alone, and reaches the chains, programs and variables that the command line allows. An empty chain and a remote one are two layers of it, and the code between is the same. What execution changes stays in a journal, so a layer never writes. The codec, crypto, bytecode, source and EVM packages declare `caps: []`, and the compiler refuses them files, sockets and clocks.
 - **The solver is an effect too.** The fuzzer `needs { Solver }`, a service that takes a question as text and gives text back. The package that starts z3 is not the one that writes the questions, which hold only numbers and names made by Stiletto.
 - **Watching is a type parameter.** Tracers and the fuzzer's coverage implement `Probe`, and the interpreter is compiled once for each. A run that watches nothing pays nothing for it.
 
@@ -153,7 +181,9 @@ python3 tests/e2e/every.py    # --every-path: sound functions, and planted fault
 python3 tests/e2e/poc.py    # the tests that --poc writes, under forge, on contracts with the faults and without
 ```
 
-The official execution tests are run by `blood build stiletto.eest.main -o eest`, then `./eest PATH` on the `state_tests` folder of a [release](https://github.com/ethereum/execution-specs/releases). Of `tests@v21.0.3`, all 65,041 cases from Paris to Amsterdam pass, each by gas, status, logs and the whole state after it; 4 are skipped, because the block's gas limit is the local node's to check. The release's block tests are not run. CI runs the state tests on every pull request.
+The official execution tests are run by `blood build stiletto.eest.main -o eest`, then `./eest PATH` on the `state_tests` folder of a [release](https://github.com/ethereum/execution-specs/releases). Of `tests@v21.0.3`, all 65,041 cases from Paris to Amsterdam pass, each by gas, status, logs and the whole state after it; 4 are skipped, because the block's gas limit is the local node's to check, and so are the 18,514 cases for rules before Paris, which Stiletto does not have. The release's block tests are not run.
+
+CI runs all of this on every pull request and on `main`, which takes only what has passed.
 
 `run.sh` needs `anvil`, `cast` and `solc`. It sends 26 transactions that cover precompiles, refunds, creation, destruction, transient storage, EIP-7702 and EIP-7623 to anvil and to Stiletto's node. Gas, status, logs, storage and balances must agree, and so must a replay of each with `stiletto trace`. anvil 1.8.4 does not have Amsterdam's gas prices, so those rules were checked against live blocks of Sepolia and Hoodi instead: gas, logs, and every balance and slot their access lists give.
 
@@ -161,7 +191,7 @@ The official execution tests are run by `blood build stiletto.eest.main -o eest`
 
 - A contract can be created where there is storage but no code or nonce, which EIP-7610 forbids: nodes do not say whether an account has storage.
 - The state root of the local node's blocks is right for empty chains. On a forked chain it is zero, since most of the state is not here. A block's hash is its own in both, and not that of a header.
-- `trace` charges what rollups charge: the data and operator fees of the OP Stack since its Ecotone upgrade, with the ether that deposits bring, and the gas that Arbitrum takes for data, which it reads from the receipts. On Arbitrum, `block.number` is Ethereum's and `arbBlockNumber()` works; its other built-in contracts, Stylus programs and retryable tickets do not. The local node charges them too, with the prices of the block it forked, and `call` says in `dataFee` or `l1Gas` what a transaction would pay. `fuzz` does not.
+- `trace` charges what rollups charge: the data and operator fees of the OP Stack since its Ecotone upgrade, with the ether that deposits bring, and the gas that Arbitrum takes for data, which it reads from the receipts. On Arbitrum, `block.number` is Ethereum's and `arbBlockNumber()` works; its other built-in contracts, Stylus programs and retryable tickets do not. The local node charges them too, with the prices of the block it forked, and `call` says in `dataFee` or `l1Gas` what a transaction would pay. `fuzz` does not. `call` against a local node that forked Arbitrum sees `arbBlockNumber()` one too high.
 - Amsterdam's rules apply to every block that carries an access list, whatever its chain. Other blocks of chains besides mainnet, Sepolia, Holesky and Hoodi run under Osaka's. `--fork NAME` overrides this, and tries a contract under rules its chain does not have yet.
 - The local node answers programs on this computer, not web pages: requests with a web `Origin`, or a `Host` other than 127.0.0.1 or localhost, get 403. One call may use 200 million gas at most.
 - The local node keeps the state after each of its blocks in memory. It signs for its own accounts, whose keys are public unless `--phrase-file` gives others; any other account can send, and cannot sign.
