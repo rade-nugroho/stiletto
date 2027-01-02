@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Stiletto">
+  <title>Stiletto</title>
+  <rect width="512" height="512" rx="112" fill="#E11D2E"/>
+  <g transform="translate(256 256) scale(.8) translate(-256 -256)">
+  <path fill="#fff" d="M220.9 76.7L307.9 58.3C378.3 43.3 439.8 72.8 476.2 128.8L287.8 168.8ZM291.1 435.3L204.1 453.7C133.7 468.7 72.2 439.2 35.8 383.2L224.2 343.2Z"/>
+  <path fill="#fff" fill-rule="evenodd" d="M222.1 103.9L390.2 335.2A62 62 0 0 1 289.9 408.1L121.8 176.8A62 62 0 0 1 222.1 103.9ZM256 212L284 256L256 300L228 256Z"/>
+  </g>
+</svg>
