@@ -119,7 +119,7 @@ python3 tests/e2e/solver.py    # --solver, on contracts whose faults chance miss
 python3 tests/e2e/poc.py    # the tests that --poc writes, under forge, on contracts with the faults and without
 ```
 
-The official execution tests are run by `blood build stiletto.eest.main -o eest`, then `./eest PATH` on the `state_tests` folder of a [release](https://github.com/ethereum/execution-specs/releases). Of `tests@v21.0.3`, all 65,041 cases from Paris to Amsterdam pass, each by gas, status, logs and the whole state after it; 4 are skipped, because the block's gas limit is the local node's to check. The release's block tests are not run.
+The official execution tests are run by `blood build stiletto.eest.main -o eest`, then `./eest PATH` on the `state_tests` folder of a [release](https://github.com/ethereum/execution-specs/releases). Of `tests@v21.0.3`, all 65,041 cases from Paris to Amsterdam pass, each by gas, status, logs and the whole state after it; 4 are skipped, because the block's gas limit is the local node's to check. The release's block tests are not run. CI runs the state tests on every pull request.
 
 `run.sh` needs `anvil`, `cast` and `solc`. It sends 26 transactions that cover precompiles, refunds, creation, destruction, transient storage, EIP-7702 and EIP-7623 to anvil and to Stiletto's node. Gas, status, logs, storage and balances must agree, and so must a replay of each with `stiletto trace`. anvil 1.8.4 does not have Amsterdam's gas prices, so those rules were checked against live blocks of Sepolia and Hoodi instead: gas, logs, and every balance and slot their access lists give.
 
