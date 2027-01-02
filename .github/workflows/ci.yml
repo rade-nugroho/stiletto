@@ -56,3 +56,14 @@ jobs:
       - run: python3 tests/e2e/solver.py
       - run: tests/e2e/run.sh osaka
       - run: tests/e2e/run.sh prague
+      - name: Fetch the official execution tests
+        env:
+          TESTS: tests%40v21.0.3
+          TESTS_SHA256: 46bd48fb71a23da084218fe856fe442ab0c8d00c85c1c1aead0d2a965804fd24
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o fixtures.tar.gz "https://github.com/ethereum/execution-specs/releases/download/$TESTS/fixtures.tar.gz"
+          echo "$TESTS_SHA256  fixtures.tar.gz" | sha256sum -c
+          tar xzf fixtures.tar.gz fixtures/state_tests
+      - run: blood build stiletto.eest.main -o eest
+      - run: ./eest "$RUNNER_TEMP/fixtures/state_tests"
