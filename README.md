@@ -1,4 +1,9 @@
-# Stiletto
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img src="assets/logo-light.svg" alt="Stiletto" height="96">
+  </picture>
+</h1>
 
 Fast, zero-GC Ethereum security auditing and EVM Swissknife toolkit written in [Blood](https://github.com/anomalyco/blood). Built for transaction tracing, local RPC forking, bytecode and source analysis, decompiling, and stateful fuzzing.
 
