@@ -1,0 +1,113 @@
+namespace stiletto.fork
+
+// What test contracts may reach through cheatcodes. A test is code from somewhere, often from a repository just cloned, so
+// it gets only what the user named: chains by name, environment variables one by one, programs not at all unless asked.
+
+/// What whoever started the program allows.
+pub struct Allowed {
+    /// Names for nodes, and their URLs. A test may use either.
+    pub chains: Vec<(str, str)> = []
+    /// Environment variables with their values, if they have one.
+    pub variables: Vec<(str, Option<str>)> = []
+    pub programs: bool = false
+    /// What programs find in their environment, as `NAME=value`.
+    pub surroundings: Vec<str> = []
+    /// Where programs run.
+    pub folder: str = "."
+    /// SQLite file for what is read from chains.
+    pub cache: Option<str> = .None
+    pub fork: Option<stiletto.codec.Fork> = .None
+}
+
+pub fn Allowed.is_nothing(a: Allowed) -> bool { a.chains.is_empty() && a.variables.is_empty() && !a.programs }
+
+/// A chain at a block.
+pub struct Opened { priv url: str, priv asked: Option<u64>, priv pin: Pin, priv env: stiletto.evm.BlockEnv }
+
+priv const MOST_FORKS: u64 = 64
+/// A program that takes longer is stopped.
+priv const PROGRAM_NS: u64 = 60_000_000_000
+priv const MOST_OUTPUT: u64 = 16 * 1024 * 1024
+
+priv fn url_of(a: Allowed, chain: str) -> Option<str> {
+    for c in a.chains { if c.0 == chain || c.1 == chain { return .Some(c.1.clone()) } }
+    .None
+}
+
+priv fn open_chain(a: Allowed, mut all: Vec<Opened>, url: str, block: Option<u64>) -> stiletto.evm.Told needs { http.Client, std.sys.Clock } fails { stiletto.evm.StateError } {
+    // The newest block is asked for once: every run of a test has to see the same chain.
+    for i in 0..all.len() { if all[i].url == url && all[i].asked == block { return .Opened { fork: i.to_u32() + 1, env: all[i].env } } }
+    if all.len() >= MOST_FORKS { fail stiletto.evm.StateError { what: "the tests open more than $MOST_FORKS forks" } }
+    let at = if block is .Some(n) { stiletto.codec.quantity_u64(n) } else { "latest" }
+    let b = fetch_block(url, at, false, a.fork) catch { e => fail unusable(e) }
+    let env = b.inside()
+    all.push(Opened { url: url.clone(), asked: block, pin: b.pin, env })
+    .Opened { fork: all.len().to_u32(), env }
+}
+
+priv fn run_program(words: Vec<str>, a: Allowed) -> stiletto.evm.Told needs { std.sys.Process } fails { stiletto.evm.StateError } {
+    if words.is_empty() { fail stiletto.evm.StateError { what: "vm.ffi was given no program" } }
+    let c = std.sys.command(words[0])
+    for w in words[1..] { std.sys.arg(mut c, w) }
+    std.sys.in_dir(mut c, a.folder)
+    c.timeout_ns = PROGRAM_NS
+    c.env = .Some(a.surroundings.clone())
+    let done = std.sys.run_bytes(c, MOST_OUTPUT) catch { e => fail stiletto.evm.StateError { what: "`${words[0]}` cannot be run (${e.kind})" } }
+    let code: i64 = match done.status {
+        .Code(code) => code.to_i64()
+        .Signal(number) => 0 - number.to_i64()
+        .Unknown => 0 - 1
+    }
+    .Ran { code, out: done.stdout.clone(), err: done.stderr.clone() }
+}
+
+priv fn cache_of(a: Allowed) -> Shared<Mutex<Cache>> needs { std.sys.Fs } fails { stiletto.evm.StateError } { open_cache(a.cache.clone())? }
+
+/// None opened yet.
+pub fn no_chains() -> Shared<Mutex<Vec<Opened>>> {
+    let none: Vec<Opened> = []
+    Shared.new_mutex(none)
+}
+
+/// An empty chain from which tests reach what `a` allows.
+pub layer Outside(a: Allowed, move opened: Shared<Mutex<Vec<Opened>>>): stiletto.evm.StateAccess needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { stiletto.evm.StateError } {
+    let reads: Shared<Mutex<Cache>> = cache_of(a)?
+    defer close_cache(move reads)
+    fn account(_address: stiletto.codec.Address) -> stiletto.evm.Account { stiletto.evm.Account {} }
+    fn storage(_address: stiletto.codec.Address, _slot: uint.U256) -> uint.U256 { uint.U256.ZERO }
+    fn block_hash(number: u64) -> stiletto.codec.B256 { stiletto.codec.keccak("$number") }
+    fn beyond(asked: stiletto.evm.Beyond) -> stiletto.evm.Told fails { stiletto.evm.StateError } {
+        match asked {
+            .Open { chain, block } => {
+                let .Some(url) = url_of(a, chain) else { return stiletto.evm.refused(asked) }
+                Shared.with_mutex(opened) { mut all => open_chain(a, mut all, url, block)? }
+            }
+            .Reopen { fork, block } => Shared.with_mutex(opened) { mut all =>
+                let url = all[fork.to_u64() - 1].url.clone()
+                open_chain(a, mut all, url, .Some(block))?
+            }
+            .Account { fork, address } => {
+                let (url, pin) = Shared.with_mutex(opened) { all => (all[fork.to_u64() - 1].url.clone(), all[fork.to_u64() - 1].pin) }
+                let b = Shared.with_mutex(reads) { mut c => read_through(mut c, key_of(pin, 0, address.bytes, b"")) { => fetch_account(url, pin, address)? }? }
+                if b.len() < 40 { fail odd("account") }
+                .Account(unpack_account(b))
+            }
+            .Slot { fork, address, slot } => {
+                let (url, pin) = Shared.with_mutex(opened) { all => (all[fork.to_u64() - 1].url.clone(), all[fork.to_u64() - 1].pin) }
+                let b = Shared.with_mutex(reads) { mut c => read_through(mut c, key_of(pin, 1, address.bytes, slot.to_be_bytes())) { => fetch_slot(url, pin, address, slot)? }? }
+                .Word(uint.U256.from_be_slice(b) ?? fail odd("storage value"))
+            }
+            .Hash { fork, number } => {
+                let (url, pin) = Shared.with_mutex(opened) { all => (all[fork.to_u64() - 1].url.clone(), all[fork.to_u64() - 1].pin) }
+                if number == pin.number { return .Hash(pin.hash) }
+                .Hash(stiletto.codec.B256.from_slice(fetch_hash(url, number)?))
+            }
+            .Run(words) => if a.programs { run_program(words, a)? } else { stiletto.evm.refused(asked) }
+            .Variable(name) => {
+                for v in a.variables { if v.0 == name { return .Text(v.1.clone()) } }
+                stiletto.evm.refused(asked)
+            }
+            .Url(name) => if url_of(a, name) is .Some(url) { .Text(.Some(url)) } else { stiletto.evm.refused(asked) }
+        }
+    }
+}

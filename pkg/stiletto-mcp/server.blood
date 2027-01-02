@@ -18,6 +18,8 @@ priv fn catalog() -> mcp.Catalog fails { mcp.Error } {
         r#"{"type":"object","properties":{"target":{"type":"string"},"block":{"type":"string","description":"default latest"}},"required":["target"],"additionalProperties":false}"#, true)?)
     tools.push(tool("map", "Show where to read a contract first: what each function moves and calls, the kind of protocol it looks like, and the audit questions its code gives reason to ask, with places. Follows common proxies. Lists only what was seen.",
         r#"{"type":"object","properties":{"target":{"type":"string"},"as":{"type":"array","items":{"type":"string"},"description":"kinds to ask about besides those recognised: vault, lending, dex, hook, bridge, governance, wallet, staking, nft, airdrop, rwa, upgradeable"},"block":{"type":"string","description":"default latest"}},"required":["target"],"additionalProperties":false}"#, true)?)
+    tools.push(tool("source", "Read a project's sources through solc's syntax tree and list what bytecode does not show, with file, line and the way there: reentrancy, a check that siblings have, rates changed before settling, unchecked results, signatures, price feeds, rounding, storage layout and upgrades. Build with `forge build --ast` first. Findings are leads to verify.",
+        r#"{"type":"object","properties":{"target":{"type":"string","description":"a Foundry out folder or artifact, a build-info file, or solc's JSON with the syntax tree"},"contract":{"type":"string","description":"only this contract; also gives what each of its functions reads, writes and calls, and its storage layout"},"all":{"type":"boolean","description":"dependencies, tests and scripts too"},"next":{"type":"string","description":"the same for the next version, to compare storage layouts"}},"required":["target"],"additionalProperties":false}"#, false)?)
     tools.push(tool("disassemble", "Disassemble a contract's runtime code, a page at a time.",
         r#"{"type":"object","properties":{"target":{"type":"string"},"from":{"type":"integer","minimum":0,"description":"first byte offset"},"count":{"type":"integer","minimum":1,"maximum":2000,"description":"default 200"}},"required":["target"],"additionalProperties":false}"#, true)?)
     tools.push(tool("encode", "Encode a call: signature such as transfer(address,uint256) and one string per argument. Lists are [1,2], tuples (1,0xab); 1e18 and 1.5ether work.",
@@ -31,7 +33,7 @@ priv fn catalog() -> mcp.Catalog fails { mcp.Error } {
     tools.push(tool("call", "Simulate a call from any account on the chain's state, without sending it, and return the result with its call tree. A caller short of the ether it sends is given it, and fundedCaller says so.",
         r#"{"type":"object","properties":{"to":{"type":"string"},"signature":{"type":"string","description":"with outputs to decode them: balanceOf(address)(uint256)"},"args":{"type":"array","items":{"type":"string"}},"data":{"type":"string","description":"raw call data, in place of a signature"},"from":{"type":"string"},"value":{"type":"string"},"block":{"type":"string"}},"required":["to"],"additionalProperties":false}"#, true)?)
     tools.push(tool("fuzz", "Fuzz a contract with sequences of calls. Finds broken properties (functions named invariant*, echidna_*, property_*), failed assertions, callers gaining ether and reachable selfdestruct, each with a minimal sequence. When the result has `solver`, z3 helped to find inputs; its counts say nothing about safety.",
-        r#"{"type":"object","properties":{"target":{"type":"string"},"signatures":{"type":"array","items":{"type":"string"},"description":"functions to call when there is no ABI"},"runs":{"type":"integer","minimum":1,"maximum":1000000,"description":"sequences, default 10000"},"depth":{"type":"integer","minimum":1,"maximum":200},"seed":{"type":"integer","minimum":0},"funds":{"type":"string","description":"ether to deploy an artifact with"},"block":{"type":"string"}},"required":["target"],"additionalProperties":false}"#, true)?)
+        r#"{"type":"object","properties":{"target":{"type":"string"},"signatures":{"type":"array","items":{"type":"string"},"description":"functions to call when there is no ABI"},"runs":{"type":"integer","minimum":1,"maximum":1000000,"description":"sequences, default 10000"},"depth":{"type":"integer","minimum":1,"maximum":200},"seed":{"type":"integer","minimum":0},"funds":{"type":"string","description":"ether to deploy an artifact with"},"everyPath":{"type":"boolean","description":"then run every path through one call of each function; for artifacts, when the server has a solver"},"block":{"type":"string"}},"required":["target"],"additionalProperties":false}"#, true)?)
     mcp.Catalog.new(tools: tools)?
 }
 
@@ -42,6 +44,10 @@ priv struct ScanArgs { target: str, block: str = "latest" }
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct MapArgs { target: str, @std.Json(rename: "as") kinds: Vec<str> = [], block: str = "latest" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SourceArgs { target: str, contract: str = "", all: bool = false, next: str = "" }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -73,7 +79,7 @@ priv struct CallArgs {
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct FuzzArgs {
-    target: str, signatures: Vec<str> = [], runs: u64 = 10_000, depth: u64 = 16, seed: u64 = 1, funds: str = "0", block: str = "latest"
+    target: str, signatures: Vec<str> = [], runs: u64 = 10_000, depth: u64 = 16, seed: u64 = 1, funds: str = "0", block: str = "latest", @std.Json(rename: "everyPath") every_path: bool = false
 }
 
 /// About 30,000 tokens; an agent cannot use more at once.
@@ -101,6 +107,10 @@ priv fn dispatch(s: Setup, solver: Option<str>, c: mcp.Tool.Call) -> str needs {
             let a = c.decode<MapArgs>()?
             chart(s, a.target, a.kinds, a.block)?.json()
         }
+        "source" => {
+            let a = c.decode<SourceArgs>()?
+            source(a.target, named(a.contract), a.all, named(a.next), MOST_TEXT)?
+        }
         "disassemble" => {
             let a = c.decode<DisassembleArgs>()?
             disassembly(runtime_of(load(s, a.target, "latest")?)?, a.from, std.num.clamp(a.count, 1, 2000))
@@ -122,7 +132,7 @@ priv fn dispatch(s: Setup, solver: Option<str>, c: mcp.Tool.Call) -> str needs {
             let a = c.decode<TraceArgs>()?
             let t = stiletto.evm.CallTracer.new()
             let r = trace(s, a.tx, a.alone, mut t)?
-            fitting(Traced { applied: r.applied, trace: t, matches: .Some(r.matches) }, .None)?
+            fitting(Traced { applied: r.applied, trace: t, matches: .Some(r.matches), data_fee: r.data_fee }, .None)?
         }
         "call" => {
             let a = c.decode<CallArgs>()?
@@ -134,7 +144,7 @@ priv fn dispatch(s: Setup, solver: Option<str>, c: mcp.Tool.Call) -> str needs {
         }
         "fuzz" => {
             let a = c.decode<FuzzArgs>()?
-            let config = stiletto.evm.FuzzConfig { runs: std.num.clamp(a.runs, 1, 1_000_000), depth: std.num.clamp(a.depth, 1, 200), seed: a.seed }
+            let config = stiletto.evm.FuzzConfig { runs: std.num.clamp(a.runs, 1, 1_000_000), depth: std.num.clamp(a.depth, 1, 200), seed: a.seed, every: a.every_path }
             hunt(s, Hunt { target: a.target.clone(), signatures: a.signatures.clone(), block: a.block.clone(), config, funds: a.funds.clone(), solver: solver.clone() })?.json()
         }
         _ => fail no("no tool `${c.name}`")

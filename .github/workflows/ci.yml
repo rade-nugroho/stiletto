@@ -51,9 +51,14 @@ jobs:
       # The end-to-end tests stay on this machine: anvil and the nodes they fake are all local.
       - run: python3 tests/e2e/mcp.py
       - run: python3 tests/e2e/hostile.py
+      - run: python3 tests/e2e/source.py
+      - run: python3 tests/e2e/node.py
+      - run: python3 tests/e2e/keys.py
+      - run: python3 tests/e2e/forks.py
       - run: python3 tests/e2e/foundry.py
       - run: python3 tests/e2e/poc.py
       - run: python3 tests/e2e/solver.py
+      - run: python3 tests/e2e/every.py
       - run: tests/e2e/run.sh osaka
       - run: tests/e2e/run.sh prague
       - name: Fetch the official execution tests

@@ -1,0 +1,298 @@
+namespace stiletto.source
+
+// Looks at every contract asked for and puts what was found into words and places.
+
+pub struct Options {
+    /// Only this contract, with what it inherits.
+    pub contract: Option<str> = .None
+    /// Dependencies, tests and scripts as well.
+    pub all: bool = false
+}
+
+/// A function that anyone can call, as far as the code names it.
+pub struct Described {
+    pub name: str
+    pub place: str
+    pub view: bool
+    /// Everything it writes, it writes after a test of the sender.
+    pub asked: bool
+    pub locked: bool
+    pub reads: Vec<str>
+    pub writes: Vec<str>
+    /// Calls to other contracts.
+    pub calls: Vec<str>
+}
+
+pub struct Part {
+    pub name: str
+    pub place: str
+    pub bases: Vec<str>
+    pub functions: Vec<Described>
+    pub layout: Vec<Slot>
+}
+
+/// A finding with its place in words.
+pub struct Found {
+    pub kind: str
+    pub code: str
+    pub severity: stiletto.bytecode.Severity
+    pub place: str
+    pub function: str
+    pub note: str
+    pub path: Vec<str>
+}
+
+pub struct Report {
+    pub contracts: Vec<Part> = []
+    /// Worst first.
+    pub findings: Vec<Found> = []
+    /// Contracts of dependencies, tests and scripts that were left out.
+    pub left_out: u64 = 0
+    /// Not all could be followed, so something may be missing.
+    pub partial: bool = false
+    /// Findings that were left out to keep the result short.
+    pub omitted: u64 = 0
+    /// Files whose imports come from another run of the compiler.
+    pub lost: u64 = 0
+}
+
+/// Steps for all contracts together: some seconds.
+priv const FUEL: u64 = 60_000_000
+/// No contract gets so many that nothing is left for the others.
+priv const FUEL_EACH: u64 = 6_000_000
+
+priv struct Used { reads: std.BTreeSet<u32> = std.BTreeSet.new(), writes: std.BTreeSet<u32> = std.BTreeSet.new(), seen: std.BTreeSet<u32> = std.BTreeSet.new() }
+
+pub fn Model.is_foreign(m: Model, node: u32) -> bool { m.tree.units[m.tree.nodes[node.to_u64()].unit.to_u64()].foreign }
+
+/// The contracts to look at: those asked for, or all that stand for themselves.
+pub fn Model.chosen(m: Model, o: Options) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..m.contracts.len() {
+        let c = m.contracts[i]
+        let n = m.tree.nodes[c.node.to_u64()]
+        if o.contract is .Some(want) { if n.name != want { continue } } else if !c.whole || m.is_foreign(c.node) && !o.all { continue }
+        if seen.insert("${m.tree.units[n.unit.to_u64()].path}:${n.name}") { out.push(i) }
+    }
+    out
+}
+
+pub fn Model.look(m: Model, o: Options) -> Report {
+    let out = Report { lost: m.tree.lost }
+    let fuel = FUEL
+    let list: Vec<Finding> = []
+    let used = Used {}
+    let done: std.BTreeSet<u32> = std.BTreeSet.new()
+    let picked = m.chosen(o)
+    for c in m.contracts { if c.whole && m.is_foreign(c.node) && !o.all && o.contract is .None { out.left_out += 1 } }
+    for i in picked {
+        let c = m.contracts[i]
+        let given = std.num.min(fuel, FUEL_EACH)
+        let x = Ctx.new(m, c, given)
+        x.look(m)
+        fuel -= given - x.fuel
+        if x.partial { out.partial = true }
+        out.contracts.push(x.describe(m, c))
+        for f in x.findings { take(mut list, f) }
+        x.note_used(m, mut used)
+        m.look_at_storage(c, mut list)
+        for b in c.line { for f in m.own(b, .Function) { if done.insert(f) { look_at_calls(m.tree, f, mut list) } } }
+    }
+    m.look_at_unused(o, used, mut list)
+    for f in list { if o.all || o.contract is .Some(_) && !m.is_foreign(f.node) || !m.is_foreign(f.node) { out.findings.push(m.tell(f)) } }
+    out.findings.sort_by { a, b => if a.severity == b.severity { a.place.cmp(b.place) } else { b.severity.cmp(a.severity) } }
+    out
+}
+
+/// A base contract's code is looked at once for each contract that has it, and told of once.
+priv fn take(mut list: Vec<Finding>, f: Finding) {
+    if !(list.any { x => x.node == f.node && x.kind == f.kind }) { list.push(f.clone()) }
+}
+
+priv fn Model.tell(m: Model, f: Finding) -> Found {
+    let r = rule(f.kind)
+    let path: Vec<str> = []
+    for i in 0..f.trail.len() {
+        let n = f.trail[i]
+        let p = m.tree.place(n)
+        let step = if m.tree.is(n, .Function) { "${m.tree.title(n)} $p" } else { p }
+        if path.is_empty() || path[path.len() - 1] != step { path.push(step) }
+    }
+    let at = f.function
+    Found {
+        kind: f.kind.clone(), code: r.code.clone(), severity: f.severity ?? r.severity, place: m.tree.place(f.node)
+        function: if at == NONE { if m.tree.is(f.node, .Contract) { m.tree.nodes[f.node.to_u64()].name.clone() } else { "" } } else { m.tree.title(at) }
+        note: if f.more.is_empty() { r.note.clone() } else { "${r.note}: ${f.more}" }, path: if path.len() > 1 { path } else { [] }
+    }
+}
+
+pub fn Ctx.names(c: Ctx, m: Model, b: Bits) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in b.list() { let s = c.cells.name(m.tree, i); if !out.contains(s) { out.push(s) } }
+    out
+}
+
+pub fn Ctx.describe(mut c: Ctx, m: Model, of: Contract) -> Part {
+    let n = m.tree.nodes[of.node.to_u64()]
+    let out = Part { name: n.name.clone(), place: m.tree.place(of.node), bases: [], functions: [], layout: m.layout(of) }
+    for k in 1..of.line.len() { out.bases.push(m.tree.nodes[of.line[k].to_u64()].name.clone()) }
+    for e in c.entries(m) {
+        let s = c.sums[e.s]
+        let calls: Vec<str> = []
+        for o in s.outs { if !calls.contains(o.name) { calls.push(o.name.clone()) } }
+        out.functions.push(Described {
+            name: m.tree.title(e.f), place: m.tree.place(e.f), view: e.view, asked: !s.writes.is_empty() && (s.writes.all { w => w.asked })
+            locked: c.takes_lock(m, e), reads: c.names(m, s.reads), writes: c.names(m, s.wrote), calls
+        })
+    }
+    out
+}
+
+pub fn Ctx.note_used(c: Ctx, m: Model, mut u: Used) {
+    for s in c.sums {
+        for i in s.reads.list() { let _ = u.reads.insert(c.cells.all[i.to_u64()].root) }
+        for i in s.wrote.list() { let _ = u.writes.insert(c.cells.all[i.to_u64()].root) }
+    }
+    let by_slot = false
+    for b in c.line {
+        let _ = u.seen.insert(b)
+        for i in b.to_u64()..m.tree.nodes[b.to_u64()].end.to_u64() {
+            if m.tree.nodes[i].kind != .YulCall || !m.tree.is(m.tree.kid(i.to_u32(), .Args), .YulLiteral) { continue }
+            let name = m.tree.nodes[m.tree.kid(i.to_u32(), .Expression).to_u64()].name.clone()
+            if name == "sload" || name == "sstore" { by_slot = true }
+        }
+    }
+    // Storage is reached by its number, whatever the variable there is called.
+    if by_slot { for b in c.line { for v in m.own(b, .Variable) { let _ = u.reads.insert(v); let _ = u.writes.insert(v) } } }
+}
+
+/// Variables that nothing reads or writes. With one contract chosen, others that use its bases were not looked at.
+priv fn Model.look_at_unused(m: Model, o: Options, u: Used, mut list: Vec<Finding>) {
+    for c in m.contracts {
+        let whole = m.tree.nodes[c.node.to_u64()].flags & ABSTRACT == 0
+        // Variables alone are a picture of some other contract's storage.
+        if m.own(c.node, .Function).is_empty() { continue }
+        if !u.seen.contains(c.node) || o.contract is .Some(_) && !whole || !whole && c.whole { continue }
+        for v in m.own(c.node, .Variable) {
+            let n = m.tree.nodes[v.to_u64()]
+            if n.flags & (CONSTANT | IMMUTABLE) != 0 || n.name.starts_with("__") || std.text.ascii_lower_str(n.name).contains("gap") { continue }
+            let read = u.reads.contains(v)
+            let set = u.writes.contains(v) || m.tree.kid(v, .Value) != NONE
+            let kind = if !read && !set { if n.flags & PUBLIC != 0 { "never-written" } else { "unused-variable" } } else if !set { "never-written" } else if !read && n.flags & PUBLIC == 0 { "never-read" } else { continue }
+            list.push(Finding { kind, node: v, more: "`${n.name}`" })
+        }
+    }
+}
+
+/// What the order and the names of variables show.
+priv fn Model.look_at_storage(m: Model, c: Contract, mut list: Vec<Finding>) {
+    let names: Vec<(str, u32)> = []
+    let upgradeable = false
+    for b in c.line { let s = m.tree.nodes[b.to_u64()].name; if s.contains("Initializable") || s.contains("UUPS") { upgradeable = true } }
+    let after = false
+    for k in 0..c.line.len() {
+        let b = c.line[k]
+        let vars = m.own(b, .Variable)
+        vars.retain { v => !m.tree.has(v, CONSTANT | IMMUTABLE | TRANSIENT) }
+        for v in vars {
+            let n = m.tree.nodes[v.to_u64()].name.clone()
+            let gap = std.text.ascii_lower_str(n).contains("gap")
+            for x in names {
+                if x.0 == n && !gap { take(mut list, Finding { kind: "shadowed-variable", node: x.1, more: "`$n` is also at ${m.tree.place(v)}" }) }
+            }
+            names.push((n, v))
+        }
+        if vars.is_empty() { continue }
+        let gap = vars.any { v => std.text.ascii_lower_str(m.tree.nodes[v.to_u64()].name).contains("gap") }
+        if upgradeable && after && !gap && m.tree.nodes[b.to_u64()].name != "Initializable" { take(mut list, Finding { kind: "missing-gap", node: b, more: "`${m.tree.nodes[b.to_u64()].name}`" }) }
+        after = true
+    }
+}
+
+/// The findings of comparing each contract with the one of the same name in the next version.
+pub fn compare_versions(old: Model, new: Model, o: Options) -> Vec<Found> {
+    let out: Vec<Found> = []
+    for i in old.chosen(o) {
+        let a = old.contracts[i]
+        let name = old.tree.nodes[a.node.to_u64()].name.clone()
+        let same = new.contracts.find_index { c => new.tree.nodes[c.node.to_u64()].name == name && new.tree.nodes[c.node.to_u64()].sub == "contract" }
+        let .Some(k) = same else { continue }
+        for x in compare(old.layout(a), new.layout(new.contracts[k])) {
+            let kind = if x.kind == "moved" || x.kind == "replaced" { "layout-moved" } else if x.kind == "retyped" { "layout-retyped" } else { "layout-changed" }
+            let note = match x.kind {
+                "renamed" => "the next version has this place under another name"
+                "extended" => "the structs in this mapping get more fields at their end, which is safe there"
+                _ => rule(kind).note.clone()
+            }
+            out.push(Found { kind: kind.clone(), code: "PX-03", severity: x.severity, place: "$name", function: "${x.contract}.${x.name}", note: "$note: was ${x.was}, is ${x.now}", path: [] })
+        }
+    }
+    out
+}
+
+pub fn Report.write(r: Report, functions: bool, mut w: std.json.Writer) {
+    w.begin_object()
+    if r.partial { w.field_bool("partial", true) }
+    if r.lost > 0 { w.field_u64("unresolvedImports", r.lost) }
+    if r.omitted > 0 { w.field_u64("omittedFindings", r.omitted) }
+    if r.left_out > 0 { w.field_u64("leftOut", r.left_out) }
+    w.key("contracts")
+    w.begin_array()
+    for c in r.contracts {
+        w.begin_object()
+        w.field_str("name", c.name)
+        w.field_str("at", c.place)
+        if functions { c.write_parts(mut w) }
+        w.end_object()
+    }
+    w.end_array()
+    w.key("findings")
+    w.begin_array()
+    for f in r.findings {
+        w.begin_object()
+        w.field_str("kind", f.kind)
+        w.field_str("severity", f.severity.name())
+        if !f.code.is_empty() { w.field_str("question", f.code) }
+        w.field_str("at", f.place)
+        if !f.function.is_empty() { w.field_str("in", f.function) }
+        w.field_str("note", f.note)
+        if !f.path.is_empty() { w.field_array("path") { mut w => for p in f.path { w.str(p) } } }
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn Part.write_parts(c: Part, mut w: std.json.Writer) {
+    w.field_array("bases") { mut w => for b in c.bases { w.str(b) } }
+    w.key("functions")
+    w.begin_array()
+    for f in c.functions {
+        w.begin_object()
+        w.field_str("name", f.name)
+        w.field_str("at", f.place)
+        if f.view { w.field_bool("view", true) } else {
+            w.field_bool("senderTested", f.asked)
+            w.field_bool("locked", f.locked)
+        }
+        if !f.reads.is_empty() { w.field_array("reads") { mut w => for x in f.reads { w.str(x) } } }
+        if !f.writes.is_empty() { w.field_array("writes") { mut w => for x in f.writes { w.str(x) } } }
+        if !f.calls.is_empty() { w.field_array("calls") { mut w => for x in f.calls { w.str(x) } } }
+        w.end_object()
+    }
+    w.end_array()
+    w.key("layout")
+    w.begin_array()
+    for s in c.layout {
+        w.begin_object()
+        w.field_u64("slot", s.slot)
+        w.field_u64("offset", s.offset)
+        w.field_u64("bytes", s.bytes)
+        w.field_str("name", s.name)
+        w.field_str("contract", s.contract)
+        w.field_str("type", s.ty)
+        w.end_object()
+    }
+    w.end_array()
+}

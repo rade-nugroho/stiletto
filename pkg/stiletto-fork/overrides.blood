@@ -1,0 +1,124 @@
+namespace stiletto.fork
+
+// Changes to the state and the block for one call, in the form `eth_call` takes them.
+
+priv struct Override {
+    address: stiletto.codec.Address
+    balance: Option<uint.U256>
+    nonce: Option<u64>
+    code: Option<Vec<u8>>
+    /// Replace the whole storage and not only these slots.
+    whole: bool
+    slots: Vec<(uint.U256, uint.U256)>
+}
+
+/// What a call is to find changed. Empty for none.
+pub struct Overrides { priv accounts: Vec<Override> = [], priv block: Vec<(str, uint.U256)> = [] }
+
+pub fn Overrides.none() -> Overrides { Overrides {} }
+
+pub fn Overrides.is_empty(o: Overrides) -> bool { o.accounts.is_empty() && o.block.is_empty() }
+
+priv const MOST_OVERRIDES: u64 = 10_000
+
+priv fn bad_field(what: str) -> stiletto.codec.BadJson { stiletto.codec.BadJson { what: what.clone() } }
+
+/// A key of an object, which JSON could also write with escapes.
+priv fn key_of_field(raw: [u8]) -> str { std.text.from_utf8_lossy(raw) }
+
+priv fn read_slots(c: std.json.Cursor, what: str) -> Vec<(uint.U256, uint.U256)> fails { stiletto.codec.BadJson } {
+    let out: Vec<(uint.U256, uint.U256)> = []
+    let f = c
+    while (f.next_field() catch { _ => fail bad_field(what) }) is .Some(x) {
+        if out.len() >= MOST_OVERRIDES { fail bad_field(what) }
+        let slot = stiletto.codec.parse_word(key_of_field(x.key_raw)) catch { _ => fail bad_field("$what slot") }
+        out.push((slot, stiletto.codec.read_u256(x.value, what)?))
+    }
+    out
+}
+
+/// Reads `{address: {balance, nonce, code, state, stateDiff}}`. An unknown field is refused: leaving it out would answer
+/// another question than the one asked.
+pub fn read_overrides(c: std.json.Cursor) -> Overrides fails { stiletto.codec.BadJson } {
+    let out = Overrides {}
+    let f = c
+    while (f.next_field() catch { _ => fail bad_field("state overrides") }) is .Some(account) {
+        if out.accounts.len() >= MOST_OVERRIDES { fail bad_field("state overrides") }
+        let o = Override {
+            address: stiletto.codec.address_from_hex(key_of_field(account.key_raw)) catch { _ => fail bad_field("state override address") }
+            balance: .None, nonce: .None, code: .None, whole: false, slots: []
+        }
+        let g = account.value
+        let diff = false
+        while (g.next_field() catch { _ => fail bad_field("state override") }) is .Some(x) {
+            if (x.value.kind() ?? .Null) is .Null { continue }
+            match key_of_field(x.key_raw) {
+                "balance" => o.balance = .Some(stiletto.codec.read_u256(x.value, "balance")?)
+                "nonce" => o.nonce = .Some(stiletto.codec.read_u64(x.value, "nonce")?)
+                "code" => o.code = .Some(stiletto.codec.read_data(x.value, "code")?)
+                "state" => {
+                    o.whole = true
+                    o.slots = read_slots(x.value, "state")?
+                }
+                "stateDiff" => {
+                    diff = true
+                    o.slots = read_slots(x.value, "stateDiff")?
+                }
+                other => fail bad_field("state override: no field `$other`")
+            }
+        }
+        if o.whole && diff { fail bad_field("state override: both state and stateDiff") }
+        out.accounts.push(o)
+    }
+    out
+}
+
+/// Adds `{number, time, gasLimit, feeRecipient, prevRandao, baseFee, blobBaseFee, chainId}`, under the names that the
+/// various clients use.
+pub fn Overrides.read_block(mut o: Overrides, c: std.json.Cursor) fails { stiletto.codec.BadJson } {
+    let f = c
+    while (f.next_field() catch { _ => fail bad_field("block overrides") }) is .Some(x) {
+        if (x.value.kind() ?? .Null) is .Null { continue }
+        let name = key_of_field(x.key_raw)
+        let plain = match name {
+            "number" | "gasLimit" | "blobBaseFee" | "chainId" => name.clone()
+            "time" | "timestamp" => "time"
+            "feeRecipient" | "coinbase" | "miner" => "feeRecipient"
+            "prevRandao" | "random" | "mixHash" => "prevRandao"
+            "baseFee" | "baseFeePerGas" => "baseFee"
+            _ => fail bad_field("block overrides: no field `$name`")
+        }
+        let value = if plain == "feeRecipient" { stiletto.codec.read_address(x.value, name)?.to_word() } else { stiletto.codec.read_u256(x.value, name)? }
+        o.block.push((plain, value))
+    }
+}
+
+/// The block with the changes.
+pub fn Overrides.env(o: Overrides, env: stiletto.evm.BlockEnv) -> stiletto.evm.BlockEnv {
+    let e = env
+    for b in o.block {
+        match b.0 {
+            "number" => e.number = b.1.to_u64_saturating()
+            "time" => e.timestamp = b.1.to_u64_saturating()
+            "gasLimit" => e.gas_limit = b.1.to_u64_saturating()
+            "chainId" => e.chain_id = b.1.to_u64_saturating()
+            "blobBaseFee" => e.blob_base_fee = b.1
+            "baseFee" => e.base_fee = b.1
+            "feeRecipient" => e.beneficiary = stiletto.codec.Address.from_word(b.1)
+            _ => e.prev_randao = stiletto.codec.B256.from_word(b.1)
+        }
+    }
+    e
+}
+
+/// Changes the accounts. The caller takes a snapshot first when this is for one call.
+pub fn Overrides.apply(o: Overrides, mut m: stiletto.evm.Machine) needs { stiletto.evm.StateAccess } fails { stiletto.evm.StateError } {
+    for a in o.accounts {
+        if a.whole { m.world.clear_storage(a.address)? }
+        if a.balance is .Some(x) { m.world.set_balance(a.address, x)? }
+        if a.nonce is .Some(x) { m.world.set_nonce(a.address, x)? }
+        if a.code is .Some(x) { m.world.set_code(a.address, x)? }
+        for s in a.slots { m.world.set_storage(a.address, s.0, s.1)? }
+    }
+    let _ = m.world.finish_tx()
+}

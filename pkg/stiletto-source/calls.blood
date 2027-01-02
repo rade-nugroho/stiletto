@@ -1,0 +1,248 @@
+namespace stiletto.source
+
+// What a call in the source comes to: a function of the same contract, another contract, or something built in.
+
+/// The expression that is called, with the ether and gas put to it, in either of the two ways of writing that.
+@derive(Copy)
+priv struct Callee { at: u32, value: u32 = 0 }
+
+priv fn callee(t: Tree, n: u32) -> Callee {
+    let out = Callee { at: t.kid(n, .Expression) }
+    while out.at != NONE {
+        let x = t.nodes[out.at.to_u64()]
+        if x.kind == .CallOptions {
+            let names = x.name.split(",")
+            let options = t.kids(out.at, .Options)
+            for i in 0..std.num.min(names.len(), options.len()) { if names[i] == "value" { out.value = options[i] } }
+            out.at = t.kid(out.at, .Expression)
+            continue
+        }
+        // `.call.value(x)(...)`, before 0.7.
+        let inner = t.kid(out.at, .Expression)
+        if x.kind == .Call && x.ty == "function" && t.is(inner, .Member) && (t.nodes[inner.to_u64()].name == "value" || t.nodes[inner.to_u64()].name == "gas") {
+            if t.nodes[inner.to_u64()].name == "value" { out.value = t.kid(out.at, .Args) }
+            out.at = t.kid(inner, .Expression)
+            continue
+        }
+        break
+    }
+    out
+}
+
+/// What kind of function is called: `internal`, `external`, `barecall`, `require` and so on, as solc names its type.
+pub fn called(t: Tree, n: u32) -> (str, u32) {
+    let e = callee(t, n).at
+    if e == NONE { return ("", NONE) }
+    let s = t.nodes[e.to_u64()].sub.clone()
+    (s[0..s.find("_") ?? s.len()].clone(), e)
+}
+
+pub fn Ctx.call(mut c: Ctx, m: Model, mut l: Lowered, n: u32) -> Val {
+    let x = m.tree.nodes[n.to_u64()]
+    let args = m.tree.kids(n, .Args)
+    if x.sub == "typeConversion" { return c.convert(m, mut l, n) }
+    l.last.clear()
+    if x.sub == "structConstructorCall" { return c.all_of(m, mut l, args) }
+    let (head, e) = called(m.tree, n)
+    let value = callee(m.tree, n).value
+    let sent = if value == NONE { Val { o: Origin { flags: FIXED | ZERO } } } else { c.expr(m, mut l, value) }
+    if e == NONE { return Val {} }
+    let f = m.tree.nodes[e.to_u64()]
+    let base = m.tree.kid(e, .Expression)
+    match head {
+        "internal" | "delegatecall" => if m.tree.is(f.to, .Function) { c.inner(m, mut l, n, e, args) } else { c.all_of(m, mut l, args) }
+        "external" | "barecall" | "baredelegatecall" | "barecallcode" | "barestaticcall" | "send" | "transfer" => {
+            let target = c.expr(m, mut l, base)
+            let given: Vec<Val> = []
+            for a in args { given.push(c.expr(m, mut l, a)) }
+            let view = f.sub.ends_with("_view") || f.sub.ends_with("_pure") || head == "barestaticcall"
+            let about = Origin {}
+            if view { for g in given {
+                if g.o.is(SENDER) { about.flags |= KEYED }
+                about.keyed |= g.o.same
+            } }
+            l.act(Act { deed: .Outside, node: n, value: target.o, args: given.clone(), how: if view { "view" } else { head.clone() }, name: f.name.clone(), ether: if head == "send" || head == "transfer" { Origin {} } else { sent.o } })
+            if f.name == "isValidSignature" && !given.is_empty() { l.act(Act { deed: .Signed, node: n, value: given[0].o, name: f.name.clone() }) }
+            if f.name.contains("erify") { l.act(Act { deed: .Known, node: n, mine: true }) }
+            // A question to another contract that only answers by reverting.
+            if view && x.ty == "tuple()" && (about.flags != 0 || about.keyed != 0) { l.act(Act { deed: .Known, node: n, asked: about.is(KEYED), about: about.keyed }) }
+            let o = Origin { flags: OUTSIDE | about.flags, keyed: about.keyed }
+            o.flags |= told(f.name)
+            Val { o, bits: bits_of(x.ty) }
+        }
+        "require" | "assert" => {
+            let ok = l.block()
+            let bad = l.block()
+            if args.is_empty() { return Val {} }
+            c.condition(m, mut l, args[0], ok, bad)
+            l.now = ok
+            Val {}
+        }
+        "revert" | "selfdestruct" => {
+            let _ = c.all_of(m, mut l, args)
+            l.stop()
+            Val {}
+        }
+        "keccak256" | "sha256" | "ripemd160" | "sha3" => {
+            let v = c.all_of(m, mut l, args)
+            if v.o.is(PACKED) { c.note("packed-hash", n, l.f) }
+            v.o.flags = (v.o.flags | HASHED) & ~PACKED
+            v
+        }
+        "abiencodepacked" => {
+            let v = c.all_of(m, mut l, args)
+            let loose: u64 = 0
+            for a in args {
+                if of_any_length(m.tree, a) { loose += 1 }
+                // EIP-191 puts the length before the text.
+                if m.tree.nodes[a.to_u64()].name.contains("Signed Message:") { loose = 0; break }
+            }
+            if loose > 1 { v.o.flags |= PACKED }
+            v
+        }
+        "ecrecover" => {
+            let given: Vec<Val> = []
+            for a in args { given.push(c.expr(m, mut l, a)) }
+            l.act(Act { deed: .Signed, node: n, value: if given.is_empty() { Origin {} } else { given[0].o }, name: "ecrecover" })
+            Val { o: Origin { flags: SIGNER | OUTSIDE }, bits: 160 }
+        }
+        "blockhash" | "blobhash" => Val { o: Origin { flags: CHANCE } }
+        "arraypush" | "arraypop" => {
+            let v = c.all_of(m, mut l, args)
+            let p = c.place(m, mut l, base)
+            if p.cell != NONE { l.act(Act { deed: .Write, node: n, cell: p.cell, value: v.o, key: p.key, inside: p.inside, push: head == "arraypush" }) }
+            Val { o: Origin { flags: STORED }, cell: p.cell, inside: true }
+        }
+        "event" => {
+            l.act(Act { deed: .Emit, node: n })
+            c.all_of(m, mut l, args)
+        }
+        "wrap" | "unwrap" => if args.len() == 1 { c.expr(m, mut l, args[0]) } else { Val {} }
+        "addmod" | "mulmod" | "objectcreation" => c.all_of(m, mut l, args)
+        // Nobody else's code runs in a contract made here before its constructor, which is known; and its address is new.
+        "creation" => {
+            let _ = c.all_of(m, mut l, args)
+            Val { o: Origin { flags: OUTSIDE | COUNTER }, bits: 160 }
+        }
+        _ => c.all_of(m, mut l, args)
+    }
+}
+
+/// A string, bytes or a list whose length can vary, and that is not written out in the source.
+priv fn of_any_length(t: Tree, n: u32) -> bool {
+    let x = t.nodes[n.to_u64()]
+    if t.has(x.to, CONSTANT) || t.has(x.to, IMMUTABLE) { return false }
+    x.ty.starts_with("string") || x.ty.starts_with("bytes ") || x.ty.contains("[] ")
+}
+
+pub fn Ctx.all_of(mut c: Ctx, m: Model, mut l: Lowered, args: Vec<u32>) -> Val {
+    let out: Option<Val> = .None
+    for a in args {
+        let v = c.expr(m, mut l, a).made()
+        out = .Some(if out is .Some(o) { o.join(v) } else { v })
+    }
+    out ?? Val {}
+}
+
+/// `uint128(x)`, `address(x)`, `IERC20(x)`.
+pub fn Ctx.convert(mut c: Ctx, m: Model, mut l: Lowered, n: u32) -> Val {
+    let x = m.tree.nodes[n.to_u64()]
+    let arg = m.tree.kid(n, .Args)
+    let v = c.expr(m, mut l, arg)
+    let out = Val { o: v.o, vars: v.vars, bits: v.bits, by: v.by }
+    let room = bits_of(x.ty)
+    let of_number = arg != NONE && (whole_bits(m.tree.nodes[arg.to_u64()].ty) is .Some(_))
+    if of_number && (whole_bits(x.ty) is .Some(_)) && v.bits > room && !v.o.is(HASHED) && !l.is_split(m, arg) && !m.tree.nodes[x.up.to_u64()].ty.starts_with("address") {
+        l.loose(n, "narrowing-cast", v, v)
+    }
+    // The zero of an address is written `address(0)`.
+    if !of_number || room < v.bits { out.o.flags &= if v.o.is(ZERO) { std.u32.MAX } else { ~ZERO } }
+    out.bits = std.num.min(v.bits, room)
+    out
+}
+
+/// Whether the other bits of a value are used as well, or it is mixed with itself: then it is taken apart on purpose.
+pub fn Lowered.is_split(l: Lowered, m: Model, e: u32) -> bool {
+    for i in l.f.to_u64()..m.tree.nodes[l.f.to_u64()].end.to_u64() {
+        let x = m.tree.nodes[i]
+        if x.kind == .Binary && (x.name == ">>" || x.name == "&" || x.name == "^") && (same_text(m.tree, m.tree.kid(i.to_u32(), .Left), e) || same_text(m.tree, m.tree.kid(i.to_u32(), .Right), e)) { return true }
+    }
+    false
+}
+
+/// Which way a function rounds, as far as its name tells.
+priv fn rounds(name: str) -> (bool, bool) {
+    let up = name.ends_with("Up") || name.contains("Ceil") || name.contains("ceil") || name.contains("RoundingUp") || name == "Expand"
+    let down = name.ends_with("Down") || name.contains("Floor") || name.contains("floor") || name == "Trunc" || name == "mulDiv" || name == "fullMulDiv" || name == "mulWad" || name == "divWad"
+    (up, down && !up)
+}
+
+pub fn Ctx.inner(mut c: Ctx, m: Model, mut l: Lowered, n: u32, e: u32, args: Vec<u32>) -> Val {
+    let f = m.tree.nodes[e.to_u64()]
+    let base = m.tree.kid(e, .Expression)
+    let g = f.to
+    if f.kind == .Name { g = c.really(m, g) } else if base != NONE {
+        let b = m.tree.nodes[base.to_u64()]
+        if b.ty.starts_with("type(contract super") { g = c.next_up(m, g, m.tree.above(n, .Contract)) }
+    }
+    let order: Vec<u32> = []
+    if f.flags & BOUND != 0 { order.push(base) }
+    let names = m.tree.nodes[n.to_u64()].name.clone()
+    let params = m.tree.params(g)
+    if names.is_empty() { for a in args { order.push(a) } } else {
+        let list = names.split(",")
+        for p in params { for i in 0..std.num.min(list.len(), args.len()) { if list[i] == m.tree.nodes[p.to_u64()].name { order.push(args[i]) } } }
+    }
+    let given: Vec<Val> = []
+    let way = (false, false)
+    for i in 0..order.len() {
+        let pointer = i < params.len() && m.tree.has(params[i], STORAGE)
+        given.push(if pointer { c.place(m, mut l, order[i]) } else { c.expr(m, mut l, order[i]) })
+        let a = m.tree.nodes[order[i].to_u64()]
+        if a.kind == .Member && a.ty.starts_with("enum") && a.ty.contains("Rounding") { way = rounds(a.name) }
+    }
+    if !way.0 && !way.1 { way = rounds(m.tree.nodes[g.to_u64()].name) }
+    let s = c.summary(m, g)
+    l.last.clear()
+    let name = m.tree.nodes[g.to_u64()].name.clone()
+    if s == NONE {
+        l.up = l.up || way.0
+        l.down = l.down || way.1
+        for r in m.tree.results(g) { l.last.push(Val {}) }
+        return Val {}
+    }
+    let sum = c.sums[s.to_u64()]
+    if way.0 || way.1 { l.up = l.up || way.0; l.down = l.down || way.1 } else { l.up = l.up || sum.up; l.down = l.down || sum.down }
+    if sum.signer_tested { l.signer_tested = true }
+    let results: Vec<Val> = sum.results.clone()
+    let reads: Vec<u32> = sum.reads.list()
+    let bool_result = m.tree.nodes[n.to_u64()].ty == "bool"
+    l.act(Act { deed: .Inner, node: n, callee: s, args: given.clone() })
+    // `require(_open())`: what the answer was read from counts as tested.
+    if name.contains("erify") { l.act(Act { deed: .Known, node: n, mine: true }) }
+    if bool_result { for r in reads { let at = c.at_caller(m, g, given, r); l.log.push(at) } }
+    for r in results {
+        let v = Val { o: r.o.given(given.view_of()), bits: r.bits }
+        v.o.flags = (v.o.flags | told(name)) & ~(DIVIDED | PACKED)
+        if r.cell != NONE { v.cell = c.at_caller(m, g, given, r.cell); v.inside = r.inside }
+        if v.o.is(LENGTH) && v.cell == NONE { v.o.flags &= ~LENGTH }
+        l.last.push(v)
+    }
+    // The least of several has no more bits than the smallest.
+    if name == "min" && given.len() == 2 && l.last.len() == 1 { l.last[0].bits = std.num.min(given[0].bits, given[1].bits) }
+    for g in given { if l.last.len() == 1 { l.last[0].vars |= g.vars } }
+    if l.last.is_empty() { Val {} } else { l.last[0] }
+}
+
+/// The caller's name for a cell of the function it calls: parameters that point into storage become what they point at.
+pub fn Ctx.at_caller(mut c: Ctx, m: Model, g: u32, args: Vec<Val>, cell: u32) -> u32 {
+    let x = c.cells.all[cell.to_u64()]
+    if !m.tree.is(x.root, .Variable) || m.tree.has(x.root, STATE) { return cell }
+    let params = m.tree.params(g)
+    for i in 0..std.num.min(params.len(), args.len()) {
+        if params[i] != x.root || args[i].cell == NONE { continue }
+        let to = c.cells.all[args[i].cell.to_u64()]
+        return c.cells.number(Cell { root: to.root, field: if to.field == NONE { x.field } else { to.field } })
+    }
+    cell
+}

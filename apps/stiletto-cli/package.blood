@@ -10,6 +10,7 @@ Package {
         Dep { name: "stiletto-crypto" }
         Dep { name: "stiletto-evm" }
         Dep { name: "stiletto-bytecode" }
+        Dep { name: "stiletto-source" }
         Dep { name: "stiletto-fork", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "stiletto-mcp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "uint", source: .Blood }

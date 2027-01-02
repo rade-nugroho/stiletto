@@ -50,6 +50,7 @@ priv layer Guess(move r: Shared<Mutex<Rehearsal>>, move cache: Shared<Mutex<Cach
         if found is .Some(b) { uint.U256.from_be_slice(b) ?? uint.U256.ZERO } else { uint.U256.ZERO }
     }
     fn block_hash(_number: u64) -> stiletto.codec.B256 { stiletto.codec.B256.ZERO }
+    fn beyond(asked: stiletto.evm.Beyond) -> stiletto.evm.Told { stiletto.evm.refused(asked) }
 }
 
 /// Seeds tables that hold only what one rehearsal read.
@@ -64,14 +65,15 @@ priv fn rehearse(plan: Plan) needs { stiletto.evm.StateAccess } fails { stiletto
         .Call { env, call } => { let _ = m.send(env, call, mut blind)? }
         .Replay { located, alone } => {
             let b = located.block
-            m.begin_block(b.env, b.parent, b.beacon_root)?
+            b.furnish(mut m)?
+            m.begin_block(b.inside(), b.parent, b.beacon_root)?
             for i in (if alone { located.index } else { 0 })..located.index + 1 {
                 let t = b.transactions[i]
                 for a in t.tx.access_list { for k in a.keys { let _ = m.world.storage(a.address, k)? } }
                 if alone { m.world.set_nonce(t.from, t.tx.nonce)? }
-                if !t.foreign && m.apply(b.env, t.tx, t.from, mut blind)? is .Ok(_) { continue }
+                if run_one(mut m, b, i, mut blind)? is .Ok(_) { continue }
                 let gas_price = stiletto.evm.effective_gas_price(t.tx, b.env.base_fee)
-                let _ = m.send(b.env, stiletto.evm.Call { from: t.from, to: t.tx.to, value: t.tx.value, data: t.tx.data.clone(), gas: t.tx.gas_limit, gas_price }, mut blind)?
+                let _ = m.send(b.inside(), stiletto.evm.Call { from: t.from, to: t.tx.to, value: t.tx.value, data: t.tx.data.clone(), gas: t.tx.gas_limit, gas_price }, mut blind)?
             }
         }
     }

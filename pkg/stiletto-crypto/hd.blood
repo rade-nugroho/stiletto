@@ -1,0 +1,48 @@
+namespace stiletto.crypto
+
+// Keys from a phrase, as wallets and development nodes make them (BIP-39, BIP-32, BIP-44).
+
+/// One key of a chain of them: the secret, and the code its children are made with.
+priv struct Branch { key: uint.U256, chain: [u8; 32] }
+
+priv fn branch_of(b: [u8; 64]) -> Branch {
+    let chain = [0u8; 32]
+    for i in 0..32 { chain[i] = b[32 + i] }
+    Branch { key: uint.U256.from_be_slice(b[0..32]) ?? uint.U256.ZERO, chain }
+}
+
+priv const HARD: u32 = 0x80000000
+
+/// Child `i` of a key; from `HARD` on it cannot be told from the public key.
+priv fn child(p: Branch, i: u32) -> Branch fails { KeyError } {
+    let data: Vec<u8> = []
+    if i >= HARD {
+        data.push(0)
+        data.push_bytes(p.key.to_be_bytes())
+    } else { data.push_bytes(public_key(p.key)?.compress()) }
+    data.push_u32_be(i)
+    let b = std.crypto.hmac_sha512(p.chain, data)
+    std.crypto.Wipe.wipe_in_place(mut data)
+    let next = branch_of(b)
+    // The chance of either is below 2^-127.
+    if next.key.ge(secp_order()) { fail .InvalidSecret }
+    let a: Hidden<SecpN> = hide(next.key)
+    let c: Hidden<SecpN> = hide(p.key)
+    let sum = Field.add(a, c)
+    next.key = reveal(sum)
+    if next.key.is_zero() { fail .InvalidSecret }
+    next
+}
+
+/// The secrets of accounts `0` to `count` at `m/44'/60'/0'/0/i`. The words are not checked against the word list.
+pub fn phrase_keys(phrase: [u8], password: [u8], count: u32) -> Vec<uint.U256> fails { KeyError } {
+    let salt: Vec<u8> = b"mnemonic".to_vec()
+    salt.push_bytes(password)
+    let seed = std.crypto.pbkdf2_hmac_sha512(phrase, salt, 2048, 64) catch { _ => fail .InvalidSecret }
+    let at = branch_of(std.crypto.hmac_sha512(b"Bitcoin seed", seed))
+    std.crypto.Wipe.wipe_in_place(mut seed)
+    for i in [44 | HARD, 60 | HARD, HARD, 0] { at = child(at, i)? }
+    let out: Vec<uint.U256> = []
+    for i in 0..count { out.push(child(at, i)?.key) }
+    out
+}

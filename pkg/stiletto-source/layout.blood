@@ -1,0 +1,166 @@
+namespace stiletto.source
+
+// Where solc puts a contract's variables, and what an upgrade would do to them.
+
+/// A variable in storage.
+pub struct Slot {
+    pub node: u32
+    pub name: str
+    /// The contract that declares it.
+    pub contract: str
+    /// The type with its structs written out, so that a change inside one shows.
+    pub ty: str
+    pub slot: u64
+    pub offset: u64
+    pub bytes: u64
+}
+
+/// A type's room: bytes when it can share a slot, else whole slots.
+@derive(Copy)
+priv struct Room { bytes: u64 = 32, slots: u64 = 1 }
+
+/// Structs hold structs: a file could make that grow without end.
+priv struct Sizer { left: u64 = 100_000, path: Vec<u32> = [] }
+
+/// Large enough for anything, and small enough to add.
+priv const MANY: u64 = 1 << 60
+
+priv fn times(a: u64, b: u64) -> u64 { if b != 0 && a > MANY / b { MANY } else { a * b } }
+
+priv fn elementary(ty: str) -> Room {
+    if whole_bits(ty) is .Some(b) { return Room { bytes: (b.0 + 7) / 8 } }
+    if ty.starts_with("address") { return Room { bytes: 20 } }
+    if ty == "bool" || ty == "byte" { return Room { bytes: 1 } }
+    if ty.starts_with("bytes") && ty.len() > 5 {
+        let n = std.num.parse_u64(ty[5..]) ?? 32
+        return Room { bytes: std.num.clamp(n, 1, 32) }
+    }
+    Room {}
+}
+
+/// The room a type takes, and its name in full.
+priv fn room_of(t: Tree, n: u32, mut z: Sizer) -> (Room, str) {
+    if n == NONE || z.left == 0 || z.path.len() > 40 { return (Room {}, "?") }
+    z.left -= 1
+    let x = t.nodes[n.to_u64()]
+    match x.kind {
+        .ElementaryType => (elementary(if x.ty.is_empty() { x.name } else { x.ty }), if x.ty.is_empty() { x.name.clone() } else { x.ty.clone() })
+        .MappingType => {
+            let key = room_of(t, t.kid(n, .Key), mut z).1
+            let value = room_of(t, t.kid(n, .Element), mut z).1
+            (Room {}, "mapping($key => $value)")
+        }
+        .ArrayType => {
+            let of = room_of(t, t.kid(n, .Element), mut z)
+            // `uint256[47]`, with the length worked out.
+            let open = x.ty.rfind("[") ?? 0
+            let close = x.ty.rfind("]") ?? 0
+            let count = if close > open + 1 { std.num.parse_u64(x.ty[open + 1..close]) ?? MANY } else { 0 }
+            if t.kid(n, .Length) == NONE { return (Room {}, "${of.1}[]") }
+            let slots = if of.0.slots == 1 && of.0.bytes <= 16 { let each = 32 / of.0.bytes; (std.num.min(count, MANY) + each - 1) / each } else { times(count, of.0.slots) }
+            (Room { bytes: 32, slots: std.num.max(slots, 1) }, "${of.1}[$count]")
+        }
+        .FunctionType => (Room { bytes: if x.flags & EXTERNAL != 0 { 24 } else { 8 } }, "function")
+        .UserTypeName => {
+            if x.to == NONE { return (if x.ty.starts_with("contract") { Room { bytes: 20 } } else if x.ty.starts_with("enum") { Room { bytes: 1 } } else { Room {} }, x.ty.clone()) }
+            let to = t.nodes[x.to.to_u64()]
+            match to.kind {
+                .Contract => (Room { bytes: 20 }, "address")
+                .Enum => (Room { bytes: 1 }, "enum ${to.name}")
+                .UserType => room_of(t, t.kid(x.to, .TypeName), mut z)
+                .Struct => {
+                    if z.path.contains(x.to) { return (Room {}, "struct ${to.name}") }
+                    z.path.push(x.to)
+                    let parts: Vec<str> = []
+                    let at = Cursor {}
+                    for f in t.kids(x.to, .Members) {
+                        let r = room_of(t, t.kid(f, .TypeName), mut z)
+                        let _ = at.put(r.0)
+                        parts.push("${r.1} ${t.nodes[f.to_u64()].name}")
+                        if parts.len() > 2000 { break }
+                    }
+                    let _ = z.path.try_pop()
+                    (Room { bytes: 32, slots: std.num.max(at.end(), 1) }, "struct ${to.name} {${std.text.join(parts, "; ")}}")
+                }
+                _ => (Room {}, x.ty.clone())
+            }
+        }
+        _ => (Room {}, x.ty.clone())
+    }
+}
+
+@derive(Copy)
+priv struct Cursor { slot: u64 = 0, used: u64 = 0 }
+
+/// The next place for something of this size.
+priv fn Cursor.put(mut c: Cursor, r: Room) -> (u64, u64) {
+    let whole = r.slots > 1 || r.bytes == 32
+    if c.used > 0 && (whole || c.used + r.bytes > 32) { c.slot += 1; c.used = 0 }
+    let at = (c.slot, c.used)
+    if whole { c.slot = std.num.min(c.slot + r.slots, MANY) } else { c.used += r.bytes }
+    at
+}
+
+priv fn Cursor.end(c: Cursor) -> u64 { if c.used > 0 { c.slot + 1 } else { c.slot } }
+
+/// The variables of a contract and all it inherits, in storage order.
+pub fn Model.layout(m: Model, c: Contract) -> Vec<Slot> {
+    let out: Vec<Slot> = []
+    let at = Cursor {}
+    let z = Sizer {}
+    // `contract C layout at 100`.
+    for k in m.tree.nodes[c.node.to_u64()].kids {
+        if k.role != .Layout { continue }
+        for i in k.at.to_u64()..m.tree.nodes[k.at.to_u64()].end.to_u64() { if m.tree.nodes[i].kind == .Literal { at.slot = std.num.min(std.num.parse_u64(m.tree.nodes[i].name) ?? 0, MANY) } }
+    }
+    for b in 0..c.line.len() {
+        let base = c.line[c.line.len() - 1 - b]
+        for v in m.own(base, .Variable) {
+            if m.tree.has(v, CONSTANT | IMMUTABLE | TRANSIENT) { continue }
+            let r = room_of(m.tree, m.tree.kid(v, .TypeName), mut z)
+            let p = at.put(r.0)
+            out.push(Slot { node: v, name: m.tree.nodes[v.to_u64()].name.clone(), contract: m.tree.nodes[base.to_u64()].name.clone(), ty: r.1, slot: p.0, offset: p.1, bytes: times(r.0.slots, 32) - 32 + r.0.bytes })
+        }
+    }
+    out
+}
+
+pub fn Slot.is_gap(s: Slot) -> bool { std.text.ascii_lower_str(s.name).contains("gap") && s.ty.ends_with("]") }
+
+/// What became of a variable in the next version.
+pub struct Change { pub kind: str, pub severity: stiletto.bytecode.Severity, pub contract: str, pub name: str, pub was: str, pub now: str }
+
+priv fn place_of(s: Slot) -> str { if s.offset == 0 { "slot ${s.slot}" } else { "slot ${s.slot} + ${s.offset}" } }
+
+/// Compares two versions of a contract: storage written by the old one is read by the new.
+pub fn compare(old: Vec<Slot>, new: Vec<Slot>) -> Vec<Change> {
+    let out: Vec<Change> = []
+    for o in old {
+        if o.is_gap() { continue }
+        let same = new.find_index { n => n.name == o.name && n.contract == o.contract }
+        if same is .None && (new.count { n => n.name == o.name }) == 1 { same = new.find_index { n => n.name == o.name } }
+        let was = "${o.ty} at ${place_of(o)}"
+        if same is .Some(i) {
+            let n = new[i]
+            let now = "${n.ty} at ${place_of(n)}"
+            if n.slot != o.slot || n.offset != o.offset { out.push(Change { kind: "moved", severity: .High, contract: o.contract.clone(), name: o.name.clone(), was, now }) } else if n.ty != o.ty {
+                // New fields at the end of a struct are harmless where each struct has room of its own.
+                let end = o.ty.len()
+                while end > 0 && (o.ty.byte(end - 1) == '}' || o.ty.byte(end - 1) == ')') { end -= 1 }
+                let longer = o.ty.starts_with("mapping") && end < o.ty.len() && n.ty.starts_with("${o.ty[0..end]};")
+                out.push(Change { kind: if longer { "extended" } else { "retyped" }, severity: if longer { .Info } else { .High }, contract: o.contract.clone(), name: o.name.clone(), was, now })
+            }
+            continue
+        }
+        let there = new.find_index { n => n.slot == o.slot && n.offset == o.offset }
+        let .Some(i) = there else {
+            out.push(Change { kind: "removed", severity: .Low, contract: o.contract.clone(), name: o.name.clone(), was, now: "nothing of its own" })
+            continue
+        }
+        let n = new[i]
+        let now = "${n.ty} ${n.name} at ${place_of(n)}"
+        let kind = if n.is_gap() { "removed" } else if n.ty == o.ty { "renamed" } else { "replaced" }
+        out.push(Change { kind, severity: if n.is_gap() { .Low } else if n.ty == o.ty { .Info } else { .High }, contract: o.contract.clone(), name: o.name.clone(), was, now })
+    }
+    out
+}

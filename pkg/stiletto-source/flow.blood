@@ -1,0 +1,426 @@
+namespace stiletto.source
+
+// What has happened, and what must have been tested, at each step of a function; and from that what the function as a
+// whole does, for those that call it. A function is looked at once in a contract, after those it calls.
+
+/// Storage written, by the function or by one it calls.
+pub struct Write {
+    pub cell: u32
+    /// The calls that lead to it, and then the place itself.
+    pub trail: Vec<u32>
+    pub value: Origin
+    pub key: Origin
+    pub inside: bool
+    pub plain: bool
+    pub push: bool
+    /// Only after a test of the sender, or of who these parameters are.
+    pub asked: bool
+    pub about: u64
+    /// Cells that may have been set to the time before.
+    pub stamped: Bits
+    /// Under a lock, or after something that can only be done once.
+    pub locked: bool
+}
+
+/// A call to another contract.
+pub struct Out {
+    pub trail: Vec<u32>
+    pub how: str
+    pub name: str
+    pub target: Origin
+    /// The receiver named in the arguments, for tokens that call whoever gets them.
+    pub to: Origin
+    /// The ether sent along; not ZERO when there may be some.
+    pub ether: Origin
+    pub asked: bool
+    pub about: u64
+    pub locked: bool
+    /// Cells read, and written, on some way to it.
+    pub before: Bits
+    pub wrote: Bits
+    /// Cells written on some way from it, each with the first place.
+    pub after: Vec<(u32, Vec<u32>)>
+}
+
+/// Arithmetic that may lose bits, or a signature checked.
+pub struct Mark { pub name: str, pub trail: Vec<u32>, pub value: Origin }
+
+pub struct LoopSeen { pub node: u32, pub lists: Vec<u32>, pub out: Option<Vec<u32>> = .None, pub paid: Option<Vec<u32>> = .None }
+
+/// What a function does when it is called.
+pub struct Summary {
+    pub f: u32
+    pub results: Vec<Val> = []
+    /// Once it returns: the sender was tested, or these parameters were; these parameters were given limits.
+    pub asked: bool = false
+    pub about: u64 = 0
+    pub vars: u64 = 0
+    pub tested: Bits = Bits {}
+    /// Locks that it took and keeps.
+    pub locks: Bits = Bits {}
+    /// Every lock it holds at some time.
+    pub held: Bits = Bits {}
+    /// The sender, or a signature or proof, is tested somewhere in it, whatever for.
+    pub asks: bool = false
+    /// Something stored is tested in it.
+    pub gated: bool = false
+    pub reads: Bits = Bits {}
+    pub wrote: Bits = Bits {}
+    pub stamped: Bits = Bits {}
+    /// Tested, and then written.
+    pub settled: Bits = Bits {}
+    pub writes: Vec<Write> = []
+    pub outs: Vec<Out> = []
+    pub loose: Vec<Mark> = []
+    pub signed: Vec<Mark> = []
+    pub loops: Vec<LoopSeen> = []
+    pub emits: bool = false
+    pub paid: Option<Vec<u32>> = .None
+    pub signer_tested: bool = false
+    pub up: bool = false
+    pub down: bool = false
+    /// Functions it calls, directly or not.
+    pub calls: Vec<u32> = []
+}
+
+priv struct State {
+    // On every way here.
+    asked: bool = false
+    about: u64 = 0
+    vars: u64 = 0
+    tested: Bits = Bits {}
+    locks: Bits = Bits {}
+    named: bool = false
+    // On some way here.
+    reads: Bits = Bits {}
+    wrote: Bits = Bits {}
+    stamped: Bits = Bits {}
+    settled: Bits = Bits {}
+    outs: Bits = Bits {}
+}
+
+/// Adds another way to a step; whether that changed what is known there.
+priv fn State.meet(mut s: State, o: State, back: bool) -> bool {
+    let changed = s.asked && !o.asked || s.about & ~o.about != 0 || s.vars & ~o.vars != 0 || s.named && !o.named
+    s.asked = s.asked && o.asked
+    s.about &= o.about
+    s.vars &= o.vars
+    s.named = s.named && o.named
+    changed = s.tested.meet(o.tested) || changed
+    changed = s.locks.meet(o.locks) || changed
+    // What a loop did in its last round says nothing of this one: each round is mostly about another account.
+    if back { return changed }
+    changed = s.reads.join(o.reads) || changed
+    changed = s.wrote.join(o.wrote) || changed
+    changed = s.stamped.join(o.stamped) || changed
+    changed = s.settled.join(o.settled) || changed
+    s.outs.join(o.outs) || changed
+}
+
+/// The most calls outside that are kept for one function.
+priv const MOST_OUTS: u64 = 300
+priv const MOST_WRITES: u64 = 2000
+
+/// `f` as it is in this contract; `NONE` when it has no body, calls itself, or is too deep.
+pub fn Ctx.summary(mut c: Ctx, m: Model, f: u32) -> u32 {
+    if c.sum_of.get_cloned(f) is .Some(i) { return i }
+    if m.tree.kid(f, .Body) == NONE { return NONE }
+    if c.deep > DEEP { c.partial = true; return NONE }
+    c.sum_of.insert(f, NONE)
+    let l = c.lower(m, f)
+    c.prepare(m, mut l)
+    let s = c.follow(l)
+    for r in l.results { s.results.push(r ?? Val {}) }
+    s.signer_tested = l.signer_tested
+    s.up = l.up
+    s.down = l.down
+    let i = c.sums.len().to_u32()
+    c.sums.push(s)
+    c.sum_of.insert(f, i)
+    i
+}
+
+/// Gives each call its place in the list of calls outside, and translates the cells of the functions called.
+pub fn Ctx.prepare(mut c: Ctx, m: Model, mut l: Lowered) {
+    let count: u32 = 0
+    for b in 0..l.blocks.len() {
+        for a in 0..l.blocks[b].acts.len() {
+            let deed = l.blocks[b].acts[a].deed
+            if deed != .Outside && deed != .Inner { continue }
+            l.blocks[b].acts[a].first = count
+            if deed == .Outside { count += 1; continue }
+            let s = l.blocks[b].acts[a].callee.to_u64()
+            let g = c.sums[s].f
+            count += c.sums[s].outs.len().to_u32()
+            let pointers = m.tree.params(g)
+            pointers.retain { p => m.tree.has(p, STORAGE) }
+            if pointers.is_empty() { continue }
+            let moves: Vec<Move> = []
+            let args = l.blocks[b].acts[a].args.clone()
+            for i in 0..c.cells.all.len() {
+                if !pointers.contains(c.cells.all[i].root) { continue }
+                let to = c.at_caller(m, g, args, i.to_u32())
+                let by = m.tree.params(g).index_of(c.cells.all[i].root) ?? 0
+                if to != i.to_u32() { moves.push(Move { from: i.to_u32(), to, key: if by < args.len() { args[by].key } else { Origin {} } }) }
+            }
+            l.blocks[b].acts[a].moves = moves
+        }
+    }
+}
+
+priv fn moved(b: Bits, moves: Vec<Move>) -> Bits {
+    let out = b.clone()
+    for x in moves { if b.has(x.from) { out.drop(x.from); out.add(x.to) } }
+    out
+}
+
+priv fn moved_cell(i: u32, moves: Vec<Move>) -> u32 {
+    for x in moves { if x.from == i { return x.to } }
+    i
+}
+
+/// Whether a test of these parameters is one of the sender, and of which of this function's own it is one.
+priv fn about_whom(mask: u64, args: Vec<Val>) -> (bool, u64) {
+    let asked = false
+    let about: u64 = 0
+    for i in 0..std.num.min(args.len(), 64) {
+        if mask >> i & 1 == 0 { continue }
+        if args[i].o.is(SENDER) { asked = true }
+        about |= args[i].o.same
+    }
+    (asked, about)
+}
+
+priv fn vars_of(mask: u64, args: Vec<Val>) -> u64 {
+    let out: u64 = 0
+    for i in 0..std.num.min(args.len(), 64) { if mask >> i & 1 == 1 { out |= args[i].vars } }
+    out
+}
+
+/// The time itself, perhaps with something added, and not what came of multiplying by it.
+priv fn is_clock(o: Origin) -> bool { o.is(TIME) && o.flags & (HASHED | SCALED | DIVIDED) == 0 }
+
+/// What a step changes.
+priv fn step(sums: Vec<Summary>, a: Act, mut s: State) {
+    match a.deed {
+        .Read => s.reads.add(a.cell)
+        .Write => {
+            s.wrote.add(a.cell)
+            if is_clock(a.value) { s.stamped.add(a.cell) }
+            if a.inside { return }
+            if s.tested.has(a.cell) { s.settled.add(a.cell) }
+            // Tested and then set to something fixed is how a lock is taken; set once more, it is free.
+            if s.tested.has(a.cell) && a.value.is(FIXED) && !s.locks.has(a.cell) { s.locks.add(a.cell) } else { s.locks.drop(a.cell) }
+        }
+        .Outside => if a.how != "view" { s.outs.add(a.first) }
+        .Known => {
+            s.asked = s.asked || a.asked
+            s.about |= a.about
+            s.vars |= a.vars
+            for x in a.cells { s.tested.add(x) }
+        }
+        .Lock => s.named = true
+        .Unlock => s.named = false
+        .Inner => {
+            let g = sums[a.callee.to_u64()]
+            let who = about_whom(g.about, a.args)
+            s.asked = s.asked || g.asked || who.0
+            s.about |= who.1
+            s.vars |= vars_of(g.vars, a.args)
+            let locks = moved(g.locks, a.moves)
+            let wrote = moved(g.wrote, a.moves)
+            for x in wrote.list() { if !locks.has(x) { s.locks.drop(x) } }
+            let _ = s.locks.join(locks)
+            let _ = s.tested.join(moved(g.tested, a.moves))
+            let _ = s.reads.join(moved(g.reads, a.moves))
+            let _ = s.wrote.join(wrote)
+            let _ = s.stamped.join(moved(g.stamped, a.moves))
+            let _ = s.settled.join(moved(g.settled, a.moves))
+            for i in 0..g.outs.len() { if g.outs[i].how != "view" { s.outs.add(a.first + i.to_u32()) } }
+        }
+        _ => {}
+    }
+}
+
+priv fn led(by: u32, trail: Vec<u32>) -> Vec<u32> {
+    let out: Vec<u32> = [by]
+    out.append_copy(trail)
+    out
+}
+
+pub fn Ctx.follow(mut c: Ctx, l: Lowered) -> Summary {
+    let at: Vec<Option<State>> = Vec.from_fn(l.blocks.len()) { i => if i == 0 { Option.Some(State {}) } else { Option<State>.None } }
+    let todo: Vec<u32> = [0]
+    while todo.try_pop() is .Some(b) {
+        let acts = l.blocks[b.to_u64()].acts
+        if !c.spend(acts.len() + 1) { break }
+        let s = at[b.to_u64()].clone() ?? State {}
+        for a in acts { step(c.sums, a, mut s) }
+        for e in l.blocks[b.to_u64()].next {
+            let i = e.to.to_u64()
+            let changed = if at[i] is .None { at[i] = .Some(s.clone()); true } else {
+                let old = std.mem.replace(mut at[i], .None) ?? State {}
+                let changed = old.meet(s, e.back)
+                at[i] = .Some(old)
+                changed
+            }
+            if changed && !todo.contains(e.to) { todo.push(e.to) }
+        }
+    }
+    // Everything is known now; what happens is written down with it.
+    let out = Summary { f: l.f }
+    for b in 0..l.blocks.len() {
+        if at[b] is .None { continue }
+        for a in l.blocks[b].acts { if a.deed == .Outside || a.deed == .Inner { c.list_outs(a, mut out) } }
+    }
+    for b in 0..l.blocks.len() {
+        let s = at[b].clone() ?? { continue }
+        for a in l.blocks[b].acts {
+            c.record(a, s, mut out)
+            step(c.sums, a, mut s)
+        }
+    }
+    out.outs.retain { o => !o.trail.is_empty() }
+    if at[1].clone() is .Some(s) {
+        out.asked = s.asked
+        out.about = s.about
+        out.vars = s.vars
+        out.tested = s.tested.clone()
+        out.locks = s.locks.clone()
+    }
+    for s in at {
+        let .Some(x) = s else { continue }
+        let _ = out.settled.join(x.settled)
+        let _ = out.held.join(x.locks)
+    }
+    for x in l.loops {
+        let seen = LoopSeen { node: x.node, lists: x.lists.clone() }
+        for b in x.first..x.last {
+            for a in l.blocks[b.to_u64()].acts {
+                let g = if a.deed == .Inner { a.callee } else { NONE }
+                if a.deed == .Outside && seen.out is .None { seen.out = .Some([a.node]) }
+                if a.deed == .Paid && seen.paid is .None { seen.paid = .Some([a.node]) }
+                if g == NONE { continue }
+                if seen.out is .None && !c.sums[g.to_u64()].outs.is_empty() { seen.out = .Some(led(a.node, c.sums[g.to_u64()].outs[0].trail)) }
+                if seen.paid is .None && c.sums[g.to_u64()].paid is .Some(t) { seen.paid = .Some(led(a.node, t)) }
+            }
+        }
+        out.loops.push(seen)
+    }
+    out
+}
+
+/// Makes room for a step's calls outside, so that each has its number before anything refers to it.
+pub fn Ctx.list_outs(mut c: Ctx, a: Act, mut out: Summary) {
+    let count = if a.deed == .Outside { 1 } else { c.sums[a.callee.to_u64()].outs.len() }
+    while out.outs.len() < std.num.min(a.first.to_u64() + count, MOST_OUTS) {
+        out.outs.push(Out { trail: [], how: "", name: "", target: Origin {}, to: Origin {}, ether: Origin {}, asked: false, about: 0, locked: false, before: Bits {}, wrote: Bits {}, after: [] })
+    }
+    if a.first.to_u64() + count > MOST_OUTS { c.partial = true }
+}
+
+priv fn add_after(mut o: Out, cell: u32, trail: Vec<u32>) {
+    if !(o.after.any { x => x.0 == cell }) { o.after.push((cell, trail.clone())) }
+}
+
+pub fn Ctx.record(mut c: Ctx, a: Act, s: State, mut out: Summary) {
+    let locked = s.named || !s.locks.is_empty()
+    match a.deed {
+        .Read => out.reads.add(a.cell)
+        .Write => {
+            out.wrote.add(a.cell)
+            if is_clock(a.value) { out.stamped.add(a.cell) }
+            for i in s.outs.list() { if i.to_u64() < out.outs.len() { add_after(mut out.outs[i.to_u64()], a.cell, [a.node]) } }
+            if out.writes.len() >= MOST_WRITES { c.partial = true; return }
+            out.writes.push(Write { cell: a.cell, trail: [a.node], value: a.value, key: a.key, inside: a.inside, plain: a.plain, push: a.push, asked: s.asked, about: s.about, stamped: s.stamped.clone(), locked })
+        }
+        .Outside => {
+            let i = a.first.to_u64()
+            if i >= out.outs.len() { return }
+            // `transfer(to, ..)` and `safeMint(to, ..)`, but `transferFrom(from, to, ..)`.
+            let to = if a.name.contains("ransferFrom") { 1 } else { 0 }
+            let old = std.mem.replace(mut out.outs[i].after, [])
+            out.outs[i] = Out {
+                trail: [a.node], how: a.how.clone(), name: a.name.clone(), target: a.value, to: if a.args.len() > to { a.args[to].o } else { Origin {} }
+                ether: a.ether, asked: s.asked, about: s.about, locked, before: s.reads.clone(), wrote: s.wrote.clone(), after: old
+            }
+        }
+        .Known => {
+            out.asks = out.asks || a.asked || a.mine
+            out.gated = out.gated || a.stored
+        }
+        .Emit => out.emits = true
+        .Paid => if out.paid is .None { out.paid = .Some([a.node]) }
+        .Loose => if a.vars & s.vars == 0 && !(out.loose.any { x => x.trail[0] == a.node }) { out.loose.push(Mark { name: a.name.clone(), trail: [a.node], value: a.value }) }
+        .Signed => out.signed.push(Mark { name: a.name.clone(), trail: [a.node], value: a.value })
+        .Inner => c.record_inner(a, s, locked, mut out)
+        _ => {}
+    }
+}
+
+pub fn Ctx.record_inner(mut c: Ctx, a: Act, s: State, locked: bool, mut out: Summary) {
+    let k = a.callee.to_u64()
+    let _ = out.reads.join(moved(c.sums[k].reads, a.moves))
+    let _ = out.wrote.join(moved(c.sums[k].wrote, a.moves))
+    let _ = out.stamped.join(moved(c.sums[k].stamped, a.moves))
+    let _ = out.settled.join(moved(c.sums[k].settled, a.moves))
+    let _ = out.held.join(moved(c.sums[k].held, a.moves))
+    out.emits = out.emits || c.sums[k].emits
+    out.asks = out.asks || c.sums[k].asks
+    out.gated = out.gated || c.sums[k].gated
+    if about_whom(c.sums[k].about, a.args).0 { out.asks = true }
+    if out.paid is .None && c.sums[k].paid is .Some(t) { out.paid = .Some(led(a.node, t)) }
+    for f in c.sums[k].calls { if !out.calls.contains(f) { out.calls.push(f) } }
+    if !out.calls.contains(c.sums[k].f) { out.calls.push(c.sums[k].f) }
+    if !c.spend(c.sums[k].writes.len() + c.sums[k].outs.len() * 4) { return }
+    let earlier = s.outs.list()
+    for w in c.sums[k].writes {
+        let cell = moved_cell(w.cell, a.moves)
+        let trail = led(a.node, w.trail)
+        for i in earlier { if i.to_u64() < out.outs.len() { add_after(mut out.outs[i.to_u64()], cell, trail) } }
+        if out.writes.len() >= MOST_WRITES { c.partial = true; continue }
+        // The same place reached by another way of the same kind tells nothing new.
+        let last = w.trail[w.trail.len() - 1]
+        let who = about_whom(w.about, a.args)
+        let asked = s.asked || w.asked || who.0
+        let value = w.value.given(a.args.view_of())
+        if (out.writes.any { x => x.trail[x.trail.len() - 1] == last && x.cell == cell && x.asked == asked && x.value == value }) { continue }
+        let stamped = s.stamped.clone()
+        let _ = stamped.join(moved(w.stamped, a.moves))
+        let key = w.key.given(a.args.view_of())
+        for x in a.moves { if x.from == w.cell { key = key.join(x.key) } }
+        out.writes.push(Write {
+            cell, trail, value, key, inside: w.inside, plain: w.plain, push: w.push
+            asked, about: s.about | who.1, stamped, locked: locked || w.locked
+        })
+    }
+    for j in 0..c.sums[k].outs.len() {
+        let i = a.first.to_u64() + j
+        if i >= out.outs.len() { break }
+        let o = c.sums[k].outs[j]
+        let who = about_whom(o.about, a.args)
+        let before = s.reads.clone()
+        let _ = before.join(moved(o.before, a.moves))
+        let wrote = s.wrote.clone()
+        let _ = wrote.join(moved(o.wrote, a.moves))
+        let after: Vec<(u32, Vec<u32>)> = []
+        for x in o.after { after.push((moved_cell(x.0, a.moves), led(a.node, x.1))) }
+        let x = Out {
+            trail: led(a.node, o.trail), how: o.how.clone(), name: o.name.clone(), target: o.target.given(a.args.view_of()), to: o.to.given(a.args.view_of())
+            ether: o.ether.given(a.args.view_of()), asked: s.asked || o.asked || who.0, about: s.about | who.1, locked: locked || o.locked, before, wrote, after
+        }
+        for y in out.outs[i].after { add_after(mut x, y.0, y.1) }
+        out.outs[i] = x
+    }
+    for list in [false, true] {
+        for x in if list { c.sums[k].signed } else { c.sums[k].loose } {
+            let value = x.value.given(a.args.view_of())
+            let trail = led(a.node, x.trail)
+            if list { out.signed.push(Mark { name: x.name.clone(), trail, value }); continue }
+            // Limits that the caller has put to what it gives.
+            if vars_of(x.value.same | x.value.from, a.args) & s.vars != 0 || value.flags & CALLER == 0 && value.from | value.same == 0 || value.is(PAID) { continue }
+            let place = x.trail[x.trail.len() - 1]
+            if !(out.loose.any { y => y.trail[y.trail.len() - 1] == place }) { out.loose.push(Mark { name: x.name.clone(), trail, value }) }
+        }
+    }
+}

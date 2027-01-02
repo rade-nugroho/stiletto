@@ -28,6 +28,19 @@ pub enum Command {
         @cli.Command(help: "Print JSON")
         json: bool
     }
+    /// Look for faults in the sources, from a build that has solc's syntax tree
+    Source {
+        @cli.Command(positional: true, value_name: "PATH", help: "Foundry's out folder or an artifact, built with `forge build --ast`; a build-info file; or what `solc --combined-json ast` prints")
+        path: str
+        @cli.Command(help: "Only this contract; also shows what its functions do, and its storage layout", value_name: "NAME")
+        contract: Option<str>
+        @cli.Command(help: "Dependencies, tests and scripts too")
+        all: bool
+        @cli.Command(help: "The next version's PATH, to compare storage layouts", value_name: "PATH")
+        next: Option<str>
+        @cli.Command(help: "Print JSON")
+        json: bool
+    }
     /// Disassemble a contract
     Disasm {
         @cli.Command(positional: true, value_name: "TARGET")
@@ -66,6 +79,10 @@ pub enum Command {
         value: str
         @cli.Command(help: "Block to run at", default: "latest")
         block: str
+        @cli.Command(help: "Accounts to change for this call, as JSON or a file that holds it: {\"0xADDRESS\": {\"balance\", \"nonce\", \"code\", \"state\", \"stateDiff\"}}", value_name: "JSON")
+        overrides: Option<str>
+        @cli.Command(help: "What to change in the block for this call: {\"number\", \"time\", \"baseFee\", \"feeRecipient\", ..}", value_name: "JSON")
+        block_overrides: Option<str>
         @cli.Command(help: "Show the call tree")
         trace: bool
         @cli.Command(help: "Print JSON with the call tree")
@@ -95,6 +112,14 @@ pub enum Command {
         no_profit: bool
         @cli.Command(help: "Ask this solver, which must be z3, for inputs that chance does not find", value_name: "PROGRAM")
         solver: Option<str>
+        @cli.Command(help: "Then run every path through one call of each function, and say where that was not possible; needs --solver and an artifact")
+        every_path: bool
+        @cli.Command(help: "A chain that tests may fork, by this name or its URL; repeat for more", value_name: "NAME=URL")
+        chain: Vec<str>
+        @cli.Command(help: "An environment variable that tests may read; repeat for more", value_name: "NAME")
+        env: Vec<str>
+        @cli.Command(help: "Let tests run programs on this computer with vm.ffi: only for code you trust")
+        ffi: bool
         @cli.Command(help: "Write the failures to a new file, as Solidity tests for forge", value_name: "FILE")
         poc: Option<str>
         @cli.Command(help: "Block to fork at", default: "latest")
@@ -116,6 +141,12 @@ pub enum Command {
         port: u16
         @cli.Command(help: "Chain id of an empty chain", default: "31337")
         chain_id: u64
+        @cli.Command(help: "How many accounts get ether and can sign", default: "10")
+        accounts: u32
+        @cli.Command(help: "Make them from the phrase in this file instead of the public one that development nodes share", value_name: "FILE")
+        phrase_file: Option<str>
+        @cli.Command(help: "Put the accounts of a dump, from anvil_dumpState, over the chain's", value_name: "FILE")
+        load_state: Option<str>
         @cli.Command(help: "Rules to run under: paris, shanghai, cancun, prague, osaka or amsterdam", value_name: "NAME")
         fork: Option<str>
     }
@@ -155,6 +186,38 @@ pub enum Command {
         kind: str
         @cli.Command(positional: true, value_name: "VALUE", help: "For typed, the JSON file's path")
         value: str
+    }
+    /// Make, import or name a key kept in a password-protected keystore file
+    Key {
+        @cli.Command(positional: true, value_name: "ACTION", help: "new, import (from --key-file or --phrase-file) or address")
+        action: str
+        @cli.Command(positional: true, value_name: "KEYSTORE", help: "The file to write; for address, the one to read")
+        file: Option<str>
+        @cli.Command(help: "Read a plain hex key from this file", value_name: "FILE")
+        key_file: Option<str>
+        @cli.Command(help: "Read a BIP-39 phrase from this file", value_name: "FILE")
+        phrase_file: Option<str>
+        @cli.Command(help: "Which account of the phrase", default: "0", value_name: "N")
+        index: u32
+        @cli.Command(help: "Read the password from this file instead of asking for it", value_name: "FILE")
+        password_file: Option<str>
+    }
+    /// Sign with a key from a file; nothing is sent
+    Sign {
+        @cli.Command(positional: true, value_name: "KIND", help: "message, typed, hash or tx")
+        kind: str
+        @cli.Command(positional: true, value_name: "VALUE", help: "For typed and tx, the JSON file's path")
+        value: str
+        @cli.Command(help: "The keystore to sign with", value_name: "FILE")
+        keystore: Option<str>
+        @cli.Command(help: "Read a plain hex key from this file", value_name: "FILE")
+        key_file: Option<str>
+        @cli.Command(help: "Read a BIP-39 phrase from this file", value_name: "FILE")
+        phrase_file: Option<str>
+        @cli.Command(help: "Which account of the phrase", default: "0", value_name: "N")
+        index: u32
+        @cli.Command(help: "Read the keystore's password from this file instead of asking for it", value_name: "FILE")
+        password_file: Option<str>
     }
     /// Who signed a message or a hash
     Recover {

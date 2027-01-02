@@ -74,6 +74,14 @@ priv fn print_hunt(h: stiletto.mcp.Hunted, ms: u64) needs { std.sys.Stdio } fail
     if r.solved is .Some(x) { out("solver: ${x.asked} questions, ${x.found} sequences to try, ${x.unsure} without an answer${if x.late { "; out of time, so there was more to ask" } else { "" }}")? }
     for x in r.idle { out("never succeeded: $x")? }
     for x in r.untested { out("not tested: $x")? }
+    if !r.explored.is_empty() {
+        out("\nevery path through one call, from the state at the start")?
+        for x in r.explored {
+            out("  ${x.label}: ${if x.failed { "a failure on path ${x.ways}" } else if x.left.is_empty() { "all ${x.ways} tried${if x.same.is_empty() { "" } else { ", at these lengths" }}, none fails" } else { "${x.ways} tried and none fails, but there may be more" }}")?
+            for y in x.left { out("      not followed: $y")? }
+            for y in x.same { out("      tried with $y")? }
+        }
+    }
     if r.failures.is_empty() { out("\nno failures")? }
     for f in r.failures {
         out("\n${f.kind} in ${f.what}${if f.why is .Some(x) { ": $x" } else { "" }}")?
@@ -117,6 +125,9 @@ priv fn run(c: Command) -> u8
             let c = stiletto.mcp.chart(setup(rpc, .None)?, target, kinds, block)?
             if json { out(c.json())? } else { print_map(c)? }
         }
+        .Source { path, contract, all, next, json } => {
+            if json { out(stiletto.mcp.source(path, contract, all, next, std.u64.MAX)?)? } else { print_source(stiletto.mcp.look_at_source(path, contract, all, next)?, contract is .Some(_))? }
+        }
         .Disasm { target, rpc } => {
             let code = stiletto.mcp.runtime_of(stiletto.mcp.load(setup(rpc, .None)?, target, "latest")?)?
             let b = std.bytes.Bytes.new()
@@ -147,20 +158,20 @@ priv fn run(c: Command) -> u8
             let t = stiletto.evm.CallTracer.new()
             let r = stiletto.mcp.trace(s, tx, alone, mut t)?
             if json {
-                out(stiletto.mcp.Traced { applied: r.applied, trace: t, matches: .Some(r.matches) }.json(.None)?)?
+                out(stiletto.mcp.Traced { applied: r.applied, trace: t, matches: .Some(r.matches), data_fee: r.data_fee }.json(.None)?)?
             } else {
                 if t.partial { warn(stiletto.mcp.PARTIAL_WARNING) }
                 std.sys.Stdio.write_out(t.text())?
-                out("gas used ${r.applied.gas_used}, ${if r.applied.status.is_success() { "success" } else { "failed" }}${if r.matches { ", as on the chain" } else { "" }}")?
+                out("gas used ${r.applied.gas_used}, ${if r.applied.status.is_success() { "success" } else { "failed" }}${if r.data_fee is .Some(x) { ", data fee ${stiletto.codec.to_decimal(x, 18)} ether" } else { "" }}${if r.matches { ", as on the chain" } else { "" }}")?
                 warn_if_different(r)
             }
         }
-        .Call { to, signature, args, rpc, from, value, block, trace, json, fork } => {
+        .Call { to, signature, args, rpc, from, value, block, overrides, block_overrides, trace, json, fork } => {
             let raw = looks_like_data(signature)
             if raw && !args.is_empty() { fail bad("raw call data takes no arguments") }
             let data = if raw { stiletto.mcp.parse_hex(signature)? } else { stiletto.mcp.encode_call(signature, args)? }
             let returns: Option<str> = if !raw && stiletto.mcp.parse_function(signature)?.outputs.name() != "()" { .Some(signature.clone()) } else { .None }
-            let t = stiletto.mcp.call(setup(rpc, fork)?, stiletto.mcp.Query { to: to.clone(), data, from: from.clone(), value: value.clone(), block: block.clone() })?
+            let t = stiletto.mcp.call(setup(rpc, fork)?, stiletto.mcp.Query { to: to.clone(), data, from: from.clone(), value: value.clone(), block: block.clone(), overrides: json_or_file(overrides)?, block_overrides: json_or_file(block_overrides)? })?
             if t.funded { warn(stiletto.mcp.FUNDED_WARNING) }
             if json {
                 out(t.json(returns)?)?
@@ -174,15 +185,16 @@ priv fn run(c: Command) -> u8
             }
             out(if returns is .Some(sig) { stiletto.mcp.decode(sig, t.applied.output, true)? } else { stiletto.codec.to_hex(t.applied.output) })?
         }
-        .Fuzz { target, sig, rpc, runs, depth, seed, sender, funds, no_profit, solver, poc, block, json, fork } => {
+        .Fuzz { target, sig, rpc, runs, depth, seed, sender, funds, no_profit, solver, every_path, chain, env, ffi, poc, block, json, fork } => {
             if depth == 0 || depth > 1000 { fail bad("--depth goes from 1 to 1000") }
+            if every_path && solver is .None { fail bad("--every-path needs --solver z3") }
             if poc is .Some(path) && std.sys.Fs.exists(path)? { fail bad("$path exists already, and --poc replaces no file") }
             let senders: Vec<stiletto.codec.Address> = []
             for a in sender { senders.push(stiletto.mcp.parse_address(a)?) }
             let start = std.sys.Clock.now()
             let h = stiletto.mcp.hunt(setup(rpc, fork)?, stiletto.mcp.Hunt {
-                target: target.clone(), signatures: sig.clone(), block: block.clone(), funds: funds.clone(), solver: solver.clone()
-                config: stiletto.evm.FuzzConfig { runs, depth, seed, senders, profit: !no_profit }
+                target: target.clone(), signatures: sig.clone(), block: block.clone(), funds: funds.clone(), solver: solver.clone(), allowed: allowed_by(chain, env, ffi, rpc)?
+                config: stiletto.evm.FuzzConfig { runs, depth, seed, senders, profit: !no_profit, every: every_path }
             })?
             if h.report.solved is .Some(x) {
                 if x.failed is .Some(why) { warn("the solver did not help, and the rest is plain fuzzing: $why") }
@@ -193,10 +205,18 @@ priv fn run(c: Command) -> u8
             if poc is .Some(path) && !h.report.failures.is_empty() { write_new(path, h.poc())? }
             return if h.report.failures.is_empty() { 0 } else { 1 }
         }
-        .Node { rpc, empty, block, port, chain_id, fork } => {
+        .Node { rpc, empty, block, port, chain_id, accounts, phrase_file, load_state, fork } => {
             let s = setup(if empty { .None } else { rpc }, fork)?
             if s.rpc is .None && block != "latest" { fail bad("--block needs a node to fork: give --rpc URL or set ETH_RPC_URL") }
-            node(s, block, port, chain_id)?
+            if accounts > 1000 { fail bad("--accounts goes up to 1000") }
+            let phrase = if phrase_file is .Some(path) { std.sys.Fs.read(path) catch { _ => fail bad("cannot read $path") } } else { std.bytes.of_str(stiletto.fork.DEV_PHRASE) }
+            // A phrase file ends with a newline more often than not.
+            while !phrase.is_empty() && phrase[phrase.len() - 1] <= 32 { phrase.truncate(phrase.len() - 1) }
+            let secrets = stiletto.crypto.phrase_keys(phrase, b"", accounts) catch { _ => fail bad("no keys can be made from that phrase") }
+            std.crypto.Wipe.wipe_in_place(mut phrase)
+            let dump: Option<Vec<u8>> = .None
+            if load_state is .Some(path) { dump = .Some(std.sys.Fs.read(path) catch { _ => fail bad("cannot read $path") }) }
+            node(s, block, port, chain_id, secrets, dump)?
         }
         .View { target, rpc } => return view(setup(rpc, .None)?, target)?
         .Mcp { rpc, solver } => stiletto.mcp.serve(setup(rpc, .None)?, solver)?
@@ -208,6 +228,12 @@ priv fn run(c: Command) -> u8
         .Hash { kind, value } => {
             let text = if kind == "typed" { std.sys.Fs.read_text(value) catch { _ => fail bad("cannot read $value") } } else { value.clone() }
             out(stiletto.mcp.hash(kind, text)?)?
+        }
+        .Key { action, file, key_file, phrase_file, index, password_file } => {
+            key_command(action, file, KeySource { keystore: .None, key_file: key_file.clone(), phrase_file: phrase_file.clone(), index, password_file: password_file.clone() })?
+        }
+        .Sign { kind, value, keystore, key_file, phrase_file, index, password_file } => {
+            sign_command(kind, value, KeySource { keystore: keystore.clone(), key_file: key_file.clone(), phrase_file: phrase_file.clone(), index, password_file: password_file.clone() })?
         }
         .Recover { message, signature, hash } => {
             let h = if hash { stiletto.codec.b256_from_hex(message) catch { _ => fail bad("not a 32-byte hash: $message") } } else { stiletto.codec.personal_hash(message) }
@@ -248,16 +274,45 @@ priv fn warn_if_different(r: stiletto.mcp.Replayed) needs { std.sys.Stdio } {
     }
 }
 
+/// What the command line lets tests reach.
+priv fn allowed_by(chains: Vec<str>, variables: Vec<str>, ffi: bool, rpc: Option<str>) -> stiletto.fork.Allowed needs { std.sys.Env } fails { stiletto.mcp.ToolError } {
+    let out = stiletto.fork.Allowed { programs: ffi }
+    for c in chains {
+        let at = c.find("=") catch { _ => fail bad("--chain takes NAME=URL: $c") }
+        out.chains.push((c[..at].clone(), c[at + 1..].clone()))
+    }
+    // Only together with something else: a node for the target is not one for its tests.
+    if !chains.is_empty() && rpc is .Some(url) { out.chains.push((url.clone(), url.clone())) }
+    for v in variables { out.variables.push((v.clone(), std.sys.Env.var(v))) }
+    // Keys and node URLs often sit in the environment. A program finds others and its own files with these.
+    for name in ["PATH", "HOME", "TMPDIR", "LANG"] { if std.sys.Env.var(name) is .Some(v) { out.surroundings.push("$name=$v") } }
+    out
+}
+
+/// JSON given in place, or the file that has it.
+priv fn json_or_file(given: Option<str>) -> Option<str> needs { std.sys.Fs } fails { stiletto.mcp.ToolError } {
+    let .Some(s) = given else { return .None }
+    if s.trim_view().starts_with("{") { return .Some(s.clone()) }
+    .Some(std.sys.Fs.read_text(s) catch { _ => fail bad("neither JSON nor a file that can be read: $s") })
+}
+
+/// `cast rpc anvil_dumpState > FILE` writes the hex in quotes.
+priv fn text_of_dump(b: Vec<u8>) -> Vec<u8> {
+    let hex = std.text.from_utf8_lossy(b.filter { c => c > 32 && c != '"' })
+    stiletto.codec.from_hex(hex) catch { _ => b.clone() }
+}
+
 priv fn warn(what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("warning: $what") }
 
-priv fn node(s: stiletto.mcp.Setup, block: str, port: u16, chain_id: u64)
+priv fn node(s: stiletto.mcp.Setup, block: str, port: u16, chain_id: u64, secrets: Vec<uint.U256>, dump: Option<Vec<u8>>)
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Client }
     fails { stiletto.mcp.ToolError, stiletto.evm.StateError, std.sys.IoError }
 {
     if s.rpc is .Some(url) {
-        let b = stiletto.fork.fetch_block(url, block, false, s.fork) catch { e => fail bad(e.what) }
+        let b = stiletto.fork.fetch_block(url, block, true, s.fork) catch { e => fail bad(e.what) }
         provide { stiletto.fork.Remote(url, b.pin, s.cache.clone(), .Unknown) } {
-            let n = stiletto.fork.Node.new(s.key, b.env, b.gas_used, b.pin, s.rpc)?
+            let n = stiletto.fork.Node.new(s.key, b.env, b.gas_used, b.pin, s.rpc, secrets, if b.is_rollup() { .Some(b.clone()) } else { .None })?
+            if dump is .Some(d) { n.load(text_of_dump(d))? }
             std.sys.Stdio.eprintln("http://127.0.0.1:$port: chain ${b.pin.chain_id} forked at block ${b.pin.number}")
             stiletto.fork.serve(n, port)?
         }
@@ -269,7 +324,8 @@ priv fn node(s: stiletto.mcp.Setup, block: str, port: u16, chain_id: u64)
         fork: s.fork ?? .Osaka, chain_id, number: 0, timestamp: (start / 1_000_000_000).to_u64(), base_fee: uint.U256.from_u64(1_000_000_000)
     }
     provide { stiletto.evm.StateAccess.Empty } {
-        let n = stiletto.fork.Node.new(s.key, env, 0, stiletto.fork.Pin { chain_id, number: 0, hash: stiletto.codec.keccak("stiletto $chain_id $start") }, .None)?
+        let n = stiletto.fork.Node.new(s.key, env, 0, stiletto.fork.Pin { chain_id, number: 0, hash: stiletto.codec.keccak("stiletto $chain_id $start") }, .None, secrets, .None)?
+        if dump is .Some(d) { n.load(text_of_dump(d))? }
         std.sys.Stdio.eprintln("http://127.0.0.1:$port: empty chain $chain_id")
         stiletto.fork.serve(n, port)?
     }

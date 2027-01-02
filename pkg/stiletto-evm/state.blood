@@ -13,6 +13,45 @@ pub shareable service StateAccess {
     fn account(address: stiletto.codec.Address) -> Account fails { StateError };
     fn storage(address: stiletto.codec.Address, slot: uint.U256) -> uint.U256 fails { StateError };
     fn block_hash(number: u64) -> stiletto.codec.B256 fails { StateError };
+    /// What only test contracts ask for, through cheatcodes: other chains, programs, the environment.
+    fn beyond(asked: Beyond) -> Told fails { StateError };
+}
+
+/// Something outside the chain this runs on. Who starts the program decides what of it is allowed.
+pub enum Beyond {
+    /// A chain by its name or URL, at a block or at the newest.
+    Open { chain: str, block: Option<u64> }
+    /// The same chain as an opened one, at another block.
+    Reopen { fork: u32, block: u64 }
+    Account { fork: u32, address: stiletto.codec.Address }
+    Slot { fork: u32, address: stiletto.codec.Address, slot: uint.U256 }
+    Hash { fork: u32, number: u64 }
+    Run(Vec<str>)
+    Variable(str)
+    Url(str)
+}
+
+pub enum Told {
+    /// Opened chains count from 1.
+    Opened { fork: u32, env: BlockEnv }
+    Account(Account)
+    Word(uint.U256)
+    Hash(stiletto.codec.B256)
+    Ran { code: i64, out: Vec<u8>, err: Vec<u8> }
+    /// The value, or `None` when there is none.
+    Text(Option<str>)
+    /// It is not allowed; the text says how to allow it.
+    Refused(str)
+}
+
+/// Says what would allow it.
+pub fn refused(asked: Beyond) -> Told {
+    .Refused(match asked {
+        .Open { .. } | .Reopen { .. } | .Account { .. } | .Slot { .. } | .Hash { .. } => "a fork of a chain that was not allowed: name it with --chain NAME=URL"
+        .Url(name) => "the URL of $name, which was not allowed: name it with --chain $name=URL"
+        .Run(_) => "to run a program, which was not allowed: --ffi allows it, for code you trust"
+        .Variable(name) => "the environment's $name, which was not allowed: --env $name allows it"
+    })
 }
 
 /// A chain with no accounts. Block `n` hashes to the Keccak of `n` in decimal, as in Ethereum's own state tests.
@@ -20,4 +59,5 @@ pub layer StateAccess.Empty: StateAccess {
     fn account(_address: stiletto.codec.Address) -> Account { Account {} }
     fn storage(_address: stiletto.codec.Address, _slot: uint.U256) -> uint.U256 { uint.U256.ZERO }
     fn block_hash(number: u64) -> stiletto.codec.B256 { stiletto.codec.keccak("$number") }
+    fn beyond(asked: Beyond) -> Told { refused(asked) }
 }

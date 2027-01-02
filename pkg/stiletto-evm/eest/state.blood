@@ -25,6 +25,7 @@ layer Before(pre: Vec<Entry>): stiletto.evm.StateAccess {
         if find(pre, address) is .Some(i) { slot_of(pre[i], slot) } else { uint.U256.ZERO }
     }
     fn block_hash(number: u64) -> stiletto.codec.B256 { stiletto.codec.keccak("$number") }
+    fn beyond(asked: stiletto.evm.Beyond) -> stiletto.evm.Told { stiletto.evm.refused(asked) }
 }
 
 priv fn field_name(f: std.json.Field) -> str { std.text.from_utf8_lossy(f.key_raw) }
@@ -106,16 +107,7 @@ priv fn rule(why: stiletto.evm.Invalid) -> str {
 
 priv fn logs_hash(logs: Vec<stiletto.codec.Log>) -> stiletto.codec.B256 {
     let out: Vec<u8> = []
-    for l in logs {
-        let at = out.len()
-        stiletto.codec.rlp.put_bytes(mut out, l.address.bytes)
-        let topics = out.len()
-        for t in l.topics { stiletto.codec.rlp.put_bytes(mut out, t.bytes) }
-        stiletto.codec.rlp.wrap_list(mut out, topics)
-        stiletto.codec.rlp.put_bytes(mut out, l.data)
-        stiletto.codec.rlp.wrap_list(mut out, at)
-    }
-    stiletto.codec.rlp.wrap_list(mut out, 0)
+    stiletto.codec.rlp.put_logs(mut out, logs)
     stiletto.codec.keccak(out)
 }
 
@@ -128,8 +120,8 @@ priv fn load(mut w: stiletto.evm.World, list: Vec<Entry>) needs { stiletto.evm.S
 }
 
 /// The first difference between the state after the transaction and `want`, or nothing. Every account and slot that either
-/// fixture state names or the transaction reached is compared. Only an account that exists but is empty goes unnoticed.
-priv fn state_diff(mut m: stiletto.evm.Machine, pre: Vec<Entry>, want: Vec<Entry>) -> str
+/// fixture state names or the transaction reached is compared, then the state root, which needs them all loaded.
+priv fn state_diff(mut m: stiletto.evm.Machine, pre: Vec<Entry>, want: Vec<Entry>, root: stiletto.codec.B256) -> str
     needs { stiletto.evm.StateAccess } fails { stiletto.evm.StateError }
 {
     load(mut m.world, pre)?
@@ -146,11 +138,14 @@ priv fn state_diff(mut m: stiletto.evm.Machine, pre: Vec<Entry>, want: Vec<Entry
             if s.1 != value { return "$who has ${stiletto.codec.quantity(s.1)} in slot ${stiletto.codec.quantity(s.0)}, expected ${stiletto.codec.quantity(value)}" }
         }
     }
+    let got = m.world.state_root()
+    if got != root { return "has state root ${got.hex()}, expected ${root.hex()}" }
     ""
 }
 
-/// Runs one case of a `state_test`. Empty when it passes: a transaction that should run has the gas, status, logs and state
-/// the fixture gives, and one that should be refused is, for the reason the fixture gives and without touching the state.
+/// Runs one case of a `state_test`. Empty when it passes: a transaction that should run has the gas, status, receipt, logs,
+/// state and state root the fixture gives, and one that should be refused is, for the reason the fixture gives and without
+/// touching the state.
 priv fn run_case(t: std.json.Cursor, case: std.json.Cursor, fork: stiletto.codec.Fork, fork_name: str) -> str
     fails { stiletto.codec.BadJson, stiletto.evm.StateError }
 {
@@ -177,6 +172,7 @@ priv fn run_case(t: std.json.Cursor, case: std.json.Cursor, fork: stiletto.codec
                             if done.gas_used != gas { return "used ${done.gas_used} gas, expected $gas" }
                             let ok = stiletto.codec.need(r, "status")?.as_bool() catch { _ => fail stiletto.codec.BadJson { what: "status" } }
                             if done.status.is_success() != ok { return "ended ${done.status}, expected success to be $ok" }
+                            if stiletto.codec.rlp.encode_receipt(tx.ty, ok, gas, logs) != stiletto.codec.read_data(stiletto.codec.need(r, "rlp")?, "rlp")? { return "receipt differs" }
                         }
                     }
                 }
@@ -188,6 +184,6 @@ priv fn run_case(t: std.json.Cursor, case: std.json.Cursor, fork: stiletto.codec
         for name in refused { if expected.contains(name) { known = true } }
         if !refused.is_empty() && !known { return "refused for ${refused[0]}, expected ${if expected.is_empty() { "success" } else { expected }}" }
         if logs_hash(logs) != stiletto.codec.read_b256(stiletto.codec.need(case, "logs")?, "logs")? { return "logs differ" }
-        state_diff(mut m, pre, want)?
+        state_diff(mut m, pre, want, stiletto.codec.read_b256(stiletto.codec.need(case, "hash")?, "hash")?)?
     }
 }

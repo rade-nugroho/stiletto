@@ -70,12 +70,12 @@ pub fn max_gas_limit(fork: stiletto.codec.Fork) -> u64 {
 }
 
 /// The checks that need no state.
-priv fn check_static(tx: stiletto.codec.Transaction, from: stiletto.codec.Address, env: BlockEnv) -> Option<Invalid> {
+priv fn check_static(tx: stiletto.codec.Transaction, from: stiletto.codec.Address, env: BlockEnv, rollup: bool) -> Option<Invalid> {
     let newest: u8 = if env.fork.at_least(.Prague) { 4 } else if env.fork.at_least(.Cancun) { 3 } else { 2 }
     if tx.ty > newest { return .Some(.TypeNotSupported) }
     if tx.chain_id is .Some(id) && id != env.chain_id { return .Some(.WrongChain) }
     let amsterdam = env.fork.at_least(.Amsterdam)
-    if tx.gas_limit > max_gas_limit(env.fork) { return .Some(.GasAboveCap) }
+    if tx.gas_limit > max_gas_limit(env.fork) && !rollup { return .Some(.GasAboveCap) }
     if tx.priority_fee.gt(tx.max_fee) { return .Some(.PriorityAboveMax) }
     if tx.to is .None && env.fork.at_least(.Shanghai) && tx.data.len() > (if amsterdam { MAX_INIT_CODE_NOW } else { MAX_INIT_CODE }) { return .Some(.InitCodeTooLarge) }
     let (gas, floor) = intrinsic_gas(tx, from, env.fork)
@@ -95,7 +95,7 @@ priv fn check_static(tx: stiletto.codec.Transaction, from: stiletto.codec.Addres
         if tx.to is .None { return .Some(.SetCodeCreate) }
         if tx.authorizations.is_empty() { return .Some(.AuthorizationsNone) }
     }
-    if tx.max_fee.lt(env.base_fee) { return .Some(.FeeBelowBase) }
+    if tx.max_fee.lt(env.base_fee) && !(rollup && tx.max_fee.is_zero()) { return .Some(.FeeBelowBase) }
     .None
 }
 
@@ -187,7 +187,7 @@ pub fn Machine.apply<P: Probe>(mut m: Machine, env: BlockEnv, tx: stiletto.codec
 priv fn apply_whole<P: Probe>(mut m: Machine, env: BlockEnv, tx: stiletto.codec.Transaction, from: stiletto.codec.Address, mut p: P)
     -> Result<Applied, Invalid> needs { StateAccess } fails { StateError }
 {
-    if check_static(tx, from, env) is .Some(why) { return .Err(why) }
+    if check_static(tx, from, env, m.rollup) is .Some(why) { return .Err(why) }
     if check_sender(mut m, tx, from)? is .Some(why) { return .Err(why) }
 
     let price = effective_gas_price(tx, env.base_fee)
@@ -198,6 +198,7 @@ priv fn apply_whole<P: Probe>(mut m: Machine, env: BlockEnv, tx: stiletto.codec.
 
     let _ = warm_account(mut m.world, from)?
     if env.fork.at_least(.Shanghai) { let _ = warm_account(mut m.world, env.beneficiary)? }
+    for i in 0..m.warm.len() { let _ = warm_account(mut m.world, m.warm[i])? }
     for item in tx.access_list {
         let _ = warm_account(mut m.world, item.address)?
         for k in item.keys { let _ = warm_slot(mut m.world, item.address, k)? }
@@ -244,6 +245,7 @@ priv fn send_whole<P: Probe>(mut m: Machine, env: BlockEnv, c: Call, mut p: P) -
     let nonce = m.world.nonce(c.from)?
     let _ = warm_account(mut m.world, c.from)?
     if env.fork.at_least(.Shanghai) { let _ = warm_account(mut m.world, env.beneficiary)? }
+    for i in 0..m.warm.len() { let _ = warm_account(mut m.world, m.warm[i])? }
     let out = if m.world.balance(c.from)?.lt(c.value) {
         Outcome { status: .Halted(.InsufficientBalance), gas_left: c.gas, output: [] }
     } else {

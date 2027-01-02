@@ -96,13 +96,13 @@ impl Visitor for Scan {
             0xf1 => {
                 v.traits.calls = true
                 if !locked(p) { v.traits.locked = false }
-                if peek(p, 1) is .Input && !p.guarded {
+                if plain(peek(p, 1)) is .Input && !p.guarded {
                     add(mut v, "controlled-call", .Medium, p.pc, "CALL to an address taken from the call data, without a test of the caller")
                 }
             }
             0x55 => {
                 v.traits.writes = true
-                if peek(p, 0) is .Input && !p.guarded { add(mut v, "controlled-storage-slot", .High, p.pc, "SSTORE to a slot taken straight from the call data") }
+                if plain(peek(p, 0)) is .Input && !p.guarded { add(mut v, "controlled-storage-slot", .High, p.pc, "SSTORE to a slot taken straight from the call data") }
                 if p.called { add(mut v, "write-after-call", .Medium, p.pc, "SSTORE after an external call, and no lock recognised: reentrancy?") }
             }
             // A new contract is a change, and raises the nonce.
@@ -154,6 +154,7 @@ pub fn scan(code: [u8]) -> Report {
     let body = code
     let targets = jump_targets(body)
     let budget = SCAN_STEPS
+    let closer = SCAN_STEPS
     let found = find_functions(body, targets, mut budget)
     let findings: Vec<Finding> = []
     let list: Vec<Traits> = []
@@ -161,14 +162,23 @@ pub fn scan(code: [u8]) -> Report {
     for i in 0..found.found.len() {
         let e = found.found[i]
         let s = new_scan(.Some(e.selector), fresh(e.selector, e.pc))
-        if !walk(body, targets, found.paths[i].clone(), mut s, mut budget) { whole = false }
+        let seen = walk(body, targets, found.paths[i].clone(), false, mut s, mut budget)
+        // A lock may have been forgotten. What a closer look says counts only when it saw everything.
+        if s.traits.calls && !s.traits.locked {
+            let close = new_scan(.Some(e.selector), fresh(e.selector, e.pc))
+            if walk(body, targets, found.paths[i].clone(), true, mut close, mut closer) {
+                s = close
+                seen = true
+            }
+        }
+        if !seen { whole = false }
         report_dropped(mut s)
         list.push(s.traits)
         for f in s.findings { merge(mut findings, f) }
     }
     // The dispatcher itself and what it falls through to.
     let rest = new_scan(.None, fresh(0, 0))
-    if !walk(body, targets, entry_path(), mut rest, mut budget) { whole = false }
+    if !walk(body, targets, entry_path(), false, mut rest, mut budget) { whole = false }
     report_dropped(mut rest)
     for f in rest.findings { merge(mut findings, f) }
     let solc = if meta is .Some(m) { m.solc.clone() } else { Option<str>.None }

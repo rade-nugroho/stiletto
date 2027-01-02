@@ -3,11 +3,11 @@ namespace stiletto.mcp
 // What a Foundry invariant test wants to be called: the contracts it names, or all that setUp() made.
 
 /// Contracts made while a test was set up, with the code that made each.
-priv struct Births { open: Vec<Option<Vec<u8>>>, places: Vec<stiletto.codec.Address>, made: Vec<(stiletto.codec.Address, Vec<u8>)> }
+priv struct Births { open: Vec<Option<Vec<u8>>>, places: Vec<stiletto.codec.Address>, made: Vec<(stiletto.codec.Address, Vec<u8>)>, hashed: stiletto.evm.Preimages }
 
 impl stiletto.evm.Probe for Births {
-    fn wants_steps() -> bool { false }
-    fn step(mut _p: Self, _f: stiletto.evm.Frame, _pc: u64, _op: u8, _gas: u64, _depth: u64) {}
+    fn wants_steps() -> bool { true }
+    fn step(mut p: Self, f: stiletto.evm.Frame, _pc: u64, op: u8, _gas: u64, _depth: u64) { p.hashed.note(f, op) }
     fn enter(mut p: Self, e: stiletto.evm.Entering) {
         if e.kind is .SelfDestruct { return }
         p.open.push(if e.kind is .Create | .Create2 { .Some(e.input.to_vec()) } else { .None })

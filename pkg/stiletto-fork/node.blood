@@ -1,15 +1,16 @@
 namespace stiletto.fork
 
 // A local chain that answers JSON-RPC: empty, or on top of a remote block. Every transaction is mined at once in a block
-// of its own, and any account may send.
+// of its own, and any account may send. The state after each block is kept.
 
-/// Foundry's and Hardhat's development accounts, whose private keys are public.
-priv const DEV_ACCOUNTS: [str; 10] = [
-    "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266", "0x70997970c51812dc3a010c7d01b50e0d17dc79c8", "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc"
-    "0x90f79bf6eb2c4f870365e785982e1f101e93b906", "0x15d34aaf54267db7d7c367839aaf71a00a2c6a65", "0x9965507d1a55bcc2695c58ba16fb37d819b0a4dc"
-    "0x976ea74026e726554db657fa54763abd0c3a0aa9", "0x14dc79964da2c08b23698b3d3cc7ca32193d9955", "0x23618e81e3f5cdf7f54c3d65f7fbc0abf5b21e8f"
-    "0xa0ee7a142d267c1f36714e4a8f75612f20a79720"
-]
+/// The phrase behind Foundry's and Hardhat's development accounts. It is public, and so are their keys.
+pub const DEV_PHRASE: str = "test test test test test test test test test test test junk"
+
+priv const DEPLOYER_AT: str = "0x4e59b44847b379578588920ca78fbf26c0b4956c"
+priv const DEPLOYER: str = "0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe03601600081602082378035828234f58015156039578182fd5b8082525050506014600cf3"
+
+/// An account the node signs for.
+priv struct Signer { address: stiletto.codec.Address, secret: uint.U256 }
 
 priv struct Mined {
     tx: stiletto.codec.Transaction
@@ -18,12 +19,19 @@ priv struct Mined {
     price: uint.U256
     applied: stiletto.evm.Applied
     trace: stiletto.evm.CallTracer
+    /// For the data, on the OP Stack.
+    data_fee: Option<uint.U256>
 }
 
 /// A block made here; transaction `i` of the node is in block `i`.
 @derive(Copy)
 priv struct LocalBlock {
     number: u64, hash: stiletto.codec.B256, parent: stiletto.codec.B256, time: u64, base_fee: uint.U256, tx: Option<u64>
+    env: stiletto.evm.BlockEnv
+    /// After it.
+    state: stiletto.evm.Snapshot
+    /// Of the state; zero on a forked chain, of which most is not here.
+    root: stiletto.codec.B256
 }
 
 priv struct Saved { state: stiletto.evm.Snapshot, blocks: u64, txs: u64, env: stiletto.evm.BlockEnv, used: u64 }
@@ -43,22 +51,37 @@ pub struct Node {
     priv saved: Vec<Saved>
     /// Set for the next block only.
     priv next_time: Option<u64>
+    priv signers: Vec<Signer>
+    /// The state the chain began with.
+    priv start: stiletto.evm.Snapshot
+    priv start_root: stiletto.codec.B256
+    /// What a rollup charges, taken from the block this grows from.
+    priv like: Option<RemoteBlock>
 }
 
-pub fn Node.new(key: std.crypto.SipKey, env: stiletto.evm.BlockEnv, used: u64, base: Pin, upstream: Option<str>) -> Node
+/// `secrets` are the keys of the accounts it gives ether to and signs for. `like` is the remote block, if it is a rollup's.
+pub fn Node.new(key: std.crypto.SipKey, env: stiletto.evm.BlockEnv, used: u64, base: Pin, upstream: Option<str>, secrets: Vec<uint.U256>, like: Option<RemoteBlock>) -> Node
     needs { stiletto.evm.StateAccess } fails { stiletto.evm.StateError }
 {
     let m = stiletto.evm.Machine.new(key)
     m.any_sender = true
-    for a in DEV_ACCOUNTS {
-        let address = stiletto.codec.address_from_hex(a) ?? stiletto.codec.Address.ZERO
+    let signers: Vec<Signer> = []
+    for secret in secrets {
+        let .Ok(public) = try stiletto.crypto.public_key(secret) else { continue }
+        let address = public.address()
+        signers.push(Signer { address, secret })
         m.world.set_balance(address, uint.U256.from_u64(10_000).wrapping_mul(uint.U256.from_u64(1_000_000_000_000_000_000)))?
         // On public chains these accounts are delegated to sweepers.
         m.world.set_code(address, [])?
     }
+    // The deployer that forge and others expect at one address on every chain, for CREATE2.
+    if upstream is .None { m.world.set_code(stiletto.codec.address_from_hex(DEPLOYER_AT) ?? stiletto.codec.Address.ZERO, stiletto.codec.from_hex(DEPLOYER) ?? [])? }
     let _ = m.world.finish_tx()
     m.world.set_block_hash(base.number, base.hash)
-    Node { m, env, used, base, base_env: env, upstream: upstream.clone(), blocks: [], txs: [], saved: [], next_time: .None }
+    if like is .Some(b) { b.furnish(mut m)? }
+    let start = m.world.snapshot()
+    let start_root = if upstream is .None { m.world.state_root() } else { stiletto.codec.B256.ZERO }
+    Node { m, env, used, base, base_env: env, upstream: upstream.clone(), blocks: [], txs: [], saved: [], next_time: .None, signers, start, start_root, like: like.clone() }
 }
 
 // ---- errors and parameters ----
@@ -102,12 +125,6 @@ priv fn read_asked(c: std.json.Cursor) -> Asked fails { Fault } {
     for key in ["accessList", "authorizationList", "blobVersionedHashes"] {
         if (t.opt_field(key) ?? .None) is .Some(list) && counted(list) > 0 { fail fault(-32602, "$key is only taken in signed transactions") }
     }
-    // State and block overrides. Answering without them would be answering something else.
-    for i in 2..4 {
-        let .Some(given) = param(c, i) else { continue }
-        let o = given
-        if (o.next_field() ?? .None) is .Some(_) { fail fault(-32602, "overrides are not supported; use anvil_setCode, anvil_setBalance and the like with evm_snapshot") }
-    }
     try {
         let data: Vec<u8> = []
         if stiletto.codec.maybe(t, "input")? is .Some(v) { data = stiletto.codec.read_data(v, "input")? } else if stiletto.codec.maybe(t, "data")? is .Some(v) { data = stiletto.codec.read_data(v, "data")? }
@@ -141,6 +158,14 @@ priv fn next_env(n: Node) -> stiletto.evm.BlockEnv {
     e
 }
 
+/// The root of the state at `state`, which is the present one.
+priv fn root_of(n: Node, state: stiletto.evm.Snapshot) -> stiletto.codec.B256 {
+    if n.upstream is .Some(_) { return stiletto.codec.B256.ZERO }
+    let (last, root) = if n.blocks.is_empty() { (n.start, n.start_root) } else { (n.blocks[n.blocks.len() - 1].state, n.blocks[n.blocks.len() - 1].root) }
+    // Many blocks are empty, and working it out takes the whole state.
+    if last == state { root } else { n.m.world.state_root() }
+}
+
 /// Adds a block holding `tx`. Its hash stands for the block here and is not the hash of an RLP header.
 priv fn seal(mut n: Node, env: stiletto.evm.BlockEnv, tx: Option<u64>) {
     let parent = head_hash(n)
@@ -149,7 +174,9 @@ priv fn seal(mut n: Node, env: stiletto.evm.BlockEnv, tx: Option<u64>) {
     b.push_u64_be(env.timestamp)
     if tx is .Some(i) { b.push_bytes(n.txs[i].hash.bytes) }
     let hash = stiletto.codec.keccak(b)
-    n.blocks.push(LocalBlock { number: env.number, hash, parent, time: env.timestamp, base_fee: env.base_fee, tx })
+    let state = n.m.world.snapshot()
+    let root = root_of(n, state)
+    n.blocks.push(LocalBlock { number: env.number, hash, parent, time: env.timestamp, base_fee: env.base_fee, tx, env, state, root })
     n.used = if tx is .Some(i) { n.txs[i].applied.block_gas } else { 0 }
     n.m.world.set_block_hash(env.number, hash)
     n.env = env
@@ -157,24 +184,62 @@ priv fn seal(mut n: Node, env: stiletto.evm.BlockEnv, tx: Option<u64>) {
 }
 
 priv fn run_mined(mut n: Node, tx: stiletto.codec.Transaction, from: stiletto.codec.Address, hash: stiletto.codec.B256) -> stiletto.codec.B256
-    needs { stiletto.evm.StateAccess } fails { Fault, stiletto.evm.StateError }
+    needs { stiletto.evm.StateAccess, http.Client, std.sys.Clock } fails { Fault, stiletto.evm.StateError }
 {
     let env = next_env(n)
     if tx.gas_limit > std.num.min(env.gas_limit, MOST_GAS) { fail fault(-32003, "transaction refused: its gas limit is above the block's") }
     let t = stiletto.evm.CallTracer.new()
-    match n.m.apply(env, tx, from, mut t)? {
+    let data_fee: Option<uint.U256> = .None
+    let done = if n.like is .Some(b) {
+        let here = b.clone()
+        here.env = env
+        here.transactions = [RemoteTx { tx: tx.clone(), from, hash, foreign: false, l1_gas: l1_gas_of(n, tx, from) }]
+        data_fee = here.data_fee(0)
+        let out = run_one(mut n.m, here, 0, mut t)?
+        n.m.rollup = false
+        out
+    } else { n.m.apply(env, tx, from, mut t)? }
+    match done {
         .Err(why) => fail fault(-32003, "transaction refused: $why")
         .Ok(applied) => {
-            n.txs.push(Mined { tx: tx.clone(), from, hash, price: stiletto.evm.effective_gas_price(tx, env.base_fee), applied: applied.clone(), trace: t })
-            seal(mut n, env, .Some(n.txs.len() - 1))
+            n.txs.push(Mined { tx: tx.clone(), from, hash, price: stiletto.evm.effective_gas_price(tx, env.base_fee), applied: applied.clone(), trace: t, data_fee })
+            move_on(mut n, env, .Some(n.txs.len() - 1))?
             hash
         }
     }
 }
 
-priv fn send_asked(mut n: Node, a: Asked) -> stiletto.codec.B256 needs { stiletto.evm.StateAccess } fails { Fault, stiletto.evm.StateError } {
+/// Seals a block and lets Arbitrum's contract name the next.
+priv fn move_on(mut n: Node, env: stiletto.evm.BlockEnv, tx: Option<u64>) needs { stiletto.evm.StateAccess } fails { stiletto.evm.StateError } {
+    if n.like is .Some(b) && b.l1_number is .Some(_) {
+        let here = b.clone()
+        here.env = env
+        here.env.number += 1
+        here.furnish(mut n.m)?
+    }
+    seal(mut n, env, tx)
+}
+
+priv fn l1_gas_asked(n: Node, p: std.json.Cursor) -> u64 needs { http.Client, std.sys.Clock } fails { Fault } {
+    let .Some(b) = n.like else { return 0 }
+    let .Some(url) = n.upstream else { return 0 }
+    if b.l1_number is .None { return 0 }
+    let a = read_asked(p)?
+    ask_l1_gas(url, a.from, a.to, a.data, by_hash(n.base)) ?? 0
+}
+
+/// What Arbitrum would take for posting the transaction, which only its node can say. 0 when it does not.
+priv fn l1_gas_of(n: Node, tx: stiletto.codec.Transaction, from: stiletto.codec.Address) -> u64 needs { http.Client, std.sys.Clock } {
+    let .Some(b) = n.like else { return 0 }
+    let .Some(url) = n.upstream else { return 0 }
+    if b.l1_number is .None { return 0 }
+    ask_l1_gas(url, from, tx.to, tx.data, by_hash(n.base)) ?? 0
+}
+
+/// The transaction asked for, with what was left out filled in.
+priv fn transaction_of(mut n: Node, a: Asked) -> stiletto.codec.Transaction needs { stiletto.evm.StateAccess } fails { Fault, stiletto.evm.StateError } {
     let nonce = a.nonce ?? n.m.world.nonce(a.from)?
-    let gas = if a.gas is .Some(g) { g } else { estimate(mut n, a)? }
+    let gas = if a.gas is .Some(g) { g } else { estimate(mut n, a, next_env(n))? }
     let fee = next_env(n).base_fee
     let tip = a.tip ?? uint.U256.ZERO
     let price = a.price ?? fee.saturating_add(tip)
@@ -182,6 +247,24 @@ priv fn send_asked(mut n: Node, a: Asked) -> stiletto.codec.B256 needs { stilett
         ty: 2, chain_id: .Some(n.env.chain_id), nonce, max_fee: price, priority_fee: tip, gas_limit: gas, to: a.to, value: a.value, data: a.data.clone()
         access_list: [], max_blob_fee: uint.U256.ZERO, blob_hashes: [], authorizations: [], y_parity: 0, r: uint.U256.ZERO, s: uint.U256.ZERO
     }
+    tx
+}
+
+priv fn secret_of(n: Node, a: stiletto.codec.Address) -> Option<uint.U256> {
+    for x in n.signers { if x.address == a { return .Some(x.secret) } }
+    .None
+}
+
+/// Signs when the sender is one of the node's own accounts.
+priv fn sign_for(n: Node, mut tx: stiletto.codec.Transaction, from: stiletto.codec.Address) -> bool {
+    let .Some(secret) = secret_of(n, from) else { return false }
+    (try stiletto.crypto.sign_transaction(mut tx, secret)) is .Ok(_)
+}
+
+priv fn send_asked(mut n: Node, a: Asked) -> stiletto.codec.B256 needs { stiletto.evm.StateAccess, http.Client, std.sys.Clock } fails { Fault, stiletto.evm.StateError } {
+    let tx = transaction_of(mut n, a)?
+    if a.gas is .None { tx.gas_limit += l1_gas_of(n, tx, a.from) }
+    if sign_for(n, mut tx, a.from) { return run_mined(mut n, tx, a.from, stiletto.codec.rlp.tx_hash(tx))? }
     // Nobody signed it, so the sender goes into the hash to keep two senders' equal transactions apart.
     let b: Vec<u8> = stiletto.codec.rlp.encode_tx(tx)
     b.push_bytes(a.from.bytes)
@@ -204,8 +287,7 @@ priv fn reverted(a: stiletto.evm.Applied) -> Fault {
 }
 
 /// The smallest gas limit that succeeds, by bisection.
-priv fn estimate(mut n: Node, a: Asked) -> u64 needs { stiletto.evm.StateAccess } fails { Fault, stiletto.evm.StateError } {
-    let env = next_env(n)
+priv fn estimate(mut n: Node, a: Asked, env: stiletto.evm.BlockEnv) -> u64 needs { stiletto.evm.StateAccess } fails { Fault, stiletto.evm.StateError } {
     let blind = stiletto.evm.Blind {}
     let shape = stiletto.codec.Transaction {
         max_fee: uint.U256.ZERO, priority_fee: uint.U256.ZERO, gas_limit: 0, to: a.to, value: a.value, data: a.data.clone(), access_list: []
@@ -228,8 +310,6 @@ priv fn estimate(mut n: Node, a: Asked) -> u64 needs { stiletto.evm.StateAccess 
 }
 
 // ---- output ----
-
-priv const ZERO_HASH: str = "0x0000000000000000000000000000000000000000000000000000000000000000"
 
 priv fn field_num(mut w: std.json.Writer, name: str, x: u64) { w.field_str(name, stiletto.codec.quantity_u64(x)) }
 
@@ -336,6 +416,7 @@ priv fn write_receipt(n: Node, i: u64, mut w: std.json.Writer) {
     if t.applied.created is .Some(a) { w.field_str("contractAddress", a.hex()) } else { w.field_null("contractAddress") }
     field_num(mut w, "gasUsed", t.applied.gas_used)
     field_num(mut w, "cumulativeGasUsed", t.applied.gas_used)
+    if t.data_fee is .Some(x) { w.field_str("l1Fee", stiletto.codec.quantity(x)) }
     w.field_str("effectiveGasPrice", stiletto.codec.quantity(t.price))
     w.field_str("logsBloom", stiletto.codec.to_hex(stiletto.codec.logs_bloom(t.applied.logs)))
     w.key("logs")
@@ -345,7 +426,7 @@ priv fn write_receipt(n: Node, i: u64, mut w: std.json.Writer) {
     w.end_object()
 }
 
-/// Roots are zero: this chain keeps no trie.
+/// A transaction that nobody signed is in the transactions' root with an empty signature.
 priv fn write_block(n: Node, b: LocalBlock, full: bool, mut w: std.json.Writer) {
     let used: u64 = if b.tx is .Some(i) { n.txs[i].applied.block_gas } else { 0 }
     let logs: Vec<stiletto.codec.Log> = if b.tx is .Some(i) { n.txs[i].applied.logs.clone() } else { [] }
@@ -355,7 +436,13 @@ priv fn write_block(n: Node, b: LocalBlock, full: bool, mut w: std.json.Writer) 
     w.field_str("parentHash", b.parent.hex())
     w.field_str("sha3Uncles", "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347")
     w.field_str("miner", n.env.beneficiary.hex())
-    for root in ["stateRoot", "transactionsRoot", "receiptsRoot"] { w.field_str(root, ZERO_HASH) }
+    w.field_str("stateRoot", b.root.hex())
+    let (txs, receipts): (Vec<Vec<u8>>, Vec<Vec<u8>>) = if b.tx is .Some(i) {
+        let t = n.txs[i]
+        ([stiletto.codec.rlp.encode_tx(t.tx)], [stiletto.codec.rlp.encode_receipt(t.tx.ty, t.applied.status.is_success(), t.applied.gas_used, t.applied.logs)])
+    } else { ([], []) }
+    w.field_str("transactionsRoot", stiletto.codec.trie.ordered_root(txs).hex())
+    w.field_str("receiptsRoot", stiletto.codec.trie.ordered_root(receipts).hex())
     w.field_str("logsBloom", stiletto.codec.to_hex(stiletto.codec.logs_bloom(logs)))
     w.field_str("difficulty", "0x0")
     field_num(mut w, "gasLimit", n.env.gas_limit)
@@ -378,12 +465,13 @@ priv fn write_block(n: Node, b: LocalBlock, full: bool, mut w: std.json.Writer) 
 
 /// The block before the first local one, when there is no remote to ask.
 priv fn first_block(n: Node) -> LocalBlock {
-    LocalBlock { number: n.base.number, hash: n.base.hash, parent: stiletto.codec.B256.ZERO, time: n.base_env.timestamp, base_fee: n.base_env.base_fee, tx: .None }
+    LocalBlock { number: n.base.number, hash: n.base.hash, parent: stiletto.codec.B256.ZERO, time: n.base_env.timestamp, base_fee: n.base_env.base_fee, tx: .None, env: n.base_env, state: n.start, root: n.start_root }
 }
 
 // ---- methods ----
 
-priv enum Where { Head, Local(u64), Older, Future }
+/// `First` is the block an empty chain began with.
+priv enum Where { Head, Local(u64), First, Older, Future }
 
 /// Which block a parameter names.
 priv fn where_of(n: Node, p: Option<std.json.Cursor>) -> Where fails { Fault } {
@@ -395,7 +483,7 @@ priv fn where_of(n: Node, p: Option<std.json.Cursor>) -> Where fails { Fault } {
     let s = c.as_str() catch { _ => fail bad_params("block") }
     match s {
         "latest" | "pending" | "safe" | "finalized" => return .Head
-        "earliest" => return .Older
+        "earliest" => return if n.upstream is .None { if n.blocks.is_empty() { .Head } else { .First } } else { .Older }
         _ => {}
     }
     let x = stiletto.codec.parse_word(s) catch { _ => fail bad_params("block") }
@@ -404,20 +492,98 @@ priv fn where_of(n: Node, p: Option<std.json.Cursor>) -> Where fails { Fault } {
             if n.blocks[i].hash.to_word() == x { return if i + 1 == n.blocks.len() { .Head } else { .Local(i) } }
         }
         if x == n.base.hash.to_word() && n.blocks.is_empty() { return .Head }
-        return .Older
+        return if x == n.base.hash.to_word() && n.upstream is .None { .First } else { .Older }
     }
     let number = x.to_u64_saturating()
     if number == n.env.number { return .Head }
     if number > n.env.number { return .Future }
-    if number > n.base.number { .Local(number - n.base.number - 1) } else { .Older }
+    if number > n.base.number { .Local(number - n.base.number - 1) } else if number == n.base.number && n.upstream is .None { .First } else { .Older }
 }
 
-/// The state of earlier local blocks is gone.
-priv fn newest_only(w: Where) fails { Fault } {
-    match w {
-        .Local(_) | .Older => fail fault(-32000, "state is kept for the newest block only")
+/// What contracts see: on Arbitrum the number is that of a block of Ethereum.
+priv fn seen(n: Node, env: stiletto.evm.BlockEnv) -> stiletto.evm.BlockEnv {
+    let e = env
+    if n.like is .Some(b) && b.l1_number is .Some(l1) { e.number = l1 }
+    e
+}
+
+/// Answers a question about the state at a block, and comes back to the newest.
+priv fn look_at(mut n: Node, at: Where, method: str, p: std.json.Cursor) -> str needs { stiletto.evm.StateAccess } fails { Fault, stiletto.evm.StateError } {
+    let (state, env) = match at {
+        .Head => return look(mut n, method, p, n.env)?
+        .Local(i) => (n.blocks[i].state, n.blocks[i].env)
+        .First => (n.start, n.base_env)
+        .Older => fail fault(-32000, "no state from before block ${n.base.number} is here")
         .Future => fail fault(-32001, "no such block yet")
-        .Head => ()
+    }
+    let later = n.m.world.rewind(state)
+    let out = look(mut n, method, p, env) catch {
+        Fault { code, message, data } => {
+            n.m.world.forward(later)
+            fail Fault { code, message: message.clone(), data: data.clone() }
+        }
+        stiletto.evm.StateError { what } => {
+            n.m.world.forward(later)
+            fail stiletto.evm.StateError { what: what.clone() }
+        }
+    }
+    n.m.world.forward(later)
+    out
+}
+
+/// Answers from the state the node is in now.
+priv fn look(mut n: Node, method: str, p: std.json.Cursor, env: stiletto.evm.BlockEnv) -> str needs { stiletto.evm.StateAccess } fails { Fault, stiletto.evm.StateError } {
+    match method {
+        "eth_getBalance" => return quantity_result(n.m.world.balance(address_at(p, 0)?)?)
+        "eth_getTransactionCount" => return quantity_result(uint.U256.from_u64(n.m.world.nonce(address_at(p, 0)?)?))
+        "eth_getCode" => return text_result(stiletto.codec.to_hex(n.m.world.code(address_at(p, 0)?)?.bytes))
+        "eth_getStorageAt" => return text_result(stiletto.codec.B256.from_word(n.m.world.storage(address_at(p, 0)?, word_at(p, 1, "slot")?)?).hex())
+        _ => ()
+    }
+    let changes = Overrides {}
+    let options = param(p, 2)
+    let tracing = method == "debug_traceCall"
+    try {
+        // `debug_traceCall` has them among its options.
+        let (accounts, block) = if tracing {
+            if options is .Some(o) { (stiletto.codec.maybe(o, "stateOverrides")?, stiletto.codec.maybe(o, "blockOverrides")?) } else { (Option<std.json.Cursor>.None, Option<std.json.Cursor>.None) }
+        } else { (options, param(p, 3)) }
+        if accounts is .Some(o) { changes = read_overrides(o)? }
+        if block is .Some(o) { changes.read_block(o)? }
+    } catch { e => fail bad_params(e.what) }
+    if tracing { call_tracer_only(options)? }
+    let a = read_asked(p)?
+    let before = n.m.world.snapshot()
+    let here = changes.env(seen(n, env))
+    let out = looked(mut n, method, a, changes, here) catch {
+        Fault { code, message, data } => {
+            n.m.world.restore(before)
+            fail Fault { code, message: message.clone(), data: data.clone() }
+        }
+        stiletto.evm.StateError { what } => {
+            n.m.world.restore(before)
+            fail stiletto.evm.StateError { what: what.clone() }
+        }
+    }
+    n.m.world.restore(before)
+    out
+}
+
+priv fn looked(mut n: Node, method: str, a: Asked, changes: Overrides, env: stiletto.evm.BlockEnv) -> str needs { stiletto.evm.StateAccess } fails { Fault, stiletto.evm.StateError } {
+    changes.apply(mut n.m)?
+    match method {
+        "eth_estimateGas" => quantity_result(uint.U256.from_u64(estimate(mut n, a, env)?))
+        "debug_traceCall" => {
+            let t = stiletto.evm.CallTracer.new()
+            let _ = n.m.simulate(env, call_of(a, a.gas ?? 30_000_000, env.base_fee), mut t)?
+            written() { mut w => t.write(mut w) }
+        }
+        _ => {
+            let blind = stiletto.evm.Blind {}
+            let out = n.m.simulate(env, call_of(a, a.gas ?? 30_000_000, env.base_fee), mut blind)?
+            if !out.status.is_success() { fail reverted(out) }
+            text_result(stiletto.codec.to_hex(out.output))
+        }
     }
 }
 
@@ -443,7 +609,7 @@ priv fn call_tracer_only(options: Option<std.json.Cursor>) fails { Fault } {
     if name != "callTracer" { fail fault(-32602, "only {\"tracer\":\"callTracer\"} is supported") }
 }
 
-/// `debug_traceCall` takes tracer options where `eth_call` takes overrides.
+/// The first parameter alone.
 priv fn text_of_first(p: std.json.Cursor) -> str fails { Fault } {
     let .Some(t) = param(p, 0) else { fail bad_params("transaction") }
     "[${std.text.from_utf8_lossy(t.raw() catch { _ => fail bad_params("transaction") })}]"
@@ -510,41 +676,53 @@ priv fn answer(mut n: Node, method: str, p: std.json.Cursor) -> str
         }
         "eth_accounts" => written() { mut w =>
             w.begin_array()
-            for a in DEV_ACCOUNTS { w.str(a) }
+            for a in n.signers { w.str(a.address.hex()) }
             w.end_array()
         }
-        "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" | "eth_getStorageAt" => {
-            let at = where_of(n, param(p, if method == "eth_getStorageAt" { 2 } else { 1 }))?
-            if at is .Older && n.upstream is .Some(_) { return ask_upstream(n, method, p)? }
-            newest_only(at)?
-            let a = address_at(p, 0)?
-            match method {
-                "eth_getBalance" => quantity_result(n.m.world.balance(a)?)
-                "eth_getTransactionCount" => quantity_result(uint.U256.from_u64(n.m.world.nonce(a)?))
-                "eth_getCode" => text_result(stiletto.codec.to_hex(n.m.world.code(a)?.bytes))
-                _ => text_result(stiletto.codec.B256.from_word(n.m.world.storage(a, word_at(p, 1, "slot")?)?).hex())
+        "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" | "eth_getStorageAt" | "eth_call" | "debug_traceCall" | "eth_estimateGas" => {
+            let named = param(p, if method == "eth_getStorageAt" { 2 } else { 1 })
+            // An estimate is for the next block unless one is named.
+            if method == "eth_estimateGas" && (named is .None || where_of(n, named)? is .Head) {
+                let gas = look(mut n, method, p, next_env(n))?
+                let l1 = l1_gas_asked(n, p)?
+                return if l1 == 0 { gas } else { quantity_result((stiletto.codec.read_u256(std.json.Cursor.new(gas), "gas") ?? uint.U256.ZERO).saturating_add(uint.U256.from_u64(l1))) }
             }
-        }
-        "eth_call" => {
-            let at = where_of(n, param(p, 1))?
+            let at = where_of(n, named)?
             if at is .Older && n.upstream is .Some(_) { return ask_upstream(n, method, p)? }
-            newest_only(at)?
-            let a = read_asked(p)?
-            let blind = stiletto.evm.Blind {}
-            let out = n.m.simulate(n.env, call_of(a, a.gas ?? 30_000_000, n.env.base_fee), mut blind)?
-            if !out.status.is_success() { fail reverted(out) }
-            text_result(stiletto.codec.to_hex(out.output))
+            look_at(mut n, at, method, p)?
         }
-        "debug_traceCall" => {
-            newest_only(where_of(n, param(p, 1))?)?
-            call_tracer_only(param(p, 2))?
-            let a = read_asked(std.json.Cursor.new(text_of_first(p)?))?
-            let t = stiletto.evm.CallTracer.new()
-            let _ = n.m.simulate(n.env, call_of(a, a.gas ?? 30_000_000, n.env.base_fee), mut t)?
-            written() { mut w => t.write(mut w) }
-        }
-        "eth_estimateGas" => quantity_result(uint.U256.from_u64(estimate(mut n, read_asked(p)?)?))
         "eth_sendTransaction" | "eth_sendUnsignedTransaction" => text_result(send_asked(mut n, read_asked(p)?)?.hex())
+        "eth_signTransaction" => {
+            let a = read_asked(p)?
+            let tx = transaction_of(mut n, a)?
+            if !sign_for(n, mut tx, a.from) { fail no_key(a.from) }
+            let raw = stiletto.codec.to_hex(stiletto.codec.rlp.encode_tx(tx))
+            text_result(raw)
+        }
+        // `eth_sign` names the account first, `personal_sign` the message.
+        "eth_sign" | "personal_sign" | "eth_signTypedData" | "eth_signTypedData_v4" => {
+            let first: u64 = if method == "personal_sign" { 1 } else { 0 }
+            let who = address_at(p, first)?
+            let .Some(what) = param(p, 1 - first) else { fail bad_params("message") }
+            let hash = if method == "eth_sign" || method == "personal_sign" {
+                stiletto.codec.personal_hash(stiletto.codec.read_data(what, "message") catch { _ => fail bad_params("message") })
+            } else {
+                // Some wallets send the document as text in the JSON, others as an object.
+                let text = what.as_str() catch { _ => std.text.from_utf8_lossy(what.raw() catch { _ => fail bad_params("typed data") }) }
+                let h = stiletto.codec.typed_data_hash(text) catch { e => fail bad_params("typed data at `${e.what}`") }
+                h.digest
+            }
+            let .Some(secret) = secret_of(n, who) else { fail no_key(who) }
+            let sig = stiletto.crypto.sign(hash, secret) catch { _ => fail no_key(who) }
+            text_result(stiletto.codec.to_hex(sig.to_bytes()))
+        }
+        "anvil_dumpState" | "hardhat_dumpState" => text_result(stiletto.codec.to_hex(std.bytes.of_str(dumped(n))))
+        "anvil_loadState" | "hardhat_loadState" => {
+            let .Some(raw) = param(p, 0) else { fail bad_params("state") }
+            let bytes = stiletto.codec.read_data(raw, "state") catch { _ => fail bad_params("state") }
+            load_state(mut n, bytes)?
+            "true"
+        }
         "eth_sendRawTransaction" => {
             let .Some(raw) = param(p, 0) else { fail bad_params("transaction") }
             let bytes = stiletto.codec.read_data(raw, "transaction") catch { _ => fail bad_params("transaction") }
@@ -567,7 +745,7 @@ priv fn answer(mut n: Node, method: str, p: std.json.Cursor) -> str
             let b = match where_of(n, param(p, 0))? {
                 .Head => if n.blocks.is_empty() { Option<LocalBlock>.None } else { Option.Some(n.blocks[n.blocks.len() - 1]) }
                 .Local(i) => Option.Some(n.blocks[i])
-                .Older | .Future => Option<LocalBlock>.None
+                .First | .Older | .Future => Option<LocalBlock>.None
             }
             if b is .Some(local) { return written() { mut w => write_block(n, local, full, mut w) } }
             if n.upstream is .None && !is_first(n, param(p, 0)) { return "null" }
@@ -603,7 +781,7 @@ priv fn answer(mut n: Node, method: str, p: std.json.Cursor) -> str
             let apart: u64 = if method != "evm_mine" && param(p, 1) is .Some(_) { word_at(p, 1, "interval")?.to_u64_saturating() } else { 0 }
             for _ in 0..count {
                 if apart > 0 { n.next_time = .Some(later(n, uint.U256.from_u64(n.env.timestamp.saturating_add(apart)))?) }
-                seal(mut n, next_env(n), .None)
+                move_on(mut n, next_env(n), .None)?
             }
             if method == "evm_mine" { text_result("0x0") } else { "null" }
         }
@@ -641,6 +819,74 @@ priv fn answer(mut n: Node, method: str, p: std.json.Cursor) -> str
         "anvil_impersonateAccount" | "hardhat_impersonateAccount" | "anvil_stopImpersonatingAccount" | "hardhat_stopImpersonatingAccount"
             | "anvil_autoImpersonateAccount" => "null"
         _ => fail fault(-32601, "no method $method")
+    }
+}
+
+priv fn no_key(a: stiletto.codec.Address) -> Fault { fault(-32000, "no key for ${a.hex()} here: it may send, which needs no signature, but not sign") }
+
+/// The state as JSON, in the form of anvil's dumps. Of a forked chain it has only what was read or changed.
+priv fn dumped(n: Node) -> str {
+    written() { mut w =>
+        w.begin_object()
+        w.key("block")
+        w.begin_object()
+        w.field_str("number", stiletto.codec.quantity_u64(n.env.number))
+        w.field_str("timestamp", stiletto.codec.quantity_u64(n.env.timestamp))
+        w.field_str("basefee", stiletto.codec.quantity(n.env.base_fee))
+        w.field_str("gas_limit", stiletto.codec.quantity_u64(n.env.gas_limit))
+        w.end_object()
+        w.key("accounts")
+        w.begin_object()
+        for a in n.m.world.touched() {
+            w.key(a.address.hex())
+            w.begin_object()
+            w.field_u64("nonce", a.nonce)
+            w.field_str("balance", stiletto.codec.quantity(a.balance))
+            w.field_str("code", stiletto.codec.to_hex(a.code))
+            w.key("storage")
+            w.begin_object()
+            for x in a.slots { if !x.1.is_zero() { w.field_str(stiletto.codec.B256.from_word(x.0).hex(), stiletto.codec.B256.from_word(x.1).hex()) } }
+            w.end_object()
+            w.end_object()
+        }
+        w.end_object()
+        w.end_object()
+    }
+}
+
+/// A dump, plain or as gzip makes it, which is how anvil writes them.
+priv const MOST_STATE: u64 = 256 * 1024 * 1024
+
+pub fn Node.load(mut n: Node, dump: [u8]) needs { stiletto.evm.StateAccess } fails { stiletto.evm.StateError } {
+    load_state(mut n, dump) catch {
+        Fault { message, .. } => fail stiletto.evm.StateError { what: message.clone() }
+        stiletto.evm.StateError { what } => fail stiletto.evm.StateError { what: what.clone() }
+    }
+}
+
+/// Puts the accounts of a dump over those here. The chain goes on from the block it is at.
+priv fn load_state(mut n: Node, dump: [u8]) needs { stiletto.evm.StateAccess } fails { Fault, stiletto.evm.StateError } {
+    let plain: Vec<u8> = if dump.len() > 2 && dump[0] == 0x1f && dump[1] == 0x8b { std.compress.gzip.decompress(dump, MOST_STATE) catch { _ => fail bad_params("state: not gzip") } } else { dump.to_vec() }
+    let accounts = (std.json.Cursor.new(plain).opt_field("accounts") ?? .None) ?? fail bad_params("state: no accounts")
+    let f = accounts
+    while (f.next_field() catch { _ => fail bad_params("state") }) is .Some(x) {
+        let a = stiletto.codec.address_from_hex(std.text.from_utf8_lossy(x.key_raw)) catch { _ => fail bad_params("state: address") }
+        let (nonce, balance, code, slots) = try {
+            let counted: Option<u64> = try stiletto.codec.need(x.value, "nonce")?.as_u64()
+            (counted ?? stiletto.codec.read_u64(stiletto.codec.need(x.value, "nonce")?, "nonce")?, stiletto.codec.read_u256(stiletto.codec.need(x.value, "balance")?, "balance")?
+            , if stiletto.codec.maybe(x.value, "code")? is .Some(c) { stiletto.codec.read_data(c, "code")? } else { [] }
+            , if stiletto.codec.maybe(x.value, "storage")? is .Some(c) { read_slots(c, "storage")? } else { [] })
+        } catch { e => fail bad_params("state: ${e.what}") }
+        n.m.world.clear_storage(a)?
+        n.m.world.set_nonce(a, nonce)?
+        n.m.world.set_balance(a, balance)?
+        n.m.world.set_code(a, code)?
+        for y in slots { n.m.world.set_storage(a, y.0, y.1)? }
+    }
+    let _ = n.m.world.finish_tx()
+    if n.blocks.is_empty() {
+        n.start = n.m.world.snapshot()
+        if n.upstream is .None { n.start_root = n.m.world.state_root() }
     }
 }
 
@@ -720,6 +966,7 @@ priv fn number_of_block(n: Node, w: Where) -> u64 {
     match w {
         .Head => n.env.number
         .Local(i) => n.blocks[i].number
+        .First => n.base.number
         .Older => 0
         .Future => std.u64.MAX
     }

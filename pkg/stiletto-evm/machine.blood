@@ -5,6 +5,10 @@ pub struct Machine {
     pub world: World
     /// Accept transactions from accounts with code, for impersonation (EIP-3607 refuses them).
     pub any_sender: bool = false
+    /// The transactions are a rollup's: its deposits pay nothing, and one may use more gas than Ethereum allows.
+    pub rollup: bool = false
+    /// Accounts that no transaction pays to reach first, beside those Ethereum has.
+    pub warm: Vec<stiletto.codec.Address> = []
     priv cheats: Cheats = Cheats {}
     /// Code ready to run, at the same positions as `World.codes`.
     priv programs: Vec<Code>

@@ -126,35 +126,39 @@ pub fn ask_all(url: str, calls: Vec<Ask>) -> Vec<str> needs { http.Client, std.s
 
 priv fn is_json(b: [u8]) -> bool { b.len() > 0 && (b[0] == '{' || b[0] == '[') }
 
-/// Calls per request when many answers are wanted at once.
+/// Most calls per request when many answers are wanted at once.
 priv const PER_BATCH: u64 = 100
 priv const MOST_AT_ONCE: u64 = 8
 
 /// How many requests a host takes at a time. Free ones punish a second with seconds of waiting, others gladly take
 /// eight, so this starts at one, doubles while all goes well, and after a refusal stays at one and leaves gaps.
 @derive(Copy)
-priv struct Pace { at_once: u64, most: u64, gap_ms: i64 }
+priv struct Pace { at_once: u64, most: u64, gap_ms: i64, batch: u64 }
 
-priv fn new_pace() -> Pace { Pace { at_once: 1, most: MOST_AT_ONCE, gap_ms: 0 } }
+priv fn new_pace() -> Pace { Pace { at_once: 1, most: MOST_AT_ONCE, gap_ms: 0, batch: PER_BATCH } }
+
+/// Calls that go in one request, and how often that was tried.
+@derive(Copy)
+priv struct Batch { from: u64, len: u64, tries: u64 }
 
 /// Answers to many independent questions. One that fails twice is `None`: this is for reading ahead.
 priv fn ask_ahead(url: str, calls: Vec<Ask>, mut pace: Pace) -> Vec<Option<str>> needs { http.Client, std.sys.Clock } {
     let out: Vec<Option<str>> = []
     for _ in calls { out.push(.None) }
-    // First calls of the batches still to send, and how often each was tried.
-    let waiting: std.VecDeque<(u64, u64)> = std.VecDeque.new()
+    let waiting: std.VecDeque<Batch> = std.VecDeque.new()
     let from: u64 = 0
     while from < calls.len() {
-        waiting.push_back((from, 0))
-        from += PER_BATCH
+        let len = std.num.min(pace.batch, calls.len() - from)
+        waiting.push_back(Batch { from, len, tries: 0 })
+        from += len
     }
     while !waiting.is_empty() {
-        let sent: Vec<(u64, u64)> = []
+        let sent: Vec<Batch> = []
         let requests: Vec<http.ClientRequest> = []
         while sent.len() < pace.at_once && waiting.pop_front() is .Some(b) {
             let w = std.json.Writer.new()
             w.begin_array()
-            for i in b.0..std.num.min(b.0 + PER_BATCH, calls.len()) { push_call(mut w, i, calls[i]) ?? () }
+            for i in b.from..b.from + b.len { push_call(mut w, i, calls[i]) ?? () }
             w.end_array()
             let body = move w.finish()
             requests.push(http.ClientRequest.post(url).with_json_body(body).with_max_response_bytes(MAX_REPLY).with_timeout(patience()))
@@ -167,12 +171,30 @@ priv fn ask_ahead(url: str, calls: Vec<Ask>, mut pace: Pace) -> Vec<Option<str>>
             if replies[k] is .Ok(r) && r.is_ok() && !is_rate_limit(r.bytes()) {
                 if take_answers(r.bytes(), calls, mut out) { continue }
             }
+            let b = sent[k]
+            // Each host has its own limit to what one request may hold.
+            if replies[k] is .Ok(r) && is_too_many(r.status, r.bytes()) && b.len > 1 {
+                pace.batch = std.num.min(pace.batch, (b.len + 1) / 2)
+                waiting.push_back(Batch { from: b.from, len: b.len / 2, tries: 0 })
+                waiting.push_back(Batch { from: b.from + b.len / 2, len: b.len - b.len / 2, tries: 0 })
+                continue
+            }
             refused = true
-            if sent[k].1 == 0 { waiting.push_back((sent[k].0, 1)) }
+            if b.tries == 0 { waiting.push_back(Batch { tries: 1, ..b }) }
         }
-        if refused { pace = Pace { at_once: 1, most: 1, gap_ms: std.num.clamp(pace.gap_ms * 2, 100, 400) } } else { pace.at_once = std.num.min(pace.at_once * 2, pace.most) }
+        if refused { pace = Pace { at_once: 1, most: 1, gap_ms: std.num.clamp(pace.gap_ms * 2, 100, 400), batch: pace.batch } } else { pace.at_once = std.num.min(pace.at_once * 2, pace.most) }
     }
     out
+}
+
+/// Whether a batch was refused whole for another reason than coming too fast.
+priv fn is_too_many(status: u16, body: [u8]) -> bool {
+    status == 413 || (status < 500 && status != 429 && body.len() > 0 && body[0] == '{' && !is_rate_limit(body))
+}
+
+test "a batch too large for a host is told from one that came too fast" {
+    assert is_too_many(413, b"") && is_too_many(400, b"{\"error\":{\"code\":-32600,\"message\":\"batch too large\"}}")
+    assert !is_too_many(429, b"{}") && !is_too_many(503, b"{}") && !is_too_many(200, b"{\"error\":{\"code\":-32005}}") && !is_too_many(200, b"[]")
 }
 
 /// False when the host refused some of them for coming too fast.

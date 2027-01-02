@@ -40,10 +40,25 @@ stiletto fuzz out/VaultTest.sol/VaultTest.json --runs 50000
 stiletto fuzz 0xVAULT --sig 'deposit()' --sig 'withdraw(uint256)'
 stiletto fuzz 0xVAULT --sig 'withdraw(uint256)' --poc test/Vault.t.sol    # the failures as Foundry tests
 stiletto fuzz out/VaultTest.sol/VaultTest.json --solver z3    # with z3, for values that chance does not find
+stiletto fuzz out/VaultTest.sol/VaultTest.json --solver z3 --every-path    # then every path through each test
 
 # A local chain on top of a real one, for cast, forge scripts and ethers
 stiletto node --rpc URL --block 21000000
 stiletto node --empty --fork amsterdam
+
+# What the sources show and bytecode cannot, with file and line (after `forge build --ast`)
+stiletto source out
+stiletto source out --contract Vault --next ../next/out    # one contract, and how its storage moved in the next version
+
+# A call with accounts or the block changed, in the JSON that eth_call takes
+stiletto call 0xVAULT 'totalAssets()(uint256)' --overrides '{"0xTOKEN":{"stateDiff":{"0x..":"0x.."}}}'
+
+# Foundry tests that fork chains, read the environment or run programs: each only as you allow
+stiletto fuzz out/Fork.t.sol/ForkTest.json --chain mainnet=https://... --env API_KEY --ffi
+
+# Keys in password-protected files, and signatures with them; nothing is sent
+stiletto key new wallet.json
+stiletto sign typed permit.json --keystore wallet.json
 
 # A terminal browser for findings, functions and code, or for a trace
 stiletto view 0xTARGET
@@ -57,7 +72,7 @@ For an agent, `stiletto mcp` is a Model Context Protocol server on stdio, and [`
 
 `stiletto map` walks each function and lists the calls it prepares, whether it sends ether, checks signatures, writes after a call and more. From that it picks, out of a bank of about 90 audit questions, those that the code gives reason to ask, each with its functions and byte offsets. The kind of protocol (vault, lending, dex, hook, bridge, governance, wallet, staking, nft, airdrop, rwa, upgradeable) comes from the functions it offers, and adds questions about the whole; `--as KIND` names one yourself. It follows proxies to their implementation.
 
-It lists what it saw. Which contract a call goes to and with what amount is not known, a caller check it does not recognise reads as none, and jump tables of recent Vyper versions hide functions, which it says.
+It lists what it saw. Which contract a call goes to and with what amount is not known, and a caller check it does not recognise reads as none.
 
 ## What the fuzzer reports
 
@@ -79,13 +94,21 @@ Each comes with the shortest sequence of calls it could find. The fuzzer learns 
 
 `--solver z3` helps where chance does not get, as with `x * 3 + 7 == 0xdeadbeefcafe`. When 1,000 sequences in a row reach nothing new, and again at the end, Stiletto runs the kept sequences with a symbolic shadow beside the interpreter and asks [z3](https://github.com/Z3Prover/z3) for arguments, payments and waiting times that turn a branch or an assertion the other way. What z3 answers is only one more sequence to try: a failure is reported when the concrete run shows it, never on z3's word. Know its limits:
 
-- It proves nothing. Questions without an answer, and no failures, say nothing about safety.
+- It proves nothing. Questions without an answer, and no failures, say nothing about safety. `--every-path`, below, says more.
 - It spends up to 60 seconds more, and since z3 is stopped by the clock, the same seed may not give the same run.
 - It changes numbers, addresses and bytes. The length of `bytes` and lists, text, the caller and the order of calls stay with chance.
 - It does not know balances, gas, what a fork stores under other keys, or what to hash for a wanted hash. Where a run depends on those, on `EXP`, on a precompile or on a place in memory, it keeps the value the run had.
 - `stiletto mcp --solver z3` gives it to an agent's `fuzz` too. An agent cannot name the program.
 
-An artifact that inherits from forge-std's `Test` runs as Foundry runs it: each `test*` function alone after `setUp()`, and for `invariant*` the contracts it targets, or all it made, in sequences. Libraries are deployed and linked from the artifacts beside it. About 50 common cheatcodes and every `vm.assert*` work: blocks, balances, storage, pranks, expected reverts and events, mocks, snapshots, signatures, recorded logs and `getCode`. Forks, files, the environment and `ffi` are not there. A test that needs a missing one is listed as not tested, never as passed. On one real project all 343 verdicts are Foundry's.
+`--every-path` goes further, for artifacts: after fuzzing, it runs one call of each function or test down every path, asking z3 at each turn whether other arguments go the other way. For a function it then says either that all its paths were tried and none fails, or what it could not follow: a place in memory, a power, a call target, a payment, a balance or the gas left that depends on the arguments, a precompile, a hash of unknown origin, a loop with too many ways. Read "all tried" for what it is:
+
+- One call, from the state after the constructor or `setUp()`, by the first sender, in the next block. Not sequences of calls, and not the state on a chain.
+- `bytes` of 0 and 64 bytes, lists of 0 and 2 items and empty text, which it names where they matter. A fault at another length is not seen.
+- Failed assertions and tests, broken properties and `selfdestruct`. Not ether gained by callers, nor anything that no assertion says.
+- That no two things hash to the same word, that z3 is right when it says that a path is impossible, and that Stiletto puts the question right. Each path that is possible is run and judged by the interpreter.
+- 2,000 paths and 30 seconds for each function; what does not fit is reported as not all.
+
+An artifact that inherits from forge-std's `Test` runs as Foundry runs it: each `test*` function alone after `setUp()`, and for `invariant*` the contracts it targets, or all it made, in sequences. Libraries are deployed and linked from the artifacts beside it. About 50 common cheatcodes and every `vm.assert*` work: blocks, balances, storage, pranks, expected reverts and events, mocks, snapshots, signatures, recorded logs and `getCode`. Forks (`createSelectFork`, `selectFork`, `rollFork`, `makePersistent`), `env*` and `ffi` work for what the command line allows: a test is often somebody else's code, so a chain needs `--chain NAME=URL`, a variable `--env NAME` and programs `--ffi`; they find only `PATH`, `HOME`, `TMPDIR` and `LANG` in their environment. Over MCP none of these is allowed. When a call turns to a fork and then fails, Stiletto takes back what it wrote there, and forge 1.8.4 does not. Files are not there. A test that needs a missing one is listed as not tested, never as passed. On one real project all 343 verdicts are Foundry's.
 
 ## Layout
 
@@ -96,6 +119,7 @@ An artifact that inherits from forge-std's `Test` runs as Foundry runs it: each 
 | [`stiletto-evm`](pkg/stiletto-evm) | Interpreter from Paris to Amsterdam, tracers, snapshots, fuzzer, symbolic shadow |
 | [`stiletto-fork`](pkg/stiletto-fork) | Lazy state over JSON-RPC, SQLite cache, replay of mined transactions, local node |
 | [`stiletto-bytecode`](pkg/stiletto-bytecode) | Disassembler, function finder, risk scanner |
+| [`stiletto-source`](pkg/stiletto-source) | Contracts from solc's syntax tree: control flow, what functions read and write, detectors, storage layout |
 | [`stiletto-mcp`](pkg/stiletto-mcp) | The tools, their JSON, and the MCP server |
 | [`stiletto-cli`](apps/stiletto-cli) | The `stiletto` program |
 
@@ -114,8 +138,13 @@ blood test                  # every package
 tests/e2e/run.sh            # against Foundry's anvil, transaction by transaction; `run.sh prague` for other rules
 python3 tests/e2e/mcp.py    # the MCP server, as a client sees it
 python3 tests/e2e/hostile.py    # nodes that reorganise, limit and lie
+python3 tests/e2e/node.py    # the local node and anvil: overrides, earlier blocks, signatures, roots, dumps
+python3 tests/e2e/keys.py    # keystores and signatures, with cast
+python3 tests/e2e/forks.py    # forks, ffi and the environment in tests, allowed and refused
+python3 tests/e2e/source.py    # each detector of `source`, on contracts with the fault and close ones without
 python3 tests/e2e/foundry.py    # Foundry-style tests, with the verdicts of forge
 python3 tests/e2e/solver.py    # --solver, on contracts whose faults chance misses; needs z3
+python3 tests/e2e/every.py    # --every-path: sound functions, and planted faults that it must find or admit to miss; needs z3
 python3 tests/e2e/poc.py    # the tests that --poc writes, under forge, on contracts with the faults and without
 ```
 
@@ -126,14 +155,16 @@ The official execution tests are run by `blood build stiletto.eest.main -o eest`
 ## Limits
 
 - A contract can be created where there is storage but no code or nonce, which EIP-7610 forbids: nodes do not say whether an account has storage.
-- State roots are not computed, so the local node's blocks carry zero roots and a hash of its own.
-- Rollup fee rules are missing. A rollup's deposit transactions run without fees.
+- The state root of the local node's blocks is right for empty chains. On a forked chain it is zero, since most of the state is not here. A block's hash is its own in both, and not that of a header.
+- `trace` charges what rollups charge: the data and operator fees of the OP Stack since its Ecotone upgrade, with the ether that deposits bring, and the gas that Arbitrum takes for data, which it reads from the receipts. On Arbitrum, `block.number` is Ethereum's and `arbBlockNumber()` works; its other built-in contracts, Stylus programs and retryable tickets do not. The local node charges them too, with the prices of the block it forked, and `call` says in `dataFee` or `l1Gas` what a transaction would pay. `fuzz` does not.
 - Amsterdam's rules apply to every block that carries an access list, whatever its chain. Other blocks of chains besides mainnet, Sepolia, Holesky and Hoodi run under Osaka's. `--fork NAME` overrides this, and tries a contract under rules its chain does not have yet.
 - The local node answers programs on this computer, not web pages: requests with a web `Origin`, or a `Host` other than 127.0.0.1 or localhost, get 403. One call may use 200 million gas at most.
-- The local node keeps state for its newest block only, takes no state overrides, and signs nothing: its accounts can send, but sign permits with a wallet in your script.
-- The scanner recognises a reentrancy lock only when a path tests a fixed slot, reverts if it is taken, and takes it, all before the call: the guards of OpenZeppelin, Solmate and Solady, transient ones included, and flags packed with other variables. Locks whose slot is worked out with Keccak while running, locks under a `delegatecall`, and many in code compiled via IR without the optimizer still give `write-after-call`. So does a write to an array between taking the lock and the call.
+- The local node keeps the state after each of its blocks in memory. It signs for its own accounts, whose keys are public unless `--phrase-file` gives others; any other account can send, and cannot sign.
+- Keys are read from files and never from the command line. Nothing here has been audited: use `key` and `sign` for tests.
+- `source` reports leads. A setter without a comparable sibling, and calls to trusted stored contracts, are not reported; names such as `nonReentrant` and `onlyOwner` are believed; assembly is summarised.
+- The scanner recognises a reentrancy lock only when a path tests a fixed slot, reverts if it is taken, and takes it, all before the call: the guards of OpenZeppelin, Solmate, Solady and Vyper, transient ones included, and flags packed with other variables. Writes to mappings and to items of arrays in between do not hide it, as long as the code checks the index. Locks whose slot is hashed in free memory, locks under a `delegatecall`, and some in functions too large to follow closely still give `write-after-call`.
 - A lock silences `write-after-call` for the path that takes it and says nothing of other functions, which can be entered during the call if they do not test the same lock, or of contracts that read a half-done state.
-- The scanner says so when it could not follow all of a contract, as with the jump tables that recent Vyper versions make.
+- The scanner says so when it could not follow all of a contract. It reads the selector tables of Vyper 0.3.10 and 0.4, but not what Vyper keeps in memory: a `raw_call` to an address from the call data is not reported as such.
 
 ## Credits
 

@@ -70,6 +70,36 @@ test "a snapshot takes back storage, balances, destruction and originals across 
     }
 }
 
+test "the state root follows transactions, destruction, simulated calls and snapshots" {
+    // The expected roots come from a separate trie written in Python.
+    let first = "0x02e15370b1b92dbfb3a48750371a1cc9f9cc4cd722fb83e8010b7fa73011ce84"
+    provide { StateAccess.Empty } {
+        assert Machine.new(KEY).world.state_root() == stiletto.codec.trie.EMPTY_ROOT
+        // The contract of the test above.
+        let m = with_code("36600e57600054600101600055005b6002ff")?
+        let _ = call(mut m, [], 5)?
+        assert m.world.state_root().hex() == first
+        // Accounts and slots that were only looked at do not count.
+        assert m.world.balance(who(9))?.is_zero() && m.world.storage(who(0x1000), num(7))?.is_zero()
+        let s = m.world.snapshot()
+        for _ in 0..2 {
+            assert m.world.state_root().hex() == first
+            let _ = call(mut m, [], 7)?
+            assert m.world.state_root().hex() == "0xc72169a4d286f5bfbae7610f17738478c3f39f9391984665d37566589c2e78ab"
+            let _ = m.simulate(BlockEnv {}, Call { from: who(1), to: .Some(who(0x1000)) }, mut Blind {})?
+            assert m.world.state_root().hex() == "0xc72169a4d286f5bfbae7610f17738478c3f39f9391984665d37566589c2e78ab"
+            let _ = m.send(BlockEnv { fork: .Shanghai }, Call { from: who(1), to: .Some(who(0x1000)), data: [1] }, mut Blind {})?
+            assert m.world.state_root().hex() == "0xadce506ebdc28931f6d6132414bc231f68c0cb8cd10c71d55db91eaf87acfe25"
+            m.world.restore(s)
+        }
+        // A slot set back to zero is gone.
+        m.world.set_storage(who(0x1000), num(3), num(1))?
+        assert m.world.state_root().hex() != first
+        m.world.set_storage(who(0x1000), num(3), num(0))?
+        assert m.world.state_root().hex() == first
+    }
+}
+
 test "from Cancun only a contract made in the same transaction is destroyed" {
     provide { StateAccess.Empty } {
         let m = with_code("6002ff")?
@@ -177,6 +207,7 @@ priv layer Unreadable(r: Reader): StateAccess {
         uint.U256.ZERO
     }
     fn block_hash(_number: u64) -> stiletto.codec.B256 { stiletto.codec.B256.ZERO }
+    fn beyond(asked: Beyond) -> Told { refused(asked) }
 }
 
 test "a chain that cannot be read in the middle of a transaction leaves nothing of it" {
@@ -209,6 +240,7 @@ priv layer Undelegated: StateAccess {
     fn account(address: stiletto.codec.Address) -> Account { if address == who(7) { Account { nonce: 2 } } else { Account {} } }
     fn storage(address: stiletto.codec.Address, _slot: uint.U256) -> uint.U256 { if address == who(7) { num(5) } else { num(9) } }
     fn block_hash(_number: u64) -> stiletto.codec.B256 { stiletto.codec.B256.ZERO }
+    fn beyond(asked: Beyond) -> Told { refused(asked) }
 }
 
 test "an account without code may still have storage" {

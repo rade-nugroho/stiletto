@@ -34,11 +34,15 @@ priv struct Terms {
     fixed: std.SecureMap<stiletto.codec.B256, u32>
     /// The lists that gave the hashes seen so far, with their lengths, for comparing a hash with a word.
     hashed: std.SecureMap<stiletto.codec.B256, (u32, u32)>
+    /// Words a little behind such a hash, with the distance.
+    behind: std.SecureMap<stiletto.codec.B256, (u32, u32, uint.U256)>
+    /// A hash was taken to differ from a word that may be a hash too.
+    doubt: bool = false
 }
 
 priv fn new_terms(key: std.crypto.SipKey) -> Terms {
     let none = Term { key: TermKey { op: FIXED, a: 0, b: 0, c: 0 }, value: uint.U256.ZERO, zeros: uint.U256.ZERO }
-    Terms { list: [none], index: std.SecureMap.with_key(key), fixed: std.SecureMap.with_key(key), hashed: std.SecureMap.with_key(key) }
+    Terms { list: [none], index: std.SecureMap.with_key(key), fixed: std.SecureMap.with_key(key), hashed: std.SecureMap.with_key(key), behind: std.SecureMap.with_key(key) }
 }
 
 priv fn term_at(t: Terms, i: u32) -> Term { t.list[i.to_u64()] }
@@ -78,7 +82,8 @@ priv fn hash_term(mut t: Terms, words: [u32], len: u64, value: uint.U256) -> u32
         if !is_fixed(t, w) { all_fixed = false }
         list = node(mut t, LINK, list, w, 0, uint.U256.ZERO, uint.U256.ZERO)
     }
-    t.hashed.insert(stiletto.codec.B256.from_word(value), (list, len.to_u32()))
+    // Not for words that inputs give: a fixed word they happen to hash to would pass for always the same as theirs.
+    if all_fixed { t.hashed.insert(stiletto.codec.B256.from_word(value), (list, len.to_u32())) }
     if all_fixed { fixed(mut t, value) } else { node(mut t, 0x20, list, 0, len.to_u32(), value, uint.U256.ZERO) }
 }
 
@@ -263,7 +268,8 @@ priv fn equal(mut t: Terms, a: u32, b: u32) -> u32 {
     if is_fixed(t, b) {
         if !y.value.bit_and(x.zeros).is_zero() { return fixed(mut t, uint.U256.ZERO) }
         if y.value.is_one() && is_flag(t, a) { return a }
-        if x.key.op == 0x01 && is_fixed(t, x.key.b) {
+        // Small distances behind a hash are compared below. A large one is another hash taken off, as in `a - b != 0`.
+        if x.key.op == 0x01 && is_fixed(t, x.key.b) && !(term_at(t, x.key.a).key.op == 0x20 && is_small(term_at(t, x.key.b).value)) {
             let rest = fixed(mut t, y.value.wrapping_sub(term_at(t, x.key.b).value))
             return equal(mut t, x.key.a, rest)
         }
@@ -273,17 +279,28 @@ priv fn equal(mut t: Terms, a: u32, b: u32) -> u32 {
     if left.is_some() || right.is_some() {
         // Members of a struct or an array lie close behind a hash, and no two hashes lie close to each other.
         let guess = if left is .Some(p) && right is .Some(q) && near == far && p.1 == q.1 { same_list(mut t, p.0, q.0) } else { fixed(mut t, uint.U256.ZERO) }
-        if term_at(t, guess).value == same { return guess }
+        if term_at(t, guess).value == same {
+            let other = if left is .Some(_) { b } else { a }
+            let w = term_at(t, other).value
+            // No hash is close to zero, from either side.
+            if (left is .None || right is .None) && (!is_fixed(t, other) || !is_small(w)) { t.doubt = true }
+            if !is_small(near) || !is_small(far) { t.doubt = true }
+            return guess
+        }
     }
     if is_fixed(t, b) && y.value.is_zero() { return apply_op(mut t, 0x15, a, 0, 0) }
     node(mut t, 0x14, std.num.min(a, b), std.num.max(a, b), 0, same, above(1))
 }
+
+/// Close to zero, from either side.
+priv fn is_small(x: uint.U256) -> bool { x.bit_len() <= 64 || x.wrapping_neg().bit_len() <= 64 }
 
 /// The list and length that a word is the hash of, and what was added to the hash.
 priv fn split_hash(t: Terms, a: u32) -> (Option<(u32, u32)>, uint.U256) {
     let k = term_at(t, a).key
     if k.op == 0x20 { return (.Some((k.a, k.c)), uint.U256.ZERO) }
     if k.op == 0x01 && term_at(t, k.a).key.op == 0x20 && is_fixed(t, k.b) { return (.Some((term_at(t, k.a).key.a, term_at(t, k.a).key.c)), term_at(t, k.b).value) }
+    if k.op == FIXED && t.behind.get_cloned(stiletto.codec.B256.from_word(term_at(t, a).value)) is .Some((list, len, by)) { return (.Some((list, len)), by) }
     if k.op == FIXED { return (t.hashed.get_cloned(stiletto.codec.B256.from_word(term_at(t, a).value)), uint.U256.ZERO) }
     (.None, uint.U256.ZERO)
 }

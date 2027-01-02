@@ -1,15 +1,16 @@
 namespace stiletto.evm
 
 // Foundry's cheatcodes, for test contracts run from an artifact: calls to one address that change the block, the state
-// or how the next call is made. None reads a file, runs a program or reaches the network. One that is missing makes its
-// caller fail and is noted, so that no check passes because nothing made it.
+// or how the next call is made. Other chains, programs and the environment are reached through `StateAccess.beyond`, which
+// refuses what the user did not allow. One that is missing or refused makes its caller fail and is noted, so that no
+// check passes because nothing made it.
 
 /// `vm` of forge-std.
 priv const CHEATS: stiletto.codec.Address = stiletto.codec.Address { bytes: [
     0x71, 0x09, 0x70, 0x9e, 0xcf, 0xa9, 0x1a, 0x80, 0x62, 0x6f, 0xf3, 0x98, 0x9d, 0x68, 0xf6, 0x7f, 0x5b, 0x1d, 0xd1, 0x2d,
 ] }
 
-priv const CHEATCODES: [str; 56] = [
+priv const CHEATCODES: [str; 83] = [
     "warp(uint256)", "roll(uint256)", "fee(uint256)", "chainId(uint256)", "coinbase(address)", "prevrandao(bytes32)", "prevrandao(uint256)"
     "getBlockTimestamp()", "getBlockNumber()", "getChainId()"
     "deal(address,uint256)", "etch(address,bytes)", "store(address,bytes32,bytes32)", "load(address,bytes32)"
@@ -24,13 +25,21 @@ priv const CHEATCODES: [str; 56] = [
     "assume(bool)", "addr(uint256)", "sign(uint256,bytes32)", "label(address,string)"
     "toString(address)", "toString(uint256)", "toString(int256)", "toString(bool)", "toString(bytes)", "toString(bytes32)"
     "assertTrue(bool)"
+    "createFork(string)", "createFork(string,uint256)", "createSelectFork(string)", "createSelectFork(string,uint256)", "selectFork(uint256)", "activeFork()"
+    "rollFork(uint256)", "rollFork(uint256,uint256)", "makePersistent(address)", "makePersistent(address,address)", "makePersistent(address,address,address)"
+    "makePersistent(address[])", "isPersistent(address)", "allowCheatcodes(address)", "rpcUrl(string)"
+    "ffi(string[])", "tryFfi(string[])", "envExists(string)", "envString(string)", "envUint(string)", "envInt(string)", "envAddress(string)", "envBool(string)"
+    "envBytes32(string)", "envBytes(string)", "envOr(string,uint256)", "envOr(string,string)"
 ]
 
+/// The other types that `envOr` takes.
+priv const ENV_OR: [str; 5] = ["bool", "int256", "address", "bytes32", "bytes"]
+
 /// Common ones that are missing, to be called by name when a test needs them.
-priv const MISSING: [str; 10] = [
+priv const MISSING: [str; 11] = [
     "expectCall(address,bytes)", "expectRevert(address)", "assumeNoRevert()"
-    "createSelectFork(string)", "createSelectFork(string,uint256)", "createFork(string)", "selectFork(uint256)"
-    "readFile(string)", "envString(string)", "skip(bool)"
+    "createSelectFork(string,bytes32)", "createFork(string,bytes32)", "rollFork(bytes32)", "revokePersistent(address)", "transact(bytes32)"
+    "readFile(string)", "writeFile(string,string)", "skip(bool)"
 ]
 
 /// Who the calls of one frame seem to come from.
@@ -80,6 +89,10 @@ pub struct Cheats {
     priv saved: Vec<(u64, Checkpoint, BlockEnv)> = []
     /// Kept from setUp() on; the fuzzer takes back those of a sequence.
     priv mocks: Vec<Mock> = []
+    /// The opened chain behind each fork id, kept from setUp() on like the mocks, and the block each was left at.
+    priv forks: Vec<(u32, BlockEnv)> = []
+    /// The id of the one selected.
+    priv selected: Option<u64> = .None
     /// Makes the running frame revert with this.
     priv stop: Option<Vec<u8>> = .None
 }
@@ -91,6 +104,7 @@ pub fn Machine.allow_cheats(mut m: Machine) needs { StateAccess } fails { StateE
     for s in CHEATCODES { name(mut m.cheats, s) }
     for s in MISSING { name(mut m.cheats, s) }
     name(mut m.cheats, "assertFalse(bool)")
+    for of in ENV_OR { name(mut m.cheats, "envOr(string,$of)") }
     name(mut m.cheats, "assertTrue(bool,string)")
     name(mut m.cheats, "assertFalse(bool,string)")
     for of in ["bool", "uint256", "int256", "address", "bytes32", "string", "bytes"] {
@@ -404,10 +418,125 @@ priv fn cheat(mut m: Machine, mut env: BlockEnv, by: stiletto.codec.Address, dep
         "toString" => return .Ok(stiletto.codec.abi.encode(.Tuple([.Text]), .Tuple([.Text(std.bytes.of_str(as_text(a[0])))])) ?? [])
         // `label` only names an address in traces, and a snapshot that is not used again costs nothing.
         "deleteStateSnapshot" => return word(uint.U256.ONE)
+        "createFork" | "createSelectFork" => {
+            let opened = match StateAccess.beyond(.Open { chain: as_text(a[0]), block: if a.len() > 1 { .Some(as_number(a[1])) } else { .None } })? {
+                .Opened { fork, env } => (fork, env)
+                .Refused(why) => return not_allowed(mut m.cheats, f.name, why)
+                _ => return .Err(complaint("the chain could not be opened"))
+            }
+            m.cheats.forks.push(opened)
+            let id = m.cheats.forks.len() - 1
+            if f.name == "createSelectFork" { select(mut m, mut env, by, id)? }
+            m.cheats.env = env
+            return word(uint.U256.from_u64(id))
+        }
+        "selectFork" => {
+            if as_number(a[0]) >= m.cheats.forks.len() { return .Err(complaint("no fork has this id")) }
+            select(mut m, mut env, by, as_number(a[0]))?
+        }
+        "activeFork" => {
+            let .Some(id) = m.cheats.selected else { return .Err(complaint("no fork is active")) }
+            return word(uint.U256.from_u64(id))
+        }
+        "rollFork" => {
+            let .Some(id) = if a.len() > 1 { Option.Some(as_number(a[0])) } else { m.cheats.selected } else { return .Err(complaint("no fork is active")) }
+            if id >= m.cheats.forks.len() { return .Err(complaint("no fork has this id")) }
+            match StateAccess.beyond(.Reopen { fork: m.cheats.forks[id].0, block: as_number(a[a.len() - 1]) })? {
+                .Opened { fork, env: at } => m.cheats.forks[id] = (fork, at)
+                .Refused(why) => return not_allowed(mut m.cheats, f.name, why)
+                _ => return .Err(complaint("the chain could not be opened"))
+            }
+            if m.cheats.selected == .Some(id) {
+                m.cheats.selected = .None
+                select(mut m, mut env, by, id)?
+            }
+        }
+        "makePersistent" => {
+            let all: Vec<stiletto.codec.abi.Value> = if a[0] is .List(items) { items.clone() } else { a.clone() }
+            for x in all { share_account(mut m.world, as_address(x))? }
+        }
+        "isPersistent" => return word(bool_word(is_shared(m.world, as_address(a[0]))))
+        "rpcUrl" => match StateAccess.beyond(.Url(as_text(a[0])))? {
+            .Text(.Some(url)) => return .Ok(stiletto.codec.abi.encode(.Tuple([.Text]), .Tuple([.Text(std.bytes.of_str(url))])) ?? [])
+            .Refused(why) => return not_allowed(mut m.cheats, f.name, why)
+            _ => return .Err(complaint("no chain is named ${as_text(a[0])}"))
+        }
+        "ffi" | "tryFfi" => {
+            let words: Vec<str> = []
+            if a[0] is .List(items) { for x in items { words.push(as_text(x)) } }
+            match StateAccess.beyond(.Run(words))? {
+                .Ran { code, out, err } => {
+                    // Programs print hex or plain text, and hex is taken for what it says.
+                    let data = unhexed(out)
+                    if f.name == "ffi" {
+                        if code != 0 { return .Err(complaint("the program vm.ffi ran ended with $code: ${std.text.from_utf8_lossy(err)}")) }
+                        return .Ok(stiletto.codec.abi.encode(.Tuple([.Bytes]), .Tuple([.Bytes(data)])) ?? [])
+                    }
+                    let t = stiletto.codec.abi.Type.parse("((int32,bytes,bytes))") catch { _ => return .Err([]) }
+                    let number = if code < 0 { uint.U256.from_u64(code.wrapping_neg().to_u64()).wrapping_neg() } else { uint.U256.from_u64(code.to_u64()) }
+                    return .Ok(stiletto.codec.abi.encode(t, .Tuple([.Tuple([.Int(number), .Bytes(data), .Bytes(err.clone())])])) ?? [])
+                }
+                .Refused(why) => return not_allowed(mut m.cheats, f.name, why)
+                _ => return .Err(complaint("the program could not be run"))
+            }
+        }
+        x if x.starts_with("env") => {
+            let value = match StateAccess.beyond(.Variable(as_text(a[0])))? {
+                .Text(v) => v.clone()
+                .Refused(why) => return not_allowed(mut m.cheats, f.name, why)
+                _ => Option<str>.None
+            }
+            if f.name == "envExists" { return word(bool_word(value is .Some(_))) }
+            let of: stiletto.codec.abi.Type = if f.name == "envOr" { if f.inputs is .Tuple(types) { types[1].clone() } else { .Text } } else { variable_type(f.name) }
+            let .Some(text) = value else {
+                if f.name == "envOr" { return .Ok(stiletto.codec.abi.encode(.Tuple([of]), .Tuple([a[1].clone()])) ?? []) }
+                return .Err(complaint("the environment has no ${as_text(a[0])}"))
+            }
+            let v = stiletto.codec.abi.Value.parse(of, text) catch { _ => return .Err(complaint("${as_text(a[0])} is no ${of.name()}")) }
+            return .Ok(stiletto.codec.abi.encode(.Tuple([of]), .Tuple([v])) ?? [])
+        }
         _ => ()
     }
     m.cheats.env = env
     .Ok([])
+}
+
+/// Noted like a missing one: what depends on it was not tested.
+priv fn not_allowed(mut c: Cheats, name: str, why: str) -> Result<Vec<u8>, Vec<u8>> {
+    if c.missing is .None { c.missing = .Some("$name, for $why") }
+    .Err(complaint("vm.$name was asked for $why"))
+}
+
+/// Turns to a fork, in the block it was left at. The test itself goes along.
+priv fn select(mut m: Machine, mut env: BlockEnv, by: stiletto.codec.Address, id: u64) needs { StateAccess } fails { StateError } {
+    if m.cheats.selected is .Some(now) && now < m.cheats.forks.len() {
+        if now == id { return }
+        m.cheats.forks[now].1 = env
+    }
+    share_account(mut m.world, by)?
+    share_account(mut m.world, CHEATS)?
+    select_fork(mut m.world, m.cheats.forks[id].0)
+    m.cheats.selected = .Some(id)
+    m.cheats.meddled = true
+    env = m.cheats.forks[id].1
+}
+
+priv fn unhexed(out: Vec<u8>) -> Vec<u8> {
+    let text = std.text.from_utf8_lossy(out)
+    let t = text.trim_view()
+    stiletto.codec.from_hex(t) catch { _ => std.bytes.of_str(t) }
+}
+
+priv fn variable_type(name: str) -> stiletto.codec.abi.Type {
+    match name {
+        "envUint" => .Uint(256)
+        "envInt" => .Int(256)
+        "envAddress" => .Address
+        "envBool" => .Bool
+        "envBytes32" => .FixedBytes(32)
+        "envBytes" => .Bytes
+        _ => .Text
+    }
 }
 
 priv fn is_missing(signature: str) -> bool {

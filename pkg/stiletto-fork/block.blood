@@ -7,6 +7,10 @@ pub struct RemoteTx {
     pub hash: stiletto.codec.B256
     /// A type only its own chain knows, such as a rollup's deposit. It runs without fees.
     pub foreign: bool
+    /// Ether a deposit brings along.
+    pub mint: uint.U256 = uint.U256.ZERO
+    /// Gas that Arbitrum took for posting the data.
+    pub l1_gas: u64 = 0
 }
 
 pub struct RemoteBlock {
@@ -17,6 +21,10 @@ pub struct RemoteBlock {
     pub gas_used: u64
     /// Only filled in when asked for.
     pub transactions: Vec<RemoteTx>
+    /// On the OP Stack, when the transactions are there.
+    pub price: Option<DataPrice> = .None
+    /// On Arbitrum, the block of Ethereum that contracts see the number of.
+    pub l1_number: Option<u64> = .None
 }
 
 priv fn bad_json(e: stiletto.codec.BadJson) -> RpcError { RpcError { what: "the node's reply has a bad ${e.what}" } }
@@ -59,17 +67,25 @@ pub fn read_transaction(c: std.json.Cursor) -> RemoteTx fails { stiletto.codec.B
     if stiletto.codec.maybe(c, "to")? is .Some(v) { to = .Some(stiletto.codec.read_address(v, "to")?) }
     let chain_id: Option<u64> = .None
     if stiletto.codec.maybe(c, "chainId")? is .Some(v) { chain_id = .Some(stiletto.codec.read_u64(v, "chainId")?) }
+    // Some nodes leave out the chain of a legacy transaction, whose signature still names it.
+    let v = or_zero(c, "v")?
+    let parity = or_zero(c, "yParity")?.low_u64()
+    if ty == 0 {
+        let x = v.to_u64_saturating()
+        parity = if x >= 35 { x - 35 } else { x.saturating_sub(27) }
+        if x >= 35 && chain_id is .None { chain_id = .Some((x - 35) / 2) }
+    } else if stiletto.codec.maybe(c, "yParity")? is .None { parity = v.low_u64() }
     RemoteTx {
         from: stiletto.codec.read_address(stiletto.codec.need(c, "from")?, "from")?
         hash: stiletto.codec.read_b256(stiletto.codec.need(c, "hash")?, "hash")?
-        foreign: ty > 4
+        foreign: ty > 4, mint: or_zero(c, "mint")?
         tx: stiletto.codec.Transaction {
             ty: (ty & 255).to_u8(), chain_id, nonce: stiletto.codec.read_u64(stiletto.codec.need(c, "nonce")?, "nonce")?
             max_fee, priority_fee: if ty >= 2 && ty <= 4 { or_zero(c, "maxPriorityFeePerGas")? } else { price }
             gas_limit: stiletto.codec.read_u64(stiletto.codec.need(c, "gas")?, "gas")?, to, value: or_zero(c, "value")?
             data: stiletto.codec.read_data(stiletto.codec.need(c, "input")?, "input")?, access_list
             max_blob_fee: or_zero(c, "maxFeePerBlobGas")?, blob_hashes, authorizations
-            y_parity: 0, r: or_zero(c, "r")?, s: or_zero(c, "s")?
+            y_parity: (parity & 1).to_u8(), r: or_zero(c, "r")?, s: or_zero(c, "s")?
         }
     }
 }
@@ -93,8 +109,15 @@ priv fn read_block(c: std.json.Cursor, chain_id: u64, full: bool, fork: Option<s
         let list = stiletto.codec.need(c, "transactions")?
         while stiletto.codec.next_item(mut list, "transactions")? is .Some(t) { transactions.push(read_transaction(t)?) }
     }
+    let price: Option<DataPrice> = .None
+    if !transactions.is_empty() {
+        price = data_price(transactions[0], time)
+        if fork is .None && rules_of(transactions[0]) is .Some(older) { rules = older }
+    }
+    let l1_number: Option<u64> = .None
+    if stiletto.codec.maybe(c, "l1BlockNumber")? is .Some(v) { l1_number = .Some(stiletto.codec.read_u64(v, "l1BlockNumber")?) }
     RemoteBlock {
-        pin: Pin { chain_id, number, hash: stiletto.codec.read_b256(stiletto.codec.need(c, "hash")?, "hash")? }
+        price, l1_number, pin: Pin { chain_id, number, hash: stiletto.codec.read_b256(stiletto.codec.need(c, "hash")?, "hash")? }
         parent: stiletto.codec.read_b256(stiletto.codec.need(c, "parentHash")?, "parentHash")?
         beacon_root, transactions, gas_used: stiletto.codec.read_u64(stiletto.codec.need(c, "gasUsed")?, "gasUsed")?
         env: stiletto.evm.BlockEnv {
@@ -129,21 +152,48 @@ pub fn fetch_block(url: str, at: str, full: bool, fork: Option<stiletto.codec.Fo
 }
 
 /// A mined transaction, with the whole block it is in and what the chain says it used.
-pub struct Located { pub block: RemoteBlock, pub index: u64, pub gas_used: u64, pub success: bool }
+pub struct Located {
+    pub block: RemoteBlock
+    pub index: u64
+    pub gas_used: u64
+    pub success: bool
+    /// What the receipt says was paid for the data, on the OP Stack.
+    pub data_fee: Option<uint.U256> = .None
+}
 
 pub fn locate(url: str, hash: stiletto.codec.B256, fork: Option<stiletto.codec.Fork>) -> Located needs { http.Client, std.sys.Clock } fails { RpcError } {
     let text = ask(url, "eth_getTransactionReceipt", "[\"${hash.hex()}\"]")?
     if text == "null" { fail RpcError { what: "the node has no mined transaction ${hash.hex()}" } }
     let c = std.json.Cursor.new(text)
-    let (number, index, gas_used, ok) = try {
+    let (number, index, gas_used, ok, data_fee, l1_gas) = try {
         (stiletto.codec.read_u256(stiletto.codec.need(c, "blockNumber")?, "blockNumber")?, stiletto.codec.read_u64(stiletto.codec.need(c, "transactionIndex")?, "transactionIndex")?
-        , stiletto.codec.read_u64(stiletto.codec.need(c, "gasUsed")?, "gasUsed")?, or_zero(c, "status")?)
+        , stiletto.codec.read_u64(stiletto.codec.need(c, "gasUsed")?, "gasUsed")?, or_zero(c, "status")?
+        , if stiletto.codec.maybe(c, "l1Fee")? is .Some(v) { Option.Some(stiletto.codec.read_u256(v, "l1Fee")?) } else { Option<uint.U256>.None }, or_zero(c, "gasUsedForL1")?.to_u64_saturating())
     } catch { e => fail bad_json(e) }
     if number.is_zero() { fail RpcError { what: "the genesis block has no transactions to run" } }
     let block = fetch_block(url, stiletto.codec.quantity(number), true, fork)?
     if block.pin.number == 0 { fail RpcError { what: "the node gave another block than asked for" } }
     if index >= block.transactions.len() || block.transactions[index].hash != hash { fail RpcError { what: "the block does not list the transaction where its receipt says" } }
-    Located { block, index, gas_used, success: ok.is_one() }
+    if block.l1_number is .Some(_) {
+        fill_l1_gas(url, mut block)
+        block.transactions[index].l1_gas = l1_gas
+    }
+    if block.price is .None { data_fee = .None }
+    Located { block, index, gas_used, success: ok.is_one(), data_fee }
+}
+
+/// What each transaction of an Arbitrum block paid for its data is only in the receipts. Without them the earlier ones run
+/// as if it were nothing.
+priv fn fill_l1_gas(url: str, mut b: RemoteBlock) needs { http.Client, std.sys.Clock } {
+    let text = ask(url, "eth_getBlockReceipts", "[\"${stiletto.codec.quantity(uint.U256.from_u64(b.pin.number))}\"]") catch { _ => return }
+    try {
+        let list = std.json.Cursor.new(text)
+        let i: u64 = 0
+        while stiletto.codec.next_item(mut list, "receipts")? is .Some(r) {
+            if i < b.transactions.len() { b.transactions[i].l1_gas = or_zero(r, "gasUsedForL1")?.to_u64_saturating() }
+            i += 1
+        }
+    } catch { _ => {} }
 }
 
 /// The state a located transaction's block began with.
@@ -158,12 +208,12 @@ pub enum ReplayError { Refused { index: u64, why: stiletto.evm.Invalid } }
 pub fn Located.replay<P: stiletto.evm.Probe>(l: Located, mut m: stiletto.evm.Machine, alone: bool, mut p: P) -> stiletto.evm.Applied
     needs { stiletto.evm.StateAccess } fails { stiletto.evm.StateError, ReplayError }
 {
-    let env = l.block.env
-    m.begin_block(env, l.block.parent, l.block.beacon_root)?
+    l.block.furnish(mut m)?
+    m.begin_block(l.block.inside(), l.block.parent, l.block.beacon_root)?
     if !alone {
         let blind = stiletto.evm.Blind {}
         for i in 0..l.index {
-            let _ = run_one(mut m, env, l.block.transactions[i], i, mut blind)?
+            let _ = run_or_refuse(mut m, l.block, i, mut blind)?
         }
     } else {
         // Without the sender's earlier transactions its nonce would be too high.
@@ -171,16 +221,13 @@ pub fn Located.replay<P: stiletto.evm.Probe>(l: Located, mut m: stiletto.evm.Mac
         m.world.set_nonce(t.from, t.tx.nonce)?
         let _ = m.world.finish_tx()
     }
-    run_one(mut m, env, l.block.transactions[l.index], l.index, mut p)?
+    run_or_refuse(mut m, l.block, l.index, mut p)?
 }
 
-priv fn run_one<P: stiletto.evm.Probe>(mut m: stiletto.evm.Machine, env: stiletto.evm.BlockEnv, t: RemoteTx, index: u64, mut p: P) -> stiletto.evm.Applied
+priv fn run_or_refuse<P: stiletto.evm.Probe>(mut m: stiletto.evm.Machine, b: RemoteBlock, index: u64, mut p: P) -> stiletto.evm.Applied
     needs { stiletto.evm.StateAccess } fails { stiletto.evm.StateError, ReplayError }
 {
-    if t.foreign {
-        return m.send(env, stiletto.evm.Call { from: t.from, to: t.tx.to, value: t.tx.value, data: t.tx.data.clone(), gas: t.tx.gas_limit }, mut p)?
-    }
-    match m.apply(env, t.tx, t.from, mut p)? {
+    match run_one(mut m, b, index, mut p)? {
         .Ok(a) => a
         .Err(why) => fail .Refused { index, why }
     }

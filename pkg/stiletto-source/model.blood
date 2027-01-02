@@ -1,0 +1,195 @@
+namespace stiletto.source
+
+// Contracts as their authors think of them: what one inherits, which function a call really runs, and the places in
+// storage that code reads and writes.
+
+/// A set of small numbers.
+pub struct Bits { priv w: Vec<u64> = [] }
+
+pub fn Bits.has(b: Bits, i: u32) -> bool {
+    let k = i.to_u64() / 64
+    k < b.w.len() && b.w[k] >> (i.to_u64() % 64) & 1 == 1
+}
+
+pub fn Bits.add(mut b: Bits, i: u32) {
+    let k = i.to_u64() / 64
+    while b.w.len() <= k { b.w.push(0) }
+    b.w[k] |= 1u64 << (i.to_u64() % 64)
+}
+
+pub fn Bits.drop(mut b: Bits, i: u32) {
+    let k = i.to_u64() / 64
+    if k < b.w.len() { b.w[k] &= ~(1u64 << (i.to_u64() % 64)) }
+}
+
+/// Adds all of `o`; whether that changed anything.
+pub fn Bits.join(mut b: Bits, o: Bits) -> bool {
+    let changed = false
+    for i in 0..o.w.len() {
+        if i >= b.w.len() { b.w.push(0) }
+        let x = b.w[i] | o.w[i]
+        if x != b.w[i] { b.w[i] = x; changed = true }
+    }
+    changed
+}
+
+/// Keeps what is in both; whether that changed anything.
+pub fn Bits.meet(mut b: Bits, o: Bits) -> bool {
+    let changed = false
+    for i in 0..b.w.len() {
+        let x = if i < o.w.len() { b.w[i] & o.w[i] } else { 0 }
+        if x != b.w[i] { b.w[i] = x; changed = true }
+    }
+    changed
+}
+
+/// What is also in `o`.
+pub fn Bits.retain_in(mut b: Bits, o: Bits) { let _ = b.meet(o) }
+
+pub fn Bits.is_empty(b: Bits) -> bool { b.w.all { x => x == 0 } }
+
+pub fn Bits.list(b: Bits) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..b.w.len() {
+        let x = b.w[i]
+        while x != 0 {
+            out.push((i * 64 + x.trailing_zeros()).to_u32())
+            x &= x - 1
+        }
+    }
+    out
+}
+
+/// A state variable, or one field of the structs in it. Keys are not told apart. The root can also be a parameter that
+/// points into storage, until the caller says at what, or a struct kept at a slot of its own, as ERC-7201 has it.
+@derive(Copy, Eq)
+pub struct Cell { pub root: u32, pub field: u32 = 0 }
+
+pub struct Cells { pub all: Vec<Cell> = [Cell { root: 0 }], priv known: std.BTreeMap<u64, u32> = std.BTreeMap.new() }
+
+pub fn Cells.number(mut c: Cells, x: Cell) -> u32 {
+    let key = x.root.to_u64() << 32 | x.field.to_u64()
+    if c.known.get_cloned(key) is .Some(i) { return i }
+    let i = c.all.len().to_u32()
+    c.all.push(x)
+    c.known.insert(key, i)
+    i
+}
+
+/// Whether two cells can be the same storage.
+pub fn Cells.meet(c: Cells, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    let x = c.all[a.to_u64()]
+    let y = c.all[b.to_u64()]
+    x.root == y.root && (x.field == y.field || x.field == NONE || y.field == NONE)
+}
+
+pub fn Cells.any_meets(c: Cells, set: Bits, cell: u32) -> bool {
+    for x in set.list() { if c.meet(x, cell) { return true } }
+    false
+}
+
+pub fn Cells.name(c: Cells, t: Tree, i: u32) -> str {
+    let x = c.all[i.to_u64()]
+    let root = t.nodes[x.root.to_u64()].name.clone()
+    if x.field == NONE { root } else { "$root.${t.nodes[x.field.to_u64()].name}" }
+}
+
+/// A contract of the sources.
+pub struct Contract {
+    pub node: u32
+    /// Itself and everything it inherits, in the order in which Solidity looks for a function.
+    pub line: Vec<u32>
+    /// Nothing in the sources inherits it, or it can be deployed: its functions are looked at as part of it.
+    pub whole: bool = true
+}
+
+pub struct Model {
+    pub tree: Tree
+    pub contracts: Vec<Contract> = []
+    /// For functions and modifiers, by node: one number for all that override each other.
+    keys: std.BTreeMap<u32, u32> = std.BTreeMap.new()
+}
+
+/// Name and parameter types, by which one function overrides another.
+priv fn signature(t: Tree, f: u32) -> str {
+    let out = t.nodes[f.to_u64()].name.clone()
+    if t.is(f, .Modifier) { out.push(" modifier"); return out }
+    out.push("(")
+    for p in t.params(f) {
+        out.push(t.nodes[p.to_u64()].ty)
+        out.push(",")
+    }
+    out
+}
+
+pub fn Tree.params(t: Tree, f: u32) -> Vec<u32> { t.kids(t.kid(f, .Params), .Params) }
+pub fn Tree.results(t: Tree, f: u32) -> Vec<u32> { t.kids(t.kid(f, .Returns), .Params) }
+
+/// Connects the files read and finds the contracts in them.
+pub fn Model.new(move tree: Tree) -> Model {
+    let m = Model { tree: move tree }
+    m.tree.link()
+    let known: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    let inherited: std.BTreeSet<u32> = std.BTreeSet.new()
+    for i in 0..m.tree.nodes.len() {
+        let n = m.tree.nodes[i]
+        if n.kind == .Function || n.kind == .Modifier {
+            let s = signature(m.tree, i.to_u32())
+            let key = known.get_cloned(s) ?? known.len().to_u32() + 1
+            m.keys.insert(i.to_u32(), key)
+            known.insert(s, key)
+        }
+        if n.kind != .Contract { continue }
+        let line: Vec<u32> = []
+        for l in n.links { if m.tree.is(l.to_u32(), .Contract) && !line.contains(l.to_u32()) { line.push(l.to_u32()) } }
+        if line.is_empty() || line[0] != i.to_u32() { line = [i.to_u32()] }
+        for k in 1..line.len() { if !m.tree.units[n.unit.to_u64()].foreign { let _ = inherited.insert(line[k]) } }
+        m.contracts.push(Contract { node: i.to_u32(), line })
+    }
+    for c in mut m.contracts {
+        let n = m.tree.nodes[c.node.to_u64()]
+        c.whole = n.sub != "interface" && (n.flags & ABSTRACT == 0 || !inherited.contains(c.node))
+    }
+    m
+}
+
+/// Functions or modifiers a contract itself has.
+pub fn Model.own(m: Model, contract: u32, kind: Kind) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for k in m.tree.nodes[contract.to_u64()].kids { if k.role == .Nodes && m.tree.is(k.at, kind) { out.push(k.at) } }
+    out
+}
+
+pub fn Model.key(m: Model, f: u32) -> u32 { m.keys.get_cloned(f) ?? NONE }
+
+/// `Contract.function`, or what stands for it.
+pub fn Tree.title(t: Tree, f: u32) -> str {
+    let n = t.nodes[f.to_u64()]
+    let name = if n.name.is_empty() || n.sub == "constructor" { if n.sub.is_empty() { "fallback" } else { n.sub.clone() } } else { n.name.clone() }
+    let c = t.above(f, .Contract)
+    if c == NONE { name } else { "${t.nodes[c.to_u64()].name}.$name" }
+}
+
+/// The type a name of a type stands for, when that is a struct, an enum, a contract or a type of its own.
+pub fn Tree.named_type(t: Tree, n: u32) -> u32 {
+    if t.is(n, .Variable) { return t.named_type_of(t.kid(n, .TypeName)) }
+    t.named_type_of(n)
+}
+
+priv fn Tree.named_type_of(t: Tree, n: u32) -> u32 {
+    let at = n
+    // An array's or a mapping's element. Each step goes down the tree, so this ends.
+    while t.is(at, .ArrayType) || t.is(at, .MappingType) { at = t.kid(at, .Element) }
+    if t.is(at, .UserTypeName) { t.nodes[at.to_u64()].to } else { NONE }
+}
+
+/// Bits in a whole number's type, and whether it has a sign.
+pub fn whole_bits(ty: str) -> Option<(u64, bool)> {
+    let signed = ty.starts_with("int")
+    if !signed && !ty.starts_with("uint") { return .None }
+    let digits = ty[if signed { 3 } else { 4 }..ty.len()]
+    let n = std.num.parse_u64(digits) catch { _ => return .None }
+    if n == 0 || n > 256 { return .None }
+    .Some((n, signed))
+}

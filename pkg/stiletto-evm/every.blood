@@ -1,0 +1,270 @@
+namespace stiletto.evm
+
+// Goes every way through one call. It runs the call once with the shadow beside it, asks the solver about each turn whether
+// other inputs take it the other way, and does the same with the answers. When no turn is left open, every way was run,
+// each judged by the interpreter. Whatever the shadow does not follow is noted, and one note is enough for the answer to be
+// that not every way was tried.
+
+/// What came of going every way through one call of a function.
+pub struct Explored {
+    pub label: str
+    /// Ways run.
+    pub ways: u64 = 0
+    /// Why there may be more. Empty when every way was run, or when a fault ended the search.
+    pub left: Vec<str> = []
+    /// What was the same in every run although callers choose it.
+    pub same: Vec<str> = []
+    pub failed: bool = false
+}
+
+/// Words that were hashed while the state was made. Without them the key of a mapping's entry cannot be told from its slot.
+pub struct Preimages { pub list: Vec<Vec<u8>> = [] }
+
+priv const MAX_PREIMAGES: u64 = 4096
+
+/// To be called before each opcode runs.
+pub fn Preimages.note(mut p: Preimages, f: Frame, op: u8) {
+    if op != 0x20 || f.stack.len() < 2 || p.list.len() >= MAX_PREIMAGES { return }
+    let len = place_of(top(f, 1))
+    if len == 0 || len > 128 { return }
+    let bytes = padded(f.memory, place_of(top(f, 0)), len)
+    if !p.list.contains(bytes) { p.list.push(bytes) }
+}
+
+/// What the shadow has to know about the state for its silence to mean something.
+priv struct Start { slots: Map<stiletto.codec.Address, Vec<uint.U256>>, hashes: Vec<Vec<u8>> }
+
+/// Comparing a key with more slots than this takes too long.
+priv const MAX_SLOTS: u64 = 64
+priv const MAX_WAYS: u64 = 2000
+/// Milliseconds for a question, and nanoseconds for a function.
+priv const ONE_ANSWER: u64 = 3000
+priv const ONE_FUNCTION: u64 = 30_000_000_000
+
+/// Mappings are rarely declared after more than this many other slots.
+priv const MAX_PLACE: u64 = 128
+
+priv fn start_of(m: Machine, move hashes: Vec<Vec<u8>>, words: Vec<uint.U256>) -> Start {
+    let slots: Map<stiletto.codec.Address, Vec<uint.U256>> = Map.new()
+    for s in m.world.slots {
+        let who = m.world.accounts[s.key.account.to_u64()]
+        if s.current.is_zero() || s.key.generation != who.generation { continue }
+        let a = who.address
+        let list = slots.get_cloned(a) ?? []
+        list.push(s.key.slot)
+        slots.insert(a, list)
+    }
+    // The compiler works some hashes out, so nothing makes them while running: where arrays begin, and where a mapping has a
+    // key that the code names.
+    for i in 0..256 { hashes.push(uint.U256.from_u64(i).to_be_bytes().to_vec()) }
+    let known: Vec<uint.U256> = []
+    for h in hashes { known.push(stiletto.codec.keccak_word(h)) }
+    let wanted: Vec<uint.U256> = []
+    for c in m.world.codes { for x in stiletto.bytecode.constants(c.bytes) { if x.bit_len() > 128 && !wanted.contains(x) { wanted.push(x) } } }
+    slots.for_each { _, list => for x in list { if x.bit_len() > 64 && !(known.any { k => x.wrapping_sub(k).bit_len() <= 32 }) { wanted.push(x) } } }
+    if !wanted.is_empty() {
+        let keys = words.clone()
+        for i in 0..256 { keys.push(uint.U256.from_u64(i)) }
+        for k in keys {
+            for place in 0..MAX_PLACE {
+                let b = k.to_be_bytes().to_vec()
+                b.push_bytes(uint.U256.from_u64(place).to_be_bytes())
+                let h = stiletto.codec.keccak_word(b)
+                if (wanted.any { x => x.wrapping_sub(h).bit_len() <= 32 }) { hashes.push(b) }
+            }
+        }
+    }
+    Start { slots, hashes }
+}
+
+priv fn lose(mut p: Shadow, what: str) { if p.strict && !p.lost.contains(what) { p.lost.push(what.clone()) } }
+
+/// Prepares the shadow to note what it does not follow.
+priv fn be_strict(mut p: Shadow, s: Start) {
+    p.strict = true
+    p.slots = s.slots.clone()
+    let begins: Vec<(uint.U256, u32, u32)> = []
+    for b in s.hashes {
+        let words: Vec<u32> = []
+        for i in 0..(b.len() + 31) / 32 { words.push(fixed(mut p.terms, word_at(b, 32 * i))) }
+        let h = stiletto.codec.keccak_word(b)
+        let _ = hash_term(mut p.terms, words, b.len(), h)
+        if p.terms.hashed.get_cloned(stiletto.codec.B256.from_word(h)) is .Some((list, len)) { begins.push((h, list, len)) }
+    }
+    // Slots a little behind a hash are members of what begins there.
+    s.slots.for_each { _, list =>
+        for x in list {
+            if x.bit_len() <= 64 || p.terms.hashed.contains(stiletto.codec.B256.from_word(x)) { continue }
+            let found = false
+            for b in begins {
+                let behind = x.wrapping_sub(b.0)
+                if behind.bit_len() > 32 { continue }
+                p.terms.behind.insert(stiletto.codec.B256.from_word(x), (b.1, b.2, behind))
+                found = true
+                break
+            }
+            if !found { p.unknown.push(x) }
+        }
+    }
+}
+
+/// A key that depends on the inputs may be that of anything stored before.
+priv fn meet_slots(mut p: Shadow, address: stiletto.codec.Address, key: u32, site: u64) {
+    if !p.strict || is_fixed(p.terms, key) { return }
+    let list = p.slots.get_cloned(address) ?? []
+    if list.len() > MAX_SLOTS {
+        lose(mut p, "a storage key that depends on the inputs, in a contract with more than $MAX_SLOTS slots in use")
+        return
+    }
+    for i in 0..list.len() {
+        if split_hash(p.terms, key).0 is .Some(_) && p.unknown.contains(list[i]) {
+            lose(mut p, "a storage key that depends on the inputs, beside a slot whose own key is not known")
+            continue
+        }
+        let other = fixed(mut p.terms, list[i])
+        let same = equal(mut p.terms, key, other)
+        turn(mut p, same, mix(site, 1000 + i), true, .None)
+    }
+}
+
+/// A word that the inputs may change in a way that no term says.
+priv fn unsaid(mut p: Shadow, value: uint.U256) -> u32 {
+    p.sources.push(Source { step: 0, place: .Unsaid })
+    input_term(mut p.terms, (p.sources.len() - 1).to_u32(), 256, value)
+}
+
+priv fn pinned_by(op: u8) -> str {
+    match op {
+        0x51 | 0x52 | 0x53 | 0x5e | 0x37 | 0x39 | 0x3e | 0x20 | 0xf3 | 0xfd => "a place or length in memory that depends on the inputs"
+        0x35 => "a place in the call data that depends on the inputs"
+        0xf1 | 0xf2 | 0xf4 | 0xfa => "a call whose target, or what a precompile or cheatcode gets, depends on the inputs"
+        0xf0 | 0xf5 => "a contract made from what depends on the inputs"
+        0x0a => "a power that depends on the inputs"
+        _ => "${stiletto.bytecode.op_name(op)} of what depends on the inputs"
+    }
+}
+
+/// Arguments to begin with: zeros, and `n` of whatever there can be more of.
+priv fn plain_value(t: stiletto.codec.abi.Type, n: u64) -> stiletto.codec.abi.Value {
+    match t {
+        .Uint(_) => .Uint(uint.U256.ZERO)
+        .Int(_) => .Int(uint.U256.ZERO)
+        .Address => .Address(stiletto.codec.Address.ZERO)
+        .Bool => .Bool(false)
+        .FixedBytes(k) => .Bytes(Vec.filled(k, 0))
+        .Function => .Bytes(Vec.filled(24, 0))
+        .Bytes => .Bytes(Vec.filled(32 * n, 0))
+        .Text => .Text([])
+        .List(of) => .List(plain_values(n, n) { _ => of.view() })
+        .Array { of, len } => .List(plain_values(len, n) { _ => of.view() })
+        .Tuple(types) => .Tuple(plain_values(types.len(), n) { i => types[i] })
+    }
+}
+
+priv fn plain_values(count: u64, n: u64, type_at: u64 -> view stiletto.codec.abi.Type) -> Vec<stiletto.codec.abi.Value> {
+    let out: Vec<stiletto.codec.abi.Value> = []
+    for i in 0..count { out.push(plain_value(type_at(i), n)) }
+    out
+}
+
+/// Names what keeps its length, and its text, in every run.
+priv fn kept_of(t: stiletto.codec.abi.Type, mut out: Vec<str>) {
+    let what = match t {
+        .Bytes => "`bytes` of 0 and 64 bytes only"
+        .Text => "empty text only"
+        .List(of) => {
+            kept_of(of.view(), mut out)
+            "lists of 0 and 2 items only"
+        }
+        .Array { of, .. } => {
+            kept_of(of.view(), mut out)
+            return
+        }
+        .Tuple(types) => {
+            for x in types { kept_of(x, mut out) }
+            return
+        }
+        _ => return
+    }
+    if !out.contains(what) { out.push(what.clone()) }
+}
+
+/// A turn that a run has to take, for it to go where the solver said.
+@derive(Copy)
+priv struct Mark { site: u64, holds: bool, op: u8 }
+
+priv fn mark_of(t: Turn) -> Mark { Mark { site: t.site, holds: t.claim.holds, op: t.op } }
+
+priv fn admit(mut e: Explored, why: str) { if !e.left.contains(why) { e.left.push(why.clone()) } }
+
+/// Runs every way through one call of `method`, as far as it can.
+priv fn explore(mut f: Fuzzer, mut m: Machine, method: u64, mut failures: Vec<FuzzFailure>) -> Explored needs { StateAccess, Solver } fails { StateError } {
+    let inputs = f.target.methods[method].inputs.clone()
+    let out = Explored { label: f.target.methods[method].label.clone() }
+    kept_of(inputs, mut out.same)
+    let begun = std.perf.now_ns()
+    let sizes: Vec<u64> = if out.same.is_empty() { [0] } else { [0, 2] }
+    for n in sizes {
+        let first = FuzzStep { method, args: plain_value(inputs, n), from: 0, value: uint.U256.ZERO, wait: 0 }
+        let open: Vec<(FuzzStep, Vec<Mark>)> = [(first, [])]
+        while open.try_pop() is .Some(next) {
+            if out.ways >= MAX_WAYS || std.perf.now_ns() - begun > ONE_FUNCTION {
+                admit(mut out, if out.ways >= MAX_WAYS { "more than $MAX_WAYS ways" } else { "the time ran out" })
+                return out
+            }
+            out.ways += 1
+            let steps: Vec<FuzzStep> = [next.0.clone()]
+            let marks = next.1.clone()
+            let before = failures.len()
+            let _ = try_sequence(mut f, mut m, steps, mut failures)?
+            if failures.len() > before {
+                out.failed = true
+                out.left.clear()
+                return out
+            }
+            for x in f.untested { if x.starts_with("${out.label} needs ") { admit(mut out, "a cheatcode that is not there") } }
+            let p = shadow_run(mut f, mut m, steps)?
+            if p.wrong { admit(mut out, "code that Stiletto misread: please report this") }
+            if p.terms.doubt { admit(mut out, "a hash compared with a word whose origin is not known") }
+            if p.over { admit(mut out, "a run too long to follow") }
+            for x in p.lost { admit(mut out, x) }
+            if p.wrong { continue }
+            let strayed = p.turns.len() < marks.len()
+            for i in 0..std.num.min(marks.len(), p.turns.len()) {
+                let t = mark_of(p.turns[i])
+                if t.site != marks[i].site || t.holds != marks[i].holds || t.op != marks[i].op { strayed = true }
+            }
+            if strayed {
+                admit(mut out, if (p.sources.any { s => s.place is .Unsaid }) { "how much gas is left" } else { "a run that went elsewhere than the solver said" })
+                continue
+            }
+            let links: Vec<Vec<u32>> = []
+            for t in p.turns { links.push(inputs_in(p.terms, needed(p.terms, [t.claim]))) }
+            for i in marks.len()..p.turns.len() {
+                let t = p.turns[i]
+                let claims = related(p.turns[0..i], links[0..i], links[i])
+                claims.push(Claim { term: t.claim.term, holds: !t.claim.holds })
+                let asked = inputs_in(p.terms, needed(p.terms, claims))
+                let answer = solve(p.terms, claims, asked.len(), ONE_ANSWER) catch { e => {
+                    admit(mut out, "the solver failed: ${e.what}")
+                    return out
+                } }
+                match answer {
+                    .Impossible => ()
+                    .Unsure => admit(mut out, "a question that the solver did not answer in time")
+                    .Inputs(values) => {
+                        if !t.open {
+                            admit(mut out, pinned_by(t.op))
+                            continue
+                        }
+                        let more: Vec<Mark> = []
+                        for k in 0..i { more.push(mark_of(p.turns[k])) }
+                        more.push(Mark { site: t.site, holds: !t.claim.holds, op: t.op })
+                        if changed(f, p, steps, asked, values) is .Some(x) { open.push((x[0].clone(), more)) } else { admit(mut out, "inputs that are no arguments of the function") }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
