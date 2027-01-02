@@ -86,6 +86,25 @@ pub fn disassembly(code: [u8], from: u64, count: u64) -> str {
     }
 }
 
+pub const PLAIN_WARNING: str = "not all of the code could be read as structured code"
+
+/// Yul that does what the code does, or with `yul` off a form like Solidity for people. `function` is a selector or a
+/// signature.
+pub fn decompile(s: Setup, target: str, yul: bool, function: Option<str>, block: str) -> stiletto.bytecode.Decompiled needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ToolError } {
+    let l = load(s, target, block)?
+    let names: Vec<str> = []
+    for m in l.methods { names.push(m.function.signature()) }
+    let only: Option<u32> = .None
+    if function is .Some(f) {
+        let b = if f.starts_with("0x") { parse_hex(f)? } else { parse_function(f)?.selector().to_vec() }
+        if b.len() != 4 { fail no("not a selector: $f") }
+        only = .Some(b[0].to_u32() << 24 | b[1].to_u32() << 16 | b[2].to_u32() << 8 | b[3].to_u32())
+        if !(stiletto.bytecode.functions(l.code).any { e => Option.Some(e.selector) == only }) { fail no("the contract has no function $f") }
+        if !f.starts_with("0x") { names.push(parse_function(f)?.signature()) }
+    }
+    if yul { stiletto.bytecode.decompile_yul(runtime_of(l)?, names, only) } else { stiletto.bytecode.decompile(readable(l)?, names, only) }
+}
+
 /// Reads call data, or with `output` a function's return data.
 pub fn decode(signature: str, data: [u8], output: bool) -> str fails { ToolError } {
     // A bare tuple names no function.

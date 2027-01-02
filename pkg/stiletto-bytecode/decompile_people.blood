@@ -1,0 +1,316 @@
+namespace stiletto.bytecode
+
+// What only the form for people does: helpers are written out where they are called, checks that the compiler added become
+// the operation they guard, and memory is followed through each function, so that hashes turn into names of storage and
+// stores into the operands of a call, an event or a return. Everything here may say less than the code does; the Yul form
+// is the one to trust.
+
+priv fn num(n: u64) -> Ex { .Num(uint.U256.from_u64(n)) }
+priv fn word(name: str, args: Vec<Ex>) -> Ex { .Word { name: name.clone(), args: args.clone() } }
+priv fn is_num(e: Ex, n: u64) -> bool { e is .Num(c) && c == uint.U256.from_u64(n) }
+
+/// Words that start with `!` do something, and are not to be moved.
+priv fn is_deed(e: Ex) -> bool { e is .Word { name, .. } && name.starts_with("!") }
+
+priv fn list_size(list: Vec<St>) -> u64 {
+    let n: u64 = 0
+    for s in list {
+        n += 1
+        for b in inner_lists(s) { n += list_size(b) }
+    }
+    n
+}
+
+priv fn has_loop_or_leave(list: Vec<St>) -> bool {
+    for s in list { if s is .Loop { .. } | .Leave || (inner_lists(s).any { b => has_loop_or_leave(b) }) { return true } }
+    false
+}
+
+priv fn has_log(list: Vec<St>) -> bool {
+    for s in list { if s is .Do { op, .. } && op >= 0xa0 && op <= 0xa4 || (inner_lists(s).any { b => has_log(b) }) { return true } }
+    false
+}
+
+/// Writes short helpers out where they are called: those that encode, decode and check, which compilers make many of.
+priv fn write_helpers_out(mut funs: Vec<Fun>) {
+    // Reads the length out of the first slot of a text or of bytes.
+    let measures: Vec<u32> = [f.pc for f in funs if f.params.len() == 1 && f.rets.len() == 1 && has_panic(f.body, 0x22) && effects_of([f.clone()]).get_cloned(f.pc) == .Some(MEMORY)]
+    for _ in 0..8 {
+        let writes = effects_of(funs)
+        let easy: Map<u32, Fun> = Map.new()
+        for f in mut funs { f.body = lengths_named(move std.mem.replace(mut f.body, []), measures) }
+        for i in 1..funs.len() {
+            let f = funs[i]
+            let n = list_size(f.body)
+            let quiet = (writes.get_cloned(f.pc) ?? ANYTHING) & (STORAGE | TRANSIENT | RETURNED) == 0 && !has_log(f.body)
+            if !f.recursive && !has_loop_or_leave(f.body) && (n <= 5 || (quiet && n <= 40)) { easy.insert(f.pc, f.clone()) }
+        }
+        if easy.is_empty() { return }
+        let left: u64 = 30_000
+        for f in mut funs { f.body = helpers_out(move std.mem.replace(mut f.body, []), easy, mut f.names, mut left) }
+        let used: Vec<u32> = [0]
+        for f in funs { calls_in(f.body, mut used) }
+        funs.retain { f => used.contains(f.pc) }
+        let again = effects_of(funs)
+        for f in mut funs { tidy_body(mut f, again, 40) }
+        if left == 0 { return }
+    }
+}
+
+priv fn has_panic(list: Vec<St>, code: u64) -> bool { panic_in(list) == .Some(code) || (list.any { s => inner_lists(s).any { b => has_panic(b, code) } }) }
+
+priv fn lengths_named(move list: Vec<St>, measures: Vec<u32>) -> Vec<St> {
+    if measures.is_empty() { return list }
+    let out: Vec<St> = []
+    for s in move list {
+        match move s {
+            .Call { fun, args, outs, first } => if measures.contains(fun) { out.push(.Set { var: outs[0], value: .Word { name: "bytesLength", args }, first }) } else { out.push(.Call { fun, args, outs, first }) }
+            .If { cond, then, other } => out.push(.If { cond, then: lengths_named(move then, measures), other: lengths_named(move other, measures) })
+            .Loop { cond, body } => out.push(.Loop { cond, body: lengths_named(move body, measures) })
+            .Switch { on, cases, other } => {
+                let to: Vec<Case> = []
+                for x in move cases { to.push(Case { value: x.value, body: lengths_named(move x.body, measures) }) }
+                out.push(.Switch { on, cases: to, other: lengths_named(move other, measures) })
+            }
+            x => out.push(x)
+        }
+    }
+    out
+}
+
+priv fn helpers_out(move list: Vec<St>, easy: Map<u32, Fun>, mut n: Names, mut left: u64) -> Vec<St> {
+    let out: Vec<St> = []
+    for s in move list {
+        match move s {
+            .Call { fun, args, outs, first } => {
+                let size: u64 = if easy.get_view(fun) is .Some(f) { list_size(f.body) } else { left + 1 }
+                if size > left {
+                    if easy.contains(fun) { left = 0 }
+                    out.push(.Call { fun, args, outs, first })
+                    continue
+                }
+                left -= size
+                let f = easy.get_cloned(fun) ?? continue
+                let now: Vec<u32> = [n.count + v for v in 0..f.names.count]
+                n.count += f.names.count
+                for i in 0..f.params.len() { out.push(.Set { var: now[f.params[i].to_u64()], value: args[i].clone(), first: false }) }
+                let taken: Vec<bool> = []
+                out.append_move(move renamed(move f.body, now, mut taken, mut n))
+                for i in 0..outs.len() { out.push(.Set { var: outs[i], value: .Var(now[f.rets[i].to_u64()]), first: false }) }
+            }
+            .If { cond, then, other } => out.push(.If { cond, then: helpers_out(move then, easy, mut n, mut left), other: helpers_out(move other, easy, mut n, mut left) })
+            .Loop { cond, body } => out.push(.Loop { cond, body: helpers_out(move body, easy, mut n, mut left) })
+            .Switch { on, cases, other } => {
+                let to: Vec<Case> = []
+                for x in move cases { to.push(Case { value: x.value, body: helpers_out(move x.body, easy, mut n, mut left) }) }
+                out.push(.Switch { on, cases: to, other: helpers_out(move other, easy, mut n, mut left) })
+            }
+            x => out.push(x)
+        }
+    }
+    out
+}
+
+/// The code of the panic that a list consists of.
+priv fn panic_in(list: Vec<St>) -> Option<u64> {
+    if list.len() != 3 || !halts(list) { return .None }
+    let .Do { op, args } = list[0] else { return .None }
+    let .Do { op: o, args: more } = list[1] else { return .None }
+    if op != 0x52 || o != 0x52 { return .None }
+    let .Num(head) = args[1] else { return .None }
+    let .Num(code) = more[1] else { return .None }
+    let sign = uint.U256.from_u64(0x4e487b71)
+    if head == sign || head == sign.shl(224) { .Some(code.to_u64_saturating()) } else { .None }
+}
+
+/// Turns the compiler's checks into the operation they guard, which then is the kind that fails instead of wrapping.
+priv fn fold_checks(move list: Vec<St>) -> Vec<St> {
+    let out: Vec<St> = []
+    let rest = list
+    for s in mut rest { s = folded_inside(move std.mem.replace(mut s, .Break)) }
+    for i in 0..rest.len() {
+        let panic: Option<u64> = if rest[i] is .If { then, other, .. } && other.is_empty() { panic_in(then) } else { .None }
+        if panic is .Some(code) && rest[i] is .If { cond, .. } {
+            let asks = cond.clone()
+            // Too much memory asked for, which nobody means to ask.
+            if code == 0x41 { continue }
+            if (code == 0x11 && guards_before(asks, mut out)) || guards_after(code, asks, mut rest, i + 1) { continue }
+        }
+        out.push(std.mem.replace(mut rest[i], .Break))
+    }
+    out
+}
+
+priv fn folded_inside(move s: St) -> St {
+    match move s {
+        .If { cond, then, other } => {
+            // Folding would take the panic itself apart.
+            if panic_in(then) is .Some(_) { return .If { cond, then, other } }
+            .If { cond, then: fold_checks(move then), other: fold_checks(move other) }
+        }
+        .Loop { cond, body } => .Loop { cond, body: fold_checks(move body) }
+        .Switch { on, cases, other } => {
+            let to: Vec<Case> = []
+            for x in move cases { to.push(Case { value: x.value, body: fold_checks(move x.body) }) }
+            .Switch { on, cases: to, other: fold_checks(move other) }
+        }
+        x => x
+    }
+}
+
+priv fn sign_of(op: u8) -> str { match op { 0x01 => "+", 0x02 => "*", 0x03 => "-", 0x04 | 0x05 => "/", _ => "%" } }
+
+/// A check that comes after the operation it is for.
+priv fn guards_before(cond: Ex, mut out: Vec<St>) -> bool {
+    let vars: Vec<u32> = []
+    ex_vars(cond, mut vars)
+    for back in 0..std.num.min(out.len(), 8) {
+        let i = out.len() - 1 - back
+        let .Set { var, value, first } = out[i] else { continue }
+        if !vars.contains(var) { continue }
+        let .Op { op, args } = value else { continue }
+        // Any such check on the result of an addition, subtraction or product is there for it, whatever the type.
+        // `a + 1 == 0` is one too.
+        let wraps = op == 0x01 && cond is .Op { op: 0x15, args: c } && c[0] is .Var(w) && w == var
+        if op < 0x01 || op > 0x03 || !(wraps || args.any { a => holds(cond, a) } || cond is .Op { args: c, .. } && (c.any { x => x is .Num(_) })) { continue }
+        let to = St.Set { var, value: word(sign_of(op), args), first }
+        out[i] = to
+        return true
+    }
+    false
+}
+
+priv fn holds(e: Ex, part: Ex) -> bool { same_ex(e, part) || (e is .Op { args, .. } && (args.any { a => holds(a, part) })) }
+
+/// A check that comes before the operation it is for.
+priv fn guards_after(code: u64, cond: Ex, mut rest: Vec<St>, from: u64) -> bool {
+    let max = Ex.Num(uint.U256.MAX)
+    let wanted: Vec<(Ex, Ex)> = []
+    let .Op { op, args } = cond else { return false }
+    if code == 0x12 && op == 0x15 {
+        for i in from..rest.len() {
+            let to = with_division(move std.mem.replace(mut rest[i], .Break), args[0])
+            rest[i] = to
+        }
+        return true
+    }
+    if code != 0x11 { return false }
+    if op == 0x10 || op == 0x11 {
+        let (small, large) = if op == 0x10 { (args[0].clone(), args[1].clone()) } else { (args[1].clone(), args[0].clone()) }
+        let pair: Vec<Ex> = [small.clone(), large.clone()]
+        wanted.push((.Op { op: 0x03, args: pair.clone() }, word("-", pair)))
+        // `a > ~b`, or `a > max - b`.
+        if small is .Op { op: o, args: inner } && (o == 0x19 || (o == 0x03 && same_ex(inner[0], max))) {
+            let b = inner[inner.len() - 1].clone()
+            want_sum(mut wanted, large, b, "+", b)
+        }
+    }
+    if op == 0x15 || (op == 0x14 && (same_ex(args[0], max) || same_ex(args[1], max))) {
+        let x = if op == 0x15 || same_ex(args[1], max) { args[0].clone() } else { args[1].clone() }
+        let (step, sign) = if op == 0x15 { (max.clone(), "-") } else { (num(1), "+") }
+        want_sum(mut wanted, x, step, sign, num(1))
+        let pair: Vec<Ex> = [x.clone(), num(1)]
+        if op == 0x15 { wanted.push((.Op { op: 0x03, args: pair.clone() }, word("-", pair))) }
+    }
+    // `a + 1 == 0`, or the result of the operation within another test.
+    for x in args { if x is .Op { op: o, args: pair } && o >= 0x01 && o <= 0x03 {
+        wanted.push((x.clone(), word(sign_of(o), pair)))
+        if o != 0x03 { wanted.push((.Op { op: o, args: [pair[1].clone(), pair[0].clone()] }, word(sign_of(o), pair))) }
+    } }
+    for w in wanted {
+        for i in from..std.num.min(rest.len(), from + 12) {
+            let found = false
+            let to = replaced(move std.mem.replace(mut rest[i], .Break), w.0, w.1, mut found)
+            rest[i] = to
+            if found { return true }
+        }
+    }
+    false
+}
+
+/// `a + b` in either order, to be read as `a` with `c` added or taken away.
+priv fn want_sum(mut wanted: Vec<(Ex, Ex)>, a: Ex, b: Ex, sign: str, c: Ex) {
+    let to: Vec<Ex> = [a.clone(), c.clone()]
+    wanted.push((.Op { op: 0x01, args: [a.clone(), b.clone()] }, word(sign, to)))
+    wanted.push((.Op { op: 0x01, args: [b.clone(), a.clone()] }, word(sign, to)))
+}
+
+/// Divisions by `by`, which was found not to be zero.
+priv fn with_division(move s: St, by: Ex) -> St {
+    map_ex(move s) { e => divided(e, by) }
+}
+
+priv fn divided(e: Ex, by: Ex) -> Ex {
+    match e {
+        .Op { op, args } => {
+            let to: Vec<Ex> = [divided(a, by) for a in args]
+            if (op == 0x04 || op == 0x06) && same_ex(args[1], by) { .Word { name: sign_of(op), args: to } } else { .Op { op, args: to } }
+        }
+        .Word { name, args } => .Word { name: name.clone(), args: [divided(a, by) for a in args] }
+        x => x.clone()
+    }
+}
+
+/// A statement with every expression in it changed, in the lists it holds too.
+priv fn map_ex(move s: St, change: |Ex| -> Ex from { change }) -> St {
+    match move s {
+        .Set { var, value, first } => .Set { var, value: change(value), first }
+        .Do { op, args } => .Do { op, args: [change(a) for a in args] }
+        .Call { fun, args, outs, first } => .Call { fun, args: [change(a) for a in args], outs, first }
+        .If { cond, then, other } => {
+            let a: Vec<St> = []
+            for x in move then { a.push(map_ex(move x, change)) }
+            let b: Vec<St> = []
+            for x in move other { b.push(map_ex(move x, change)) }
+            .If { cond: change(cond), then: a, other: b }
+        }
+        .Loop { cond, body } => {
+            let a: Vec<St> = []
+            for x in move body { a.push(map_ex(move x, change)) }
+            .Loop { cond: change(cond), body: a }
+        }
+        .Switch { on, cases, other } => {
+            let to: Vec<Case> = []
+            for c in move cases {
+                let a: Vec<St> = []
+                for x in move c.body { a.push(map_ex(move x, change)) }
+                to.push(Case { value: c.value, body: a })
+            }
+            let b: Vec<St> = []
+            for x in move other { b.push(map_ex(move x, change)) }
+            .Switch { on: change(on), cases: to, other: b }
+        }
+        x => x
+    }
+}
+
+priv fn replaced(move s: St, from: Ex, to: Ex, mut found: bool) -> St {
+    if !(mentions(s, from)) { return s }
+    found = true
+    map_ex(move s) { e => with_part(e, from, to) }
+}
+
+priv fn mentions(s: St, part: Ex) -> bool {
+    let here = match s {
+        .Set { value, .. } => holds_deep(value, part)
+        .Do { args, .. } | .Call { args, .. } => args.any { a => holds_deep(a, part) }
+        .If { cond, .. } | .Loop { cond, .. } => holds_deep(cond, part)
+        .Switch { on, .. } => holds_deep(on, part)
+        _ => false
+    }
+    here || (inner_lists(s).any { b => b.any { x => mentions(x, part) } })
+}
+
+priv fn holds_deep(e: Ex, part: Ex) -> bool {
+    if same_ex(e, part) { return true }
+    match e { .Op { args, .. } | .Word { args, .. } => args.any { a => holds_deep(a, part) }, _ => false }
+}
+
+priv fn with_part(e: Ex, from: Ex, to: Ex) -> Ex {
+    if same_ex(e, from) { return to.clone() }
+    match e {
+        .Op { op, args } => .Op { op, args: [with_part(a, from, to) for a in args] }
+        .Word { name, args } => .Word { name: name.clone(), args: [with_part(a, from, to) for a in args] }
+        x => x.clone()
+    }
+}

@@ -1,0 +1,503 @@
+namespace stiletto.bytecode
+
+// From blocks that jump to one another to `if` and loops. What comes together again after a branch is the first block that
+// only the branch leads to and that both sides reach; code that does not nest so is written twice when it is short, and
+// otherwise the function keeps its blocks, one of which a loop chooses each time round.
+
+/// A function's blocks as a graph, in an order in which each comes after those that lead to it, loops aside.
+priv struct Graph {
+    ways: Vec<Vec<u32>>
+    /// Place in the order; `NO_NODE` for what cannot be reached.
+    rank: Vec<u32>
+    order: Vec<u32>
+    /// The closest block that every way to this one passes.
+    above: Vec<u32>
+    below: Vec<Vec<u32>>
+    /// Ways in that do not come from a loop's end.
+    fronts: Vec<u32>
+    head: Vec<bool>
+    /// For a loop's first block, those of the loop.
+    loops: Map<u32, Vec<bool>>
+    /// A loop can be entered elsewhere than at its first block.
+    tangled: bool
+}
+
+priv fn ways_of(e: End) -> Vec<u32> {
+    match e {
+        .Goto(w) => [w.to]
+        .Fork { yes, no, .. } => if yes.to == no.to { [yes.to] } else { [no.to, yes.to] }
+        _ => []
+    }
+}
+
+priv fn graph_of(f: Fun) -> Graph {
+    let n = f.nodes.len()
+    let g = Graph { ways: [ways_of(x.end) for x in f.nodes], rank: Vec.filled(n, NO_NODE), order: [], above: Vec.filled(n, NO_NODE), below: Vec.filled(n, []), fronts: Vec.filled(n, 0), head: Vec.filled(n, false), loops: Map.new(), tangled: false }
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let open: Vec<(u32, u64)> = [(0, 0)]
+    seen[0] = true
+    while !open.is_empty() {
+        let last = open.len() - 1
+        let (x, i) = open[last]
+        if i < g.ways[x.to_u64()].len() {
+            open[last].1 = i + 1
+            let y = g.ways[x.to_u64()][i]
+            if !seen[y.to_u64()] {
+                seen[y.to_u64()] = true
+                open.push((y, 0))
+            }
+        } else {
+            g.order.push(x)
+            let _ = open.try_pop()
+        }
+    }
+    g.order.reverse()
+    for i in 0..g.order.len() { g.rank[g.order[i].to_u64()] = i.to_u32() }
+    let ins: Vec<Vec<u32>> = Vec.filled(n, [])
+    for x in g.order { for y in g.ways[x.to_u64()] { ins[y.to_u64()].push(x) } }
+    g.above[0] = 0
+    let changed = true
+    while changed {
+        changed = false
+        for x in g.order[1..g.order.len()] {
+            let best = NO_NODE
+            for p in ins[x.to_u64()] {
+                if g.above[p.to_u64()] == NO_NODE { continue }
+                best = if best == NO_NODE { p } else { common(g, best, p) }
+            }
+            if best != g.above[x.to_u64()] {
+                g.above[x.to_u64()] = best
+                changed = true
+            }
+        }
+    }
+    for x in g.order {
+        if x != 0 { g.below[g.above[x.to_u64()].to_u64()].push(x) }
+        for p in ins[x.to_u64()] {
+            if g.rank[p.to_u64()] < g.rank[x.to_u64()] {
+                g.fronts[x.to_u64()] += 1
+                continue
+            }
+            if common(g, p, x) != x {
+                g.tangled = true
+                continue
+            }
+            g.head[x.to_u64()] = true
+            let inside: Vec<bool> = g.loops.get_cloned(x) ?? Vec.filled(n, false)
+            inside[x.to_u64()] = true
+            let todo: Vec<u32> = [p]
+            while todo.try_pop() is .Some(y) {
+                if inside[y.to_u64()] { continue }
+                inside[y.to_u64()] = true
+                for q in ins[y.to_u64()] { todo.push(q) }
+            }
+            g.loops.insert(x, inside)
+        }
+    }
+    g
+}
+
+/// The closest block that every way to `a` and every way to `b` passes.
+priv fn common(g: Graph, a: u32, b: u32) -> u32 {
+    let x = a
+    let y = b
+    while x != y {
+        while g.rank[x.to_u64()] > g.rank[y.to_u64()] { x = g.above[x.to_u64()] }
+        while g.rank[y.to_u64()] > g.rank[x.to_u64()] { y = g.above[y.to_u64()] }
+    }
+    x
+}
+
+priv struct Shaper {
+    f: Fun
+    g: Graph
+    /// Loops being written. Going to the start of one that is not the innermost has no form here.
+    open: Vec<u32>
+    /// Statements that may still be written, which bounds what is written twice.
+    left: u64
+    failed: bool
+    /// The variables that hold the selector.
+    selectors: Vec<u32>
+}
+
+/// Where control goes by itself at the end of a list, and where `continue` and `break` take it.
+@derive(Copy)
+priv struct Spot { after: u32, again: u32, out: u32 }
+
+priv const MAX_NEST: u64 = 120
+/// The longest code that is written out at each place that goes to it.
+priv const MAX_TWICE: u64 = 12
+/// The same for what functions of a dispatcher share: they are easier to read apart.
+priv const MAX_APART: u64 = 300
+
+/// The function as nested statements; `None` when its blocks do not nest.
+priv fn shape(mut f: Fun) -> Option<Vec<St>> {
+    let g = graph_of(f)
+    if g.tangled { return .None }
+    let count: u64 = 0
+    for n in f.nodes { count += n.steps.len() + 1 }
+    let s = Shaper { f: f.clone(), g, open: [], left: 400 + count * 6, failed: false, selectors: selectors_of(f) }
+    let body: Vec<St> = []
+    // The first block may be a loop's, and have values of its own for what it is called with.
+    pass(mut s, Way { to: 0, with: f.start.clone() }, mut body)
+    let rest = stretch(mut s, 0, Spot { after: NO_NODE, again: NO_NODE, out: NO_NODE }, 0)
+    body.append_move(move rest)
+    if s.failed { return .None }
+    f.names = s.f.names
+    .Some(body)
+}
+
+/// Statements from the block `start` on, until control goes to where `at` says it goes by itself.
+priv fn stretch(mut s: Shaper, start: u32, at: Spot, depth: u64) -> Vec<St> {
+    let out: Vec<St> = []
+    let x = start
+    if depth > MAX_NEST { s.failed = true }
+    while !s.failed {
+        if x == at.after { return out }
+        if x == at.out { out.push(.Break); return out }
+        if x == at.again { out.push(.Continue); return out }
+        if s.open.contains(x) { s.failed = true; return out }
+        let end = NO_NODE
+        if s.g.head[x.to_u64()] {
+            end = after_loop(mut s, x, at)
+            s.open.push(x)
+            let body = block(mut s, x, Spot { after: NO_NODE, again: x, out: end }, depth + 1)
+            let _ = s.open.try_pop()
+            out.push(.Loop { cond: .Num(uint.U256.ONE), body })
+            if end == NO_NODE { return out }
+            x = end
+            continue
+        }
+        let next = one_block(mut s, x, at, mut out, depth)
+        if next == NO_NODE { return out }
+        x = next
+    }
+    out
+}
+
+/// A loop's body, whose first block is the loop's.
+priv fn block(mut s: Shaper, x: u32, at: Spot, depth: u64) -> Vec<St> {
+    let out: Vec<St> = []
+    let next = one_block(mut s, x, at, mut out, depth)
+    if next != NO_NODE {
+        let rest = stretch(mut s, next, at, depth)
+        out.append_move(move rest)
+    }
+    out
+}
+
+/// Writes one block with what its branch leads to, and says where to go on; `NO_NODE` when control does not.
+priv fn one_block(mut s: Shaper, x: u32, at: Spot, mut out: Vec<St>, depth: u64) -> u32 {
+    let cost = s.f.nodes[x.to_u64()].steps.len() + 1
+    if s.left < cost { s.failed = true; return NO_NODE }
+    s.left -= cost
+    for st in s.f.nodes[x.to_u64()].steps { out.push(st.clone()) }
+    let end = s.f.nodes[x.to_u64()].end.clone()
+    match end {
+        .Halt => NO_NODE
+        .Leave(vals) => {
+            for i in 0..vals.len() { out.push(.Set { var: s.f.rets[i], value: expression(vals[i]), first: false }) }
+            out.push(.Leave)
+            NO_NODE
+        }
+        .Goto(w) => {
+            pass(mut s, w, mut out)
+            w.to
+        }
+        .Fork { cond, yes, no } => {
+            let asks = expression(cond)
+            let chooses = chooses_function(s, x, cond)
+            let join = joint(mut s, x, at, chooses)
+            if join == NO_NODE {
+                // One side goes into the `if`, and the other follows it.
+                let first = if chooses { !(cond_of(s, x, cond) is .Some(c) && is_unequal(c)) } else { weight(s, yes.to, at) <= weight(s, no.to, at) }
+                let (inner, rest) = if first { (yes, no) } else { (no, yes) }
+                let then: Vec<St> = []
+                pass(mut s, inner, mut then)
+                let more = stretch(mut s, inner.to, at, depth + 1)
+                then.append_move(move more)
+                let on = if first { asks } else { opposite(asks) }
+                if !falls(then) {
+                    out.push(.If { cond: on, then, other: [] })
+                    pass(mut s, rest, mut out)
+                    return rest.to
+                }
+                // Both come together only after all this.
+                let other: Vec<St> = []
+                pass(mut s, rest, mut other)
+                let others = stretch(mut s, rest.to, at, depth + 1)
+                other.append_move(move others)
+                out.push(.If { cond: on, then, other })
+                return at.after
+            }
+            let inside = Spot { after: join, again: at.again, out: at.out }
+            let then: Vec<St> = []
+            pass(mut s, yes, mut then)
+            let more = stretch(mut s, yes.to, inside, depth + 1)
+            then.append_move(move more)
+            let other: Vec<St> = []
+            pass(mut s, no, mut other)
+            let others = stretch(mut s, no.to, inside, depth + 1)
+            other.append_move(move others)
+            out.push(.If { cond: asks, then, other })
+            join
+        }
+    }
+}
+
+/// The selector, which is the first four bytes of the call data, under every name it has.
+priv fn selectors_of(f: Fun) -> Vec<u32> {
+    let words: Vec<u32> = []
+    let out: Vec<u32> = []
+    // Names for it may be found before what they name.
+    for _ in 0..3 {
+        for n in f.nodes {
+            for st in n.steps {
+                let .Set { var, value: .Op { op, args }, .. } = st else { continue }
+                if op == 0x35 && args[0] is .Num(c) && c.is_zero() && !words.contains(var) { words.push(var) }
+                if args.len() != 2 || out.contains(var) { continue }
+                let word = Ex.Num(uint.U256.from_u64(224))
+                let old = Ex.Num(uint.U256.ONE.shl(224))
+                let mask = Ex.Num(uint.U256.from_u64(0xffff_ffff))
+                let shifted = op == 0x1c && same_ex(args[0], word) && args[1] is .Var(v) && words.contains(v)
+                let divided = op == 0x04 && same_ex(args[1], old) && args[0] is .Var(v) && words.contains(v)
+                let masked = op == 0x16 && (args[0] is .Var(v) && out.contains(v) && same_ex(args[1], mask) || args[1] is .Var(w) && out.contains(w) && same_ex(args[0], mask))
+                if shifted || divided || masked { out.push(var) }
+            }
+        }
+    }
+    out
+}
+
+/// The comparison a branch is made on, where it is made right before.
+priv fn cond_of(s: Shaper, x: u32, cond: Val) -> Option<Ex> {
+    let want = cond
+    let out: Option<Ex> = .None
+    for st in s.f.nodes[x.to_u64()].steps { if st is .Set { var, value, .. } && want == .Var(var) { out = .Some(value.clone()) } }
+    out
+}
+
+/// `sub` and `xor` are zero for what is equal.
+priv fn is_unequal(e: Ex) -> bool { e is .Op { op, .. } && (op == 0x03 || op == 0x18 || op == 0x15) }
+
+/// Whether the branch is one of a dispatcher's.
+priv fn chooses_function(s: Shaper, x: u32, cond: Val) -> bool {
+    if s.selectors.is_empty() { return false }
+    let .Some(.Op { op, args }) = cond_of(s, x, cond) else { return false }
+    if args.len() != 2 || !(op == 0x14 || op == 0x10 || op == 0x11 || op == 0x03 || op == 0x18) { return false }
+    (args[0] is .Num(_) && args[1] is .Var(v) && s.selectors.contains(v)) || (args[1] is .Num(_) && args[0] is .Var(w) && s.selectors.contains(w))
+}
+
+/// Whether control can come to the end of the list.
+priv fn falls(list: Vec<St>) -> bool {
+    if list.is_empty() { return true }
+    match list[list.len() - 1] {
+        .Break | .Continue | .Leave => false
+        .Do { op, .. } => !ends(op)
+        .If { then, other, .. } => falls(then) || falls(other)
+        .Loop { cond, body } => !(cond is .Num(c) && !c.is_zero()) || breaks(body)
+        .Switch { cases, other, .. } => (cases.any { c => falls(c.body) }) || falls(other)
+        _ => true
+    }
+}
+
+/// Whether a `break` in the list leaves the loop the list is the body of.
+priv fn breaks(list: Vec<St>) -> bool {
+    for s in list {
+        let found = match s {
+            .Break => true
+            .If { then, other, .. } => breaks(then) || breaks(other)
+            .Switch { cases, other, .. } => (cases.any { c => breaks(c.body) }) || breaks(other)
+            _ => false
+        }
+        if found { return true }
+    }
+    false
+}
+
+priv fn opposite(e: Ex) -> Ex { if e is .Op { op, args } && op == 0x15 { args[0].clone() } else { .Op { op: 0x15, args: [e.clone()] } } }
+
+/// Gives the block a way leads to the values it finds on the stack.
+priv fn pass(mut s: Shaper, w: Way, mut out: Vec<St>) {
+    let sets: Vec<(u32, Ex)> = []
+    for j in s.f.nodes[w.to.to_u64()].joins {
+        let v = expression(w.with[j.0])
+        if !(v is .Var(id) && id == j.1) { sets.push((j.1, v)) }
+    }
+    // All at once: none may be overwritten that another still needs.
+    while !sets.is_empty() {
+        let free: Option<u64> = .None
+        for i in 0..sets.len() {
+            let used = false
+            for k in 0..sets.len() { if k != i && sets[k].1 is .Var(id) && id == sets[i].0 { used = true } }
+            if !used { free = .Some(i); break }
+        }
+        if free is .Some(i) {
+            let (var, value) = sets.swap_remove(i) ?? return
+            out.push(.Set { var, value, first: false })
+        } else {
+            let temp = name_of(mut s.f.names, NAME_TEMP, sets[0].0.to_u64(), 0)
+            out.push(.Set { var: temp, value: .Var(sets[0].0), first: false })
+            let gone = sets[0].0
+            for k in 0..sets.len() { if sets[k].1 is .Var(id) && id == gone { sets[k].1 = .Var(temp) } }
+        }
+    }
+}
+
+/// How much code an arm would put in an `if`; the most when it does not end soon.
+priv fn weight(s: Shaper, x: u32, at: Spot) -> u64 {
+    if x == at.out || x == at.again { return 0 }
+    1 + (short_end(s, x, MAX_TWICE) ?? 1000)
+}
+
+/// The statements from `x` on when every way from there ends within so many.
+priv fn short_end(s: Shaper, x: u32, most: u64) -> Option<u64> {
+    let n = s.f.nodes[x.to_u64()].steps.len() + 1
+    if n > most || s.g.head[x.to_u64()] { return .None }
+    for y in s.g.ways[x.to_u64()] { n += short_end(s, y, most - n) ?? return .None; if n > most { return .None } }
+    .Some(n)
+}
+
+/// Whether all that comes from the block on is a failure.
+priv fn fails_at(s: Shaper, x: u32) -> bool {
+    let y = x.to_u64()
+    for _ in 0..4 {
+        let n = s.f.nodes[y].steps.len()
+        if n >= 8 { return false }
+        match s.f.nodes[y].end {
+            .Halt => return n > 0 && s.f.nodes[y].steps[n - 1] is .Do { op, .. } && (op == 0xfd || op == 0xfe)
+            .Goto(w) => y = w.to.to_u64()
+            _ => return false
+        }
+    }
+    false
+}
+
+/// How many statements can be reached from `x`.
+priv fn extent(s: Shaper, x: u32) -> u64 {
+    let seen: Vec<u32> = []
+    let todo: Vec<u32> = [x]
+    let n: u64 = 0
+    while todo.try_pop() is .Some(y) {
+        if seen.contains(y) { continue }
+        seen.push(y)
+        n += s.f.nodes[y.to_u64()].steps.len() + 1
+        if n >= MAX_APART { return n }
+        for z in s.g.ways[y.to_u64()] { todo.push(z) }
+    }
+    n
+}
+
+/// Where the sides of the branch at `x` come together again; `NO_NODE` when they do not, or where `at` says already.
+priv fn joint(mut s: Shaper, x: u32, at: Spot, chooses: bool) -> u32 {
+    let best = NO_NODE
+    let best_short = true
+    for y in s.g.below[x.to_u64()] {
+        if s.g.fronts[y.to_u64()] < 2 || y == at.after || y == at.again || y == at.out { continue }
+        // Nobody means failures to be one place that the code comes together in.
+        if fails_at(s, y) || (chooses && extent(s, y) < MAX_APART) { continue }
+        let short = short_end(s, y, MAX_TWICE) is .Some(_)
+        // What is short can be written twice. Of the others the first is the join, and later ones come after it.
+        if best == NO_NODE || (best_short && !short) {
+            best = y
+            best_short = short
+        }
+    }
+    best
+}
+
+/// The block to put after the loop that starts at `x`; `NO_NODE` when nothing is.
+priv fn after_loop(mut s: Shaper, x: u32, at: Spot) -> u32 {
+    let .Some(inside) = s.g.loops.get_view(x) else { return NO_NODE }
+    let exits: Vec<u32> = []
+    for y in s.g.order { if inside[y.to_u64()] { for z in s.g.ways[y.to_u64()] { if !inside[z.to_u64()] && !exits.contains(z) { exits.push(z) } } } }
+    let reached: Map<u32, u32> = Map.new()
+    let longest: u32 = 0
+    let best = NO_NODE
+    for e in exits {
+        if short_end(s, e, MAX_TWICE) is .Some(_) && exits.len() > 1 { continue }
+        let todo: Vec<u32> = [e]
+        let seen: Vec<bool> = Vec.filled(s.f.nodes.len(), false)
+        while todo.try_pop() is .Some(y) {
+            if seen[y.to_u64()] || inside[y.to_u64()] { continue }
+            seen[y.to_u64()] = true
+            let known = y == at.after || y == at.out || y == at.again
+            // Besides places that can be gone to already, only what the loop alone leads to can be put right after it.
+            if !known && common(s.g, y, x) != x { continue }
+            let c = (reached.get_cloned(y) ?? 0) + 1
+            reached.insert(y, c)
+            if c > longest || (c == longest && turn_of(s, y, at) < turn_of(s, best, at)) {
+                longest = c
+                best = y
+            }
+            if !known { for z in s.g.ways[y.to_u64()] { todo.push(z) } }
+        }
+    }
+    if best == NO_NODE {
+        // Each way out ends soon. The one the loop's first block takes is the usual one, and none that fails is.
+        exits.retain { e => !fails_at(s, e) }
+        for z in s.g.ways[x.to_u64()] { if exits.contains(z) { best = z } }
+        if best == NO_NODE && !exits.is_empty() { best = exits[0] }
+    }
+    best
+}
+
+priv fn turn_of(s: Shaper, y: u32, at: Spot) -> u32 { if y == at.after || y == at.out || y == at.again { NO_NODE } else { s.g.rank[y.to_u64()] } }
+
+/// The function as a loop that goes from block to block, for when they do not nest. What only one place leads to is
+/// written there.
+priv fn flat(mut f: Fun) -> Vec<St> {
+    let g = graph_of(f)
+    let ins: Vec<u32> = Vec.filled(f.nodes.len(), 0)
+    for x in g.order { for y in g.ways[x.to_u64()] { ins[y.to_u64()] += 1 } }
+    let s = Shaper { f: f.clone(), g, open: [], left: 0, failed: false, selectors: [] }
+    let state = name_of(mut s.f.names, NAME_TEMP, 0xf_ffff_ffff, 0)
+    let cases: Vec<Case> = []
+    let todo: Vec<u32> = [0]
+    let listed: Vec<bool> = Vec.filled(f.nodes.len(), false)
+    listed[0] = true
+    while todo.try_pop() is .Some(x) { cases.push(Case { value: uint.U256.from_u32(x), body: tree(mut s, x, state, ins, mut listed, mut todo, 0) }) }
+    let out: Vec<St> = []
+    pass(mut s, Way { to: 0, with: f.start.clone() }, mut out)
+    out.push(.Set { var: state, value: .Num(uint.U256.ZERO), first: false })
+    out.push(.Loop { cond: .Num(uint.U256.ONE), body: [.Switch { on: .Var(state), cases, other: [] }] })
+    f.names = s.f.names
+    out
+}
+
+priv fn tree(mut s: Shaper, x: u32, state: u32, ins: Vec<u32>, mut listed: Vec<bool>, mut todo: Vec<u32>, depth: u64) -> Vec<St> {
+    let out: Vec<St> = [st.clone() for st in s.f.nodes[x.to_u64()].steps]
+    let end = s.f.nodes[x.to_u64()].end.clone()
+    match end {
+        .Halt => {}
+        .Leave(vals) => {
+            for i in 0..vals.len() { out.push(.Set { var: s.f.rets[i], value: expression(vals[i]), first: false }) }
+            out.push(.Leave)
+        }
+        .Goto(w) => branch(mut s, w, state, ins, mut listed, mut todo, depth, mut out)
+        .Fork { cond, yes, no } => {
+            let then: Vec<St> = []
+            branch(mut s, yes, state, ins, mut listed, mut todo, depth + 1, mut then)
+            let other: Vec<St> = []
+            branch(mut s, no, state, ins, mut listed, mut todo, depth + 1, mut other)
+            out.push(.If { cond: expression(cond), then, other })
+        }
+    }
+    out
+}
+
+priv fn branch(mut s: Shaper, w: Way, state: u32, ins: Vec<u32>, mut listed: Vec<bool>, mut todo: Vec<u32>, depth: u64, mut out: Vec<St>) {
+    pass(mut s, w, mut out)
+    let to = w.to.to_u64()
+    if ins[to] < 2 && !listed[to] && depth < 40 {
+        listed[to] = true
+        let more = tree(mut s, w.to, state, ins, mut listed, mut todo, depth + 1)
+        out.append_move(move more)
+        return
+    }
+    if !listed[to] {
+        listed[to] = true
+        todo.push(w.to)
+    }
+    out.push(.Set { var: state, value: .Num(uint.U256.from_u32(w.to)), first: false })
+}

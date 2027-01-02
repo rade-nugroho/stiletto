@@ -1,0 +1,132 @@
+namespace stiletto.bytecode
+
+// For code whose jumps cannot all be told: every block as it is, chosen by a loop that holds the place in the code, with
+// the stack in memory. Long, but right for any code.
+
+/// Words for the stack.
+priv const STACK_WORDS: u64 = 1024
+
+/// A block's name for the loop: its place, set apart when no jump may go there.
+priv fn place_of(l: Lift, pc: u64) -> uint.U256 { uint.U256.from_u64(if pc < l.targets.len() && l.targets[pc] { pc } else { pc | 1 << 32 }) }
+
+/// The variables that hold the place in the code and the top of the stack.
+priv const PLACE: u32 = 0
+priv const TOP: u32 = 1
+
+priv fn plain_form(code: [u8], l: Lift) -> Vec<Fun> {
+    // A `switch` tries its cases one by one, so they are grouped to keep what that costs low.
+    let groups: Vec<(uint.U256, Vec<Case>)> = []
+    let most: u32 = 2
+    for pc in 0..code.len() {
+        if l.index[pc] == 0 { continue }
+        let value = place_of(l, pc)
+        // Blocks share no other variables, so each may use the same names.
+        let f = plain_block(code, l, pc.to_u32())
+        most = std.num.max(most, f.names.count)
+        let here = Case { value, body: f.body }
+        let group = value.shr(8)
+        // Groups come in order, those that no jump goes to apart from the others.
+        let known: Option<u64> = .None
+        for back in 1..std.num.min(groups.len(), 2) + 1 { if groups[groups.len() - back].0 == group { known = .Some(groups.len() - back) } }
+        if known is .Some(i) { groups[i].1.push(here) } else { groups.push((group, [here])) }
+    }
+    let nowhere = St.Do { op: 0xfe, args: [] }
+    let cases: Vec<Case> = []
+    for g in move groups { cases.push(Case { value: g.0, body: [.Switch { on: .Var(PLACE), cases: g.1, other: [nowhere.clone()] }] }) }
+    let body: Vec<St> = []
+    body.push(.Set { var: PLACE, value: .Num(place_of(l, 0)), first: false })
+    body.push(.Set { var: TOP, value: .Num(uint.U256.ZERO), first: false })
+    body.push(.Loop { cond: .Num(uint.U256.ONE), body: [.Switch { on: .Op { op: 0x1c, args: [.Num(uint.U256.from_u64(8)), .Var(PLACE)] }, cases, other: [nowhere] }] })
+    [plain_fun(body, Names { ids: Map.new(), count: most }, [])]
+}
+
+priv fn plain_fun(body: Vec<St>, names: Names, rets: Vec<u32>) -> Fun { Fun { pc: 0, at: 0, outs: [], params: [], rets: rets.clone(), nodes: [], start: [], names: names.clone(), body: body.clone(), recursive: false, frame: 0 } }
+
+priv fn plain_block(code: [u8], l: Lift, pc: u32) -> Fun {
+    let w = new_sink(true, l.people)
+    let place = name_of(mut w.names, NAME_TEMP, 0, 0)
+    let top = name_of(mut w.names, NAME_TEMP, 0, 1)
+    let body = block_steps(code, l, pc, mut w, place, top)
+    // What the loop goes on with must not seem unused.
+    let f = plain_fun(body, w.names, [place, top])
+    for _ in 0..2 { tidy_body(mut f, Map.new(), 16) }
+    f
+}
+
+priv fn block_steps(code: [u8], l: Lift, pc: u32, mut w: Sink, place: u32, top: u32) -> Vec<St> {
+    let f = Frame { items: [], taken: 0, open: true, short: false }
+    let exit = run_block(code, pc, mut f, mut w)
+    let out: Vec<St> = []
+    let taken = f.taken.to_u64()
+    let invalid = St.Do { op: 0xfe, args: [] }
+    if taken > 0 { out.push(.If { cond: .Op { op: 0x10, args: [.Var(top), .Num(uint.U256.from_u64(32 * taken))] }, then: [invalid.clone()], other: [] }) }
+    if f.items.len() > taken {
+        let most = uint.U256.from_u64(32 * (STACK_WORDS - std.num.min(f.items.len() - taken, STACK_WORDS)))
+        out.push(.If { cond: .Op { op: 0x11, args: [.Var(top), .Num(most)] }, then: [invalid.clone()], other: [] })
+    }
+    out.append_move(move std.mem.replace(mut w.steps, []))
+    let held = name_of(mut w.names, NAME_TEMP, pc.to_u64() + 1, 0)
+    if exit is .Fork { cond, .. } { out.push(.Set { var: held, value: expression(cond), first: false }) }
+    let goal = name_of(mut w.names, NAME_TEMP, pc.to_u64() + 1, 1)
+    let yes: St = match exit {
+        .Jump(to) | .Fork { to, .. } => if to is .Num(c) {
+            if target_of(l, c) is .Some(t) { .Set { var: place, value: .Num(uint.U256.from_u32(t)), first: false } } else { invalid.clone() }
+        } else {
+            out.push(.Set { var: goal, value: expression(to), first: false })
+            .Set { var: place, value: .Var(goal), first: false }
+        }
+        .Fall(next) => .Set { var: place, value: .Num(uint.U256.from_u32(next)), first: false }
+        .Halt => invalid.clone()
+    }
+    if !(exit is .Halt) { put_back(f, pc, mut w, top, mut out) }
+    if exit is .Fork { next, .. } {
+        let no: St = if next.to_u64() < code.len() { .Set { var: place, value: .Num(place_of(l, next.to_u64())), first: false } } else { .Do { op: 0, args: [] } }
+        out.push(.If { cond: .Var(held), then: [yes], other: [no] })
+    } else if !(exit is .Halt) { out.push(yes) }
+    // No block's own statements hold other blocks, and the tests added here read nothing from the stack.
+    [match s {
+        .Set { var, value, first } => St.Set { var, value: with_items(value, top), first }
+        .Do { op, args } => St.Do { op, args: [with_items(a, top) for a in args] }
+        .Put { at, value } => St.Put { at: at.clone(), value: with_items(value, top) }
+        x => x.clone()
+    } for s in out]
+}
+
+/// An expression in which items of the stack are read from memory.
+priv fn with_items(e: Ex, top: u32) -> Ex {
+    match e {
+        .Item(i) => .Op { op: KEPT_LOAD, args: [.Op { op: 0x03, args: [.Var(top), .Num(uint.U256.from_u64(32 * i.to_u64() + 32))] }] }
+        .Op { op, args } => .Op { op, args: [with_items(a, top) for a in args] }
+        x => x.clone()
+    }
+}
+
+/// Writes what a block leaves on the stack, in an order in which nothing is overwritten that is still to be moved.
+priv fn put_back(f: Frame, pc: u32, mut w: Sink, top: u32, mut out: Vec<St>) {
+    let taken = f.taken.to_u64()
+    let puts: Vec<(u64, Ex)> = []
+    let temps: u64 = 2
+    for j in 0..f.items.len() { if !(f.items[j] is .In(i) && i.to_u64() + 1 + j == taken) { puts.push((j, expression(f.items[j]))) } }
+    while !puts.is_empty() {
+        let free: Option<u64> = .None
+        for i in 0..puts.len() {
+            let needed = false
+            for k in 0..puts.len() { if k != i && puts[k].1 is .Item(x) && x.to_u64() + 1 + puts[i].0 == taken { needed = true } }
+            if !needed { free = .Some(i); break }
+        }
+        if free is .Some(i) {
+            let (j, value) = puts.swap_remove(i) ?? return
+            let n = uint.U256.from_u64(32 * j).wrapping_sub(uint.U256.from_u64(32 * taken))
+            out.push(.Put { at: if n.is_zero() { .Var(top) } else if j > taken { .Op { op: 0x01, args: [.Var(top), .Num(n)] } } else { .Op { op: 0x03, args: [.Var(top), .Num(n.wrapping_neg())] } }, value })
+        } else {
+            // All that is left moves in circles. One value is set aside.
+            let held = puts[0].1.clone()
+            let temp = name_of(mut w.names, NAME_TEMP, pc.to_u64() + 1, temps)
+            temps += 1
+            out.push(.Set { var: temp, value: held.clone(), first: false })
+            for k in 0..puts.len() { if same_ex(puts[k].1, held) { puts[k].1 = .Var(temp) } }
+        }
+    }
+    if f.items.len() > taken { out.push(.Set { var: top, value: .Op { op: 0x01, args: [.Var(top), .Num(uint.U256.from_u64(32 * (f.items.len() - taken)))] }, first: false }) }
+    if f.items.len() < taken { out.push(.Set { var: top, value: .Op { op: 0x03, args: [.Var(top), .Num(uint.U256.from_u64(32 * (taken - f.items.len())))] }, first: false }) }
+}

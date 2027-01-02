@@ -1,0 +1,714 @@
+namespace stiletto.bytecode
+
+// Prints functions for people, in something like Solidity.
+
+priv struct Scribe {
+    out: std.bytes.Bytes
+    names: Map<u32, str>
+    known: Map<u32, str>
+    roots: Map<stiletto.codec.B256, u64>
+    vars: Map<u32, str>
+    /// Variables that hold whether a call succeeded, and the number that its results go by.
+    oks: Map<u32, u64>
+    calls: u64
+    sure: Vec<u32>
+    /// Within a place in memory or the like, where nobody asks whether a sum wraps.
+    plain: bool
+    arrays: Vec<Ex>
+    texts: Vec<Ex>
+    args: Vec<str>
+    /// Their types.
+    kinds: Vec<str>
+    /// What the function returns, by its own variables.
+    rets: Vec<u32>
+}
+
+priv fn Scribe.line(mut p: Scribe, depth: u64, text: str) {
+    for _ in 0..depth { p.out.push_str("    ") }
+    p.out.push_str(text)
+    p.out.push_byte('\n')
+}
+
+priv fn Scribe.var(mut p: Scribe, v: u32) -> str {
+    if p.vars.get_cloned(v) is .Some(s) { return s }
+    let s = "v${p.vars.len()}"
+    p.vars.insert(v, s.clone())
+    s
+}
+
+/// A number the way people would write it.
+priv fn said_number(c: uint.U256) -> str {
+    if c.bit_len() == 256 && c.bit_not().bit_len() < 64 { return if c == uint.U256.MAX { "type(uint256).max" } else { "-${c.wrapping_neg()}" } }
+    if c.bit_len() > 16 && c.popcount() == c.bit_len() && c.bit_len() % 8 == 0 { return "type(uint${c.bit_len()}).max" }
+    if c.bit_len() <= 20 { return "$c" }
+    let digits = "$c"
+    let zeros: u64 = 0
+    while zeros + 1 < digits.len() && digits.byte(digits.len() - 1 - zeros) == '0' { zeros += 1 }
+    if zeros >= 5 && digits.len() - zeros <= 6 { return "${digits[0..digits.len() - zeros]}e$zeros" }
+    // As long as a selector, which most such numbers are.
+    if c.bit_len() > 24 && c.bit_len() <= 32 { return stiletto.codec.quantity(c) }
+    if c.bit_len() <= 48 { digits } else { stiletto.codec.quantity(c) }
+}
+
+// How tightly operators bind, the tightest first.
+priv const ATOM: u64 = 0
+priv const UNARY: u64 = 1
+priv const TIMES: u64 = 2
+priv const PLUS: u64 = 3
+priv const SHIFT: u64 = 4
+priv const BIT_AND: u64 = 5
+priv const BIT_XOR: u64 = 6
+priv const BIT_OR: u64 = 7
+priv const LESS: u64 = 8
+priv const EQUAL: u64 = 9
+
+priv fn Scribe.within(mut p: Scribe, e: Ex, most: u64) -> str {
+    let (s, tight) = p.say(e)
+    if tight > most { "($s)" } else { s }
+}
+
+priv fn Scribe.both(mut p: Scribe, args: Vec<Ex>, sign: str, tight: u64) -> (str, u64) {
+    let a = p.within(args[0], tight)
+    let b = p.within(args[1], tight - 1)
+    ("$a $sign $b", tight)
+}
+
+/// For operators whose place among the others few remember.
+priv fn Scribe.loose(mut p: Scribe, args: Vec<Ex>, sign: str, tight: u64) -> (str, u64) {
+    let most = if tight == EQUAL || tight == LESS { PLUS } else { UNARY }
+    let a = p.within(args[0], most)
+    let b = p.within(args[1], most)
+    ("$a $sign $b", tight)
+}
+
+priv fn Scribe.list_of(mut p: Scribe, args: [Ex]) -> str {
+    let out: Vec<str> = []
+    for a in args {
+        let (s, _) = p.say(a)
+        out.push(s)
+    }
+    std.text.join(out, ", ")
+}
+
+priv fn is_truth(e: Ex) -> bool { e is .Op { op, .. } && is_test(op) || e is .Op { op: 0x16 | 0x17, args } && is_truth(args[0]) && is_truth(args[1]) }
+
+priv fn Scribe.is_flag(p: Scribe, e: Ex) -> bool { is_truth(e) || e is .Var(v) && p.oks.contains(v) }
+
+priv fn is_address(e: Ex) -> bool {
+    match e {
+        .Op { op, args } => op == 0x33 || op == 0x30 || op == 0x32 || op == 0x41 || (op == 0x16 && (same_ex(args[0], .Num(address_mask())) || same_ex(args[1], .Num(address_mask()))))
+        _ => false
+    }
+}
+
+priv fn Scribe.is_address(p: Scribe, e: Ex) -> bool { is_address(e) || p.has_type(e, "address") }
+
+/// Whether a value is known to be of a type, so that cutting it to that changes nothing.
+priv fn Scribe.has_type(p: Scribe, e: Ex, kind: str) -> bool {
+    if e is .Word { name, args } && name == "arg" && args[0] is .Num(i) { return i.to_u64_saturating() < p.kinds.len() && p.kinds[i.low_u64()] == kind }
+    type_cut(e) is .Some(t) && t.1 == kind
+}
+
+priv fn Scribe.address(mut p: Scribe, e: Ex) -> str {
+    if e is .Num(c) { return "address(${stiletto.codec.quantity(c)})" }
+    if p.is_address(e) { return p.say(e).0 }
+    "address(${p.say(e).0})"
+}
+
+/// An expression, and how tightly its outermost operator binds.
+priv fn Scribe.say(mut p: Scribe, e: Ex) -> (str, u64) {
+    match e {
+        .Num(c) => (said_number(c), ATOM)
+        .Var(v) => (if p.oks.get_cloned(v) is .Some(n) { "ok$n" } else { p.var(v) }, ATOM)
+        .Blank(at) => ("immutable_${stiletto.codec.quantity_u64(at.to_u64())}", ATOM)
+        .Op { op, args } => p.say_op(op, args)
+        .Word { name, args } => match name {
+            "+" | "-" => p.both(args, name, PLUS)
+            "*" | "/" | "%" => p.both(args, name, TIMES)
+            "arg" => (p.argument(args[0]), ATOM)
+            "bytesLength" => (if args[0] is .Op { op: 0x54, args: place } { "${p.place(place[0])}.length" } else { "bytesLength(${p.say(args[0]).0})" }, ATOM)
+            "length" => ("${p.say(args[0]).0}.length", ATOM)
+            "item" => ("${p.say(args[0]).0}[${p.say(args[1]).0}]", ATOM)
+            "entry" | "items" => ("slotOf(${p.place(e)})", ATOM)
+            "free" => ("mem${p.say(args[0]).0}", ATOM)
+            "data0" => ("bytes32(msg.data)", ATOM)
+            "memory" => (p.region("memory", args[0], args[1]), ATOM)
+            "result" => {
+                let n: u64 = if args[0] is .Var(v) { p.oks.get_cloned(v) ?? 0 } else { 0 }
+                (if is_num(args[1], 0) { "result$n" } else { "result$n[${p.say(args[1]).0}]" }, ATOM)
+            }
+            _ => if args.is_empty() { (name.clone(), ATOM) } else { ("$name(${p.list_of(args)})", ATOM) }
+        }
+        _ => ("unknown", ATOM)
+    }
+}
+
+priv fn Scribe.argument(mut p: Scribe, i: Ex) -> str {
+    let n = if i is .Num(c) { c.to_u64_saturating() } else { 0 }
+    if n < p.args.len() { p.args[n].clone() } else { "arg$n" }
+}
+
+priv fn Scribe.region(mut p: Scribe, what: str, at: Ex, size: Ex) -> str { "$what[${p.index(at)}; ${p.index(size)}]" }
+
+priv fn Scribe.index(mut p: Scribe, e: Ex) -> str {
+    let before = p.plain
+    p.plain = true
+    let (s, _) = p.say(e)
+    p.plain = before
+    s
+}
+
+priv fn Scribe.signed(mut p: Scribe, args: Vec<Ex>, sign: str, tight: u64) -> (str, u64) { ("int256(${p.say(args[0]).0}) $sign int256(${p.say(args[1]).0})", tight) }
+
+priv fn Scribe.say_op(mut p: Scribe, op: u8, args: Vec<Ex>) -> (str, u64) {
+    match op {
+        // The kind that wraps; the kind that fails is a word of its own.
+        0x01 | 0x02 | 0x03 | 0x0a => {
+            let sign = match op { 0x01 => "+", 0x02 => "*", 0x03 => "-", _ => "**" }
+            if p.plain || leads_to_memory(args[0]) || leads_to_memory(args[1]) { return p.both(args, sign, if op == 0x0a { UNARY } else if op == 0x02 { TIMES } else { PLUS }) }
+            ("unchecked(${p.within(args[0], if op == 0x0a { ATOM } else { PLUS })} $sign ${p.within(args[1], if op == 0x0a { ATOM } else { TIMES })})", ATOM)
+        }
+        0x04 => p.both(args, "/", TIMES)
+        0x05 => p.signed(args, "/", TIMES)
+        0x06 => p.both(args, "%", TIMES)
+        0x07 => p.signed(args, "%", TIMES)
+        0x10 => p.loose(args, "<", LESS)
+        0x11 => p.loose(args, ">", LESS)
+        0x12 => p.signed(args, "<", LESS)
+        0x13 => p.signed(args, ">", LESS)
+        0x14 => p.loose(args, "==", EQUAL)
+        0x15 => {
+            if args[0] is .Op { op: o, args: inner } {
+                match o {
+                    0x15 => if p.is_flag(inner[0]) { return p.say(inner[0]) }
+                    0x10 => return p.loose(inner, ">=", LESS)
+                    0x11 => return p.loose(inner, "<=", LESS)
+                    0x12 => return p.signed(inner, ">=", LESS)
+                    0x13 => return p.signed(inner, "<=", LESS)
+                    0x14 => return p.loose(inner, "!=", EQUAL)
+                    _ => {}
+                }
+            }
+            if p.is_flag(args[0]) { ("!${p.within(args[0], UNARY)}", UNARY) } else { ("${p.within(args[0], LESS)} == 0", EQUAL) }
+        }
+        0x16 => {
+            if type_cut(.Op { op, args: args.clone() }) is .Some(t) {
+                if p.has_type(t.0, t.1) || (t.1 == "address" && is_address(t.0)) { return p.say(t.0) }
+                return ("${t.1}(${p.say(t.0).0})", ATOM)
+            }
+            if is_truth(args[0]) && is_truth(args[1]) { return ("${p.within(args[0], EQUAL)} && ${p.within(args[1], EQUAL)}", 10) }
+            p.loose(args, "&", BIT_AND)
+        }
+        0x17 => if is_truth(args[0]) && is_truth(args[1]) { ("${p.within(args[0], EQUAL)} || ${p.within(args[1], EQUAL)}", 11) } else { p.loose(args, "|", BIT_OR) }
+        0x18 => p.loose(args, "^", BIT_XOR)
+        0x19 => ("~${p.within(args[0], UNARY)}", UNARY)
+        0x0b => if type_cut(.Op { op, args: args.clone() }) is .Some(t) { ("${t.1}(${p.say(t.0).0})", ATOM) } else { ("signextend(${p.list_of(args)})", ATOM) }
+        0x1b | 0x1c | 0x1d => {
+            let by = p.within(args[0], PLUS)
+            if op == 0x1d { ("int256(${p.say(args[1]).0}) >> $by", SHIFT) } else { ("${p.within(args[1], SHIFT)} ${if op == 0x1b { "<<" } else { ">>" }} $by", SHIFT) }
+        }
+        0x20 => ("keccak256(${p.region("memory", args[0], args[1])})", ATOM)
+        0x30 => ("address(this)", ATOM)
+        0x31 => ("${p.address(args[0])}.balance", ATOM)
+        0x32 => ("tx.origin", ATOM)
+        0x33 => ("msg.sender", ATOM)
+        0x34 => ("msg.value", ATOM)
+        0x35 => ("bytes32(msg.data[${p.index(args[0])}:])", ATOM)
+        0x36 => ("msg.data.length", ATOM)
+        0x38 => ("address(this).code.length", ATOM)
+        0x3a => ("tx.gasprice", ATOM)
+        0x3b => ("${p.address(args[0])}.code.length", ATOM)
+        0x3d => ("returndata.length", ATOM)
+        0x3f => ("${p.address(args[0])}.codehash", ATOM)
+        0x40 => ("blockhash(${p.say(args[0]).0})", ATOM)
+        0x41 => ("block.coinbase", ATOM)
+        0x42 => ("block.timestamp", ATOM)
+        0x43 => ("block.number", ATOM)
+        0x44 => ("block.prevrandao", ATOM)
+        0x45 => ("block.gaslimit", ATOM)
+        0x46 => ("block.chainid", ATOM)
+        0x47 => ("address(this).balance", ATOM)
+        0x48 => ("block.basefee", ATOM)
+        0x4a => ("block.blobbasefee", ATOM)
+        0x51 => ("memory[${p.index(args[0])}]", ATOM)
+        0x54 => {
+            let s = p.place(args[0])
+            let is_length = (p.arrays.any { x => same_ex(x, args[0]) }) && !(p.texts.any { x => same_ex(x, args[0]) })
+            (if is_length { "$s.length" } else { s }, ATOM)
+        }
+        0x5c => ("transient.${p.place(args[0])}", ATOM)
+        0x5a => ("gasleft()", ATOM)
+        0xf0 | 0xf5 => ("create${if op == 0xf5 { "2" } else { "" }}{value: ${p.say(args[0]).0}${if op == 0xf5 { ", salt: ${p.say(args[3]).0}" } else { "" }}}(${p.region("memory", args[1], args[2])})", ATOM)
+        _ => ("${op_name(op).lower()}(${p.list_of(args)})", ATOM)
+    }
+}
+
+/// A place in storage by name.
+priv fn Scribe.place(mut p: Scribe, e: Ex) -> str {
+    match e {
+        .Num(c) => if c.bit_len() <= 32 { "slot$c" } else { "slot_${stiletto.codec.to_hex(c.to_be_bytes()[0..4])}" }
+        .Word { name, args } if name == "entry" => "${p.place(args[0])}[${p.say(args[1]).0}]"
+        .Word { name, args } if name == "items" => "${p.place(args[0])}[0]"
+        .Op { op: 0x01, .. } => {
+            let s = sum_of(e)
+            let .Some(i) = s.parts.find_index { x => x is .Word { .. } && is_place(x) } else { return "storage[${p.index(e)}]" }
+            let base = s.parts[i].clone()
+            let _ = s.parts.remove(i) ?? .Back
+            let more = s.more
+            if base is .Word { name, args } && name == "items" { return "${p.place(args[0])}[${p.plain_sum(s)}]" }
+            s.more = uint.U256.ZERO
+            "${p.place(base)}${if s.parts.is_empty() { "" } else { "[${p.plain_sum(s)}]" }}${if more.is_zero() { "" } else { ".field${said_number(more)}" }}"
+        }
+        _ => "storage[${p.index(e)}]"
+    }
+}
+
+/// A sum within an index, where nobody asks whether it can wrap.
+priv fn Scribe.plain_sum(mut p: Scribe, s: Sum) -> str {
+    let list: Vec<str> = []
+    for x in s.parts { list.push(if x is .Op { op: 0x02, args } { "${p.within(args[0], TIMES)} * ${p.within(args[1], UNARY)}" } else { p.within(x, PLUS) }) }
+    if !s.more.is_zero() || list.is_empty() { list.push(said_number(s.more)) }
+    std.text.join(list, " + ")
+}
+
+/// The call that a word stands for, and whether it has anything to say about success.
+priv fn Scribe.call_text(mut p: Scribe, name: str, args: Vec<Ex>) -> str {
+    let parts = name.split(" ")
+    let kind = parts[1].clone()
+    let what = parts[2].clone()
+    let extra: Vec<str> = []
+    if !is_num(args[1], 0) { extra.push("value: ${p.say(args[1]).0}") }
+    // `transfer` and `send` give gas only when there is no ether, for which the EVM adds as much.
+    if args[2] is .Op { op, args: pair } && op == 0x02 && (is_num(pair[0], 2300) || is_num(pair[1], 2300)) { extra.push("gas: 2300") } else if !(args[2] is .Op { op, .. } && op == 0x5a) { extra.push("gas: ${p.say(args[2]).0}") }
+    let options = if extra.is_empty() { "" } else { "{${std.text.join(extra, ", ")}}" }
+    let to = p.address(args[0])
+    if !what.starts_with("0x") { return "$to.$kind$options(${if args.len() > 3 { p.say(args[3]).0 } else { "\"\"" }})" }
+    let n = (uint.U256.parse(what) ?? uint.U256.ZERO).low_u64().to_u32()
+    let title = if p.known.get_cloned(n) is .Some(k) { k[0..k.find("(") ?? 0].clone() } else { "f_${what[2..]}" }
+    "$to.$title$options(${p.list_of(args[3..args.len()])})${if kind == "delegatecall" || kind == "callcode" { " /* $kind */" } else { "" }}"
+}
+
+/// What a halt says: `revert("...")` and the like.
+priv fn Scribe.halt_text(mut p: Scribe, op: u8, args: Vec<Ex>) -> str {
+    let said = args.len() == 1
+    match op {
+        0x00 => "return;"
+        0xf3 => if said && args[0] is .Word { args: w, .. } { if w.len() == 1 { "return ${p.say(w[0]).0};" } else { "return (${p.list_of(w)});" } } else { "return ${p.region("memory", args[0], args[1])};" }
+        0xfd => {
+            if !said { return "revert(${p.region("memory", args[0], args[1])});" }
+            let .Word { name, args: w } = args[0] else { return "revert();" }
+            match name {
+                "nothing" => "revert();"
+                "text" => "revert(${p.quoted(w[0])});"
+                "panic" => {
+                    let code: u64 = if w[0] is .Num(c) { c.to_u64_saturating() } else { 0 }
+                    "revert Panic(${stiletto.codec.quantity_u64(code)}); // ${panic_text(code)}"
+                }
+                _ => "revert ${name[6..]}(${p.list_of(w)});"
+            }
+        }
+        0xff => "selfdestruct(${p.address(args[0])});"
+        _ => "invalid();"
+    }
+}
+
+priv fn panic_text(code: u64) -> str {
+    let data = [0x4eu8, 0x48, 0x7b, 0x71].to_vec()
+    for _ in 0..31 { data.push(0) }
+    data.push(std.num.min(code, 255).to_u8())
+    stiletto.codec.revert_reason(data)
+}
+
+priv fn Scribe.quoted(mut _p: Scribe, e: Ex) -> str {
+    let .Word { name, .. } = e else { return "\"\"" }
+    let out = "\""
+    for c in stiletto.codec.printable(name, false).chars() {
+        if c == '"' || c == '\\' { out.push("\\") }
+        out.push_char(c)
+    }
+    out.push("\"")
+    out
+}
+
+priv fn type_of(e: Ex) -> str {
+    if is_truth(e) { return "bool" }
+    if is_address(e) { return "address" }
+    if type_cut(e) is .Some(t) { return t.1 }
+    "uint256"
+}
+
+priv fn Scribe.statements(mut p: Scribe, list: Vec<St>, depth: u64) { for s in list { p.statement(s, depth) } }
+
+priv fn Scribe.statement(mut p: Scribe, s: St, depth: u64) {
+    match s {
+        .Set { var, value, first } => {
+            if value is .Word { name, args } && name.starts_with("!call") {
+                p.calls += 1
+                let n = p.calls
+                let text = p.call_text(name, args)
+                p.oks.insert(var, n)
+                p.line(depth, if p.sure.contains(var) { "result$n = $text;" } else { "(bool ok$n, result$n) = $text;" })
+                return
+            }
+            let v = p.say(value).0
+            let head = if first { "${type_of(value)} " } else { "" }
+            p.line(depth, "$head${p.var(var)} = $v;")
+        }
+        .Declare(vars) => for v in vars { p.line(depth, "uint256 ${p.var(v)};") }
+        .Do { op, args } => if !is_value(op) { p.deed(op, args, depth) }
+        .Call { fun, args, outs, first } => {
+            let text = "${p.names.get_cloned(fun) ?? "fun"}(${p.list_of(args)});"
+            let to: Vec<str> = [p.var(v) for v in outs]
+            p.line(depth, if outs.is_empty() { text } else if outs.len() == 1 { "${if first { "uint256 " } else { "" }}${to[0]} = $text" } else { "(${std.text.join([if first { "uint256 $x" } else { x.clone() } for x in to], ", ")}) = $text" })
+        }
+        .If { cond, then, other } => p.choice(cond, then, other, depth)
+        .Loop { cond, body } => {
+            p.line(depth, "while (${if cond is .Num(_) { "true" } else { p.condition(cond) }}) {")
+            p.statements(body, depth + 1)
+            p.line(depth, "}")
+        }
+        .Switch { on, cases, other } => {
+            let x = p.within(on, LESS)
+            for i in 0..cases.len() {
+                p.line(depth, "${if i > 0 { "} else " } else { "" }}if ($x == ${said_number(cases[i].value)}) {")
+                p.statements(cases[i].body, depth + 1)
+            }
+            if !other.is_empty() {
+                p.line(depth, "} else {")
+                p.statements(other, depth + 1)
+            }
+            p.line(depth, "}")
+        }
+        .Break => p.line(depth, "break;")
+        .Continue => p.line(depth, "continue;")
+        .Leave => p.line(depth, p.leaving())
+        .Say(e) => if e is .Word { name, args } {
+            if name.starts_with("!call") { p.line(depth, "${p.call_text(name, args)};") } else { p.line(depth, "${name[1..]}(${p.list_of(args)});") }
+        }
+        _ => {}
+    }
+}
+
+priv fn Scribe.leaving(mut p: Scribe) -> str {
+    if p.rets.is_empty() { return "return;" }
+    let to: Vec<str> = [p.var(v) for v in p.rets.clone()]
+    if to.len() == 1 { "return ${to[0]};" } else { "return (${std.text.join(to, ", ")});" }
+}
+
+priv fn Scribe.condition(mut p: Scribe, e: Ex) -> str {
+    let (s, _) = p.say(e)
+    if is_truth(e) || e is .Var(_) && s.starts_with("ok") { s } else { "${p.within(e, LESS)} != 0" }
+}
+
+priv fn Scribe.choice(mut p: Scribe, cond: Ex, then: Vec<St>, other: Vec<St>, depth: u64) {
+    // `require`, when all that the branch does is fail.
+    if other.is_empty() && then.len() == 1 && then[0] is .Do { op, args } && op == 0xfd && args.len() == 1 && args[0] is .Word { name, args: w } {
+        let good = p.condition(as_condition(opposite(cond)))
+        match name {
+            "nothing" => { p.line(depth, "require($good);"); return }
+            "text" => { p.line(depth, "require($good, ${p.quoted(w[0])});"); return }
+            _ => {
+                p.line(depth, "if (${p.condition(cond)}) ${p.halt_text(op, args)}")
+                return
+            }
+        }
+    }
+    p.line(depth, "if (${p.condition(cond)}) {")
+    p.statements(then, depth + 1)
+    if !other.is_empty() {
+        p.line(depth, "} else {")
+        p.statements(other, depth + 1)
+    }
+    p.line(depth, "}")
+}
+
+priv fn Scribe.deed(mut p: Scribe, op: u8, args: Vec<Ex>, depth: u64) {
+    if ends(op) {
+        p.line(depth, p.halt_text(op, args))
+        return
+    }
+    let text = match op {
+        0x55 => p.assignment(args)
+        0x5d => "transient.${p.place(args[0])} = ${p.say(args[1]).0}"
+        0x52 => "memory[${p.index(args[0])}] = ${p.say(args[1]).0}"
+        0x53 => "memory[${p.index(args[0])}; 1] = ${p.say(args[1]).0}"
+        0x37 => "${p.region("memory", args[0], args[2])} = ${if whole_argument(args) is .Some(a) { p.say(a).0 } else { p.region("msg.data", args[1], args[2]) }}"
+        0x39 => "${p.region("memory", args[0], args[2])} = ${p.region("address(this).code", args[1], args[2])}"
+        0x3c => "${p.region("memory", args[1], args[3])} = ${p.region("${p.address(args[0])}.code", args[2], args[3])}"
+        0x3e => "${p.region("memory", args[0], args[2])} = ${p.region("returndata", args[1], args[2])}"
+        0x5e => "${p.region("memory", args[0], args[2])} = ${p.region("memory", args[1], args[2])}"
+        _ => p.say(.Op { op, args: args.clone() }).0
+    }
+    p.line(depth, "$text;")
+}
+
+/// The argument that a CALLDATACOPY copies from its start to its end.
+priv fn whole_argument(args: Vec<Ex>) -> Option<Ex> {
+    let .Word { name, args: one } = args[2] else { return .None }
+    if name == "length" && same_ex(args[1], .Op { op: 0x01, args: [one[0].clone(), num(36)] }) { .Some(one[0].clone()) } else { .None }
+}
+
+/// A write to storage: `+=` and the like, and only the changed bits of a slot that several variables share.
+priv fn Scribe.assignment(mut p: Scribe, args: Vec<Ex>) -> str {
+    let old = Ex.Op { op: 0x54, args: [args[0].clone()] }
+    let to = p.say(old).0
+    if args[1] is .Word { name, args: pair } && (name == "+" || name == "-") && pair.len() == 2 {
+        if same_ex(pair[0], old) { return "$to $name= ${p.say(pair[1]).0}" }
+        if name == "+" && same_ex(pair[1], old) { return "$to += ${p.say(pair[0]).0}" }
+    }
+    if args[1] is .Op { op, args: pair } && op == 0x17 {
+        for i in 0..2 {
+            let .Op { op: o, args: kept } = pair[i] else { continue }
+            if o != 0x16 { continue }
+            for k in 0..2 {
+                let .Num(mask) = kept[k] else { continue }
+                if !same_ex(kept[1 - k], old) { continue }
+                let hole = mask.bit_not()
+                let low = hole.trailing_zeros()
+                if hole.is_zero() || hole.popcount() != hole.bit_len() - low { continue }
+                let value = pair[1 - i].clone()
+                if low > 0 && value is .Op { op: 0x1b, args: moved } && is_num(moved[0], low) { value = moved[1].clone() }
+                return "$to.bits[$low:${hole.bit_len()}] = ${p.say(value).0}"
+            }
+        }
+    }
+    "$to = ${p.say(args[1]).0}"
+}
+
+/// Takes the functions out of a dispatcher, and leaves what runs when none is meant.
+priv fn split_functions(move list: Vec<St>, mut sel: Option<u32>, mut cases: Vec<Case>) -> Vec<St> {
+    let out: Vec<St> = []
+    for s in move list {
+        match move s {
+            .Set { var, value, first } => if is_selector(value) { sel = .Some(var) } else { out.push(.Set { var, value, first }) }
+            .Switch { on, cases: some, other } => {
+                if is_selector(on) || on is .Var(v) && sel == .Some(v) {
+                    for c in move some { cases.push(c) }
+                    out.append_move(move split_functions(move other, mut sel, mut cases))
+                } else { out.push(.Switch { on, cases: some, other }) }
+            }
+            .If { cond, then, other } => {
+                let one: Option<uint.U256> = .None
+                if other.is_empty() && !falls(then) && cond is .Op { op: 0x14, args } {
+                    for i in 0..2 { if args[i] is .Num(c) && (is_selector(args[1 - i]) || args[1 - i] is .Var(v) && sel == .Some(v)) { one = .Some(c) } }
+                }
+                if one is .Some(c) { cases.push(Case { value: c, body: then }) } else { out.push(.If { cond, then: split_functions(move then, mut sel, mut cases), other: split_functions(move other, mut sel, mut cases) }) }
+            }
+            x => out.push(x)
+        }
+    }
+    out
+}
+
+priv fn is_selector(e: Ex) -> bool {
+    let .Op { op, args } = e else { return false }
+    if op == 0x16 { return args.any { a => is_selector(a) } }
+    if args.len() != 2 { return false }
+    let data = Ex.Op { op: 0x35, args: [num(0)] }
+    (op == 0x1c && is_num(args[0], 224) && same_ex(args[1], data)) || (op == 0x04 && same_ex(args[0], data) && same_ex(args[1], .Num(uint.U256.ONE.shl(224))))
+}
+
+priv fn changes(list: Vec<St>) -> bool {
+    for s in list {
+        let here = match s {
+            .Do { op, .. } => op == 0x55 || op == 0x5d || op == 0xff || (op >= 0xa0 && op <= 0xa4)
+            .Set { value, .. } | .Say(value) => value is .Word { name, .. } && name.starts_with("!") && !name.starts_with("!call staticcall") || value is .Op { op: 0xf0 | 0xf5, .. }
+            .Call { .. } => true
+            _ => false
+        }
+        if here || (inner_lists(s).any { b => changes(b) }) { return true }
+    }
+    false
+}
+
+priv fn mentions_var(list: Vec<St>, v: u32) -> bool {
+    let reads: Vec<u32> = []
+    let sets: Vec<u32> = []
+    vars_of(list, mut reads, mut sets)
+    reads.contains(v)
+}
+
+/// The types in a signature, `(address,uint256)` and the like, split at the commas that are not within a tuple.
+priv fn types_in(signature: str) -> Vec<str> {
+    let from = (signature.find("(") ?? return []) + 1
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let start = from
+    for i in from..signature.len() {
+        let c = signature.byte(i)
+        if c == '(' { depth += 1 }
+        if (c == ',' || c == ')') && depth == 0 {
+            if i > start { out.push(signature[start..i].clone()) }
+            start = i + 1
+        }
+        if c == ')' { if depth == 0 { break } else { depth -= 1 } }
+    }
+    out
+}
+
+/// Every function for people to read. `only` is the one wanted, if not all are.
+priv fn print_people(code: [u8], move funs: Vec<Fun>, known: Map<u32, str>, only: Option<u32>, partial: bool) -> str {
+    let p = Scribe { out: std.bytes.Bytes.new(), names: Map.new(), known: known.clone(), roots: Map.new(), vars: Map.new(), oks: Map.new(), calls: 0, sure: [], plain: false, arrays: [], texts: [], args: [], kinds: [], rets: [] }
+    for f in funs { p.names.insert(f.pc, "fun_${stiletto.codec.quantity_u64(f.pc.to_u64())[2..]}") }
+    for n in 0..256 { p.roots.insert(stiletto.codec.keccak(uint.U256.from_u64(n).to_be_bytes()), n) }
+    let writes = effects_of(funs)
+    let cases: Vec<Case> = []
+    let sel: Option<u32> = .None
+    let main = funs[0].clone()
+    let rest = split_functions(move std.mem.replace(mut main.body, []), mut sel, mut cases)
+    // A payment refused before the function is chosen is refused by all.
+    // Where functions could not be told apart, what is left still asks which was called.
+    if sel is .Some(v) && mentions_var(rest, v) { let _ = rest.insert(0, .Set { var: v, value: word("msg.sig", []), first: true }) ?? () }
+    let refuses = rest.any { s => s is .If { cond, then, .. } && cond is .Op { op, .. } && op == 0x34 && is_bare_revert(then) }
+    p.line(0, "// Read back from deployed code, for reading: a best guess that may leave things out. The Yul form is exact.")
+    p.line(0, "// Names such as slot2, arg0 and v1 are made up, and so are types where no signature was known.")
+    p.line(0, "// `unchecked(a + b)` wraps around, where `a + b` fails instead. memory[p; n] is n bytes at p.")
+    if partial { p.line(0, "// Not all of this could be followed.") }
+    p.line(0, "contract Decompiled {")
+    let wanted: Vec<u32> = []
+    for c in cases {
+        let n = c.value.to_u64_saturating()
+        if only is .Some(x) && n != x.to_u64() { continue }
+        calls_in(c.body, mut wanted)
+        let f = main.clone()
+        f.body = c.body.clone()
+        p.external(code, f, writes, if n <= 0xffff_ffff { .Some(n.to_u32()) } else { .None }, refuses)
+    }
+    if only is .None && !(is_bare_revert(rest)) {
+        calls_in(rest, mut wanted)
+        let f = main.clone()
+        f.body = rest
+        p.external(code, f, writes, .None, false)
+    }
+    let i: u64 = 0
+    while i < wanted.len() {
+        for f in funs { if f.pc == wanted[i] { calls_in(f.body, mut wanted) } }
+        i += 1
+    }
+    for f in funs { if wanted.contains(f.pc) && f.pc != 0 { p.internal(code, f, writes) } }
+    p.line(0, "}")
+    std.text.from_utf8_lossy(p.out.view_of())
+}
+
+priv fn new_reader(f: Fun, code: [u8], known: Map<u32, str>, roots: Map<stiletto.codec.B256, u64>, outside: bool) -> Reader {
+    Reader { counts: counts_of(f), means: Map.new(), given: Map.new(), fresh: 0, known: known.clone(), sure: [], arrays: [], texts: [], roots: roots.clone(), code: code.to_vec(), next: f.names.count, types: Map.new(), asks: 0, payable: true, outside }
+}
+
+priv fn Scribe.begin(mut p: Scribe, r: Reader) {
+    p.vars.clear()
+    p.oks.clear()
+    p.calls = 0
+    p.sure = r.sure.clone()
+    for a in r.arrays { if !(p.arrays.any { x => same_ex(x, a) }) { p.arrays.push(a.clone()) } }
+    for a in r.texts { if !(p.texts.any { x => same_ex(x, a) }) { p.texts.push(a.clone()) } }
+    p.args.clear()
+    p.kinds.clear()
+    p.rets.clear()
+}
+
+/// Settles a body after its memory was followed.
+priv fn settled_body(move f: Fun, writes: Map<u32, u8>) -> Vec<St> {
+    let g = f
+    // What now stands for itself leaves its definition unused, and joins that became possible are made.
+    for _ in 0..2 { tidy_body(mut g, writes, 60) }
+    let given = g.params.clone()
+    given.append_cloned(g.rets)
+    declare(move g.body, bits_of(given, g.names.count), g.names.count)
+}
+
+/// The highest argument that is read, and one more.
+priv fn arguments_in(list: Vec<St>) -> u64 {
+    let most: u64 = 0
+    for s in list {
+        let parts: Vec<Ex> = match s {
+            .Set { value, .. } | .Say(value) => [value.clone()]
+            .Do { args, .. } | .Call { args, .. } => args.clone()
+            .If { cond, .. } | .Loop { cond, .. } => [cond.clone()]
+            .Switch { on, .. } => [on.clone()]
+            _ => []
+        }
+        for e in parts { most = std.num.max(most, arguments_of(e)) }
+        for b in inner_lists(s) { most = std.num.max(most, arguments_in(b)) }
+    }
+    most
+}
+
+priv fn arguments_of(e: Ex) -> u64 {
+    match e {
+        .Word { name, args } => {
+            let n: u64 = if name == "arg" && args[0] is .Num(c) { c.low_u64() + 1 } else { 0 }
+            for a in args { n = std.num.max(n, arguments_of(a)) }
+            n
+        }
+        .Op { args, .. } => {
+            let n: u64 = 0
+            for a in args { n = std.num.max(n, arguments_of(a)) }
+            n
+        }
+        _ => 0
+    }
+}
+
+priv fn Scribe.external(mut p: Scribe, code: [u8], f: Fun, writes: Map<u32, u8>, selector: Option<u32>, refuses: bool) {
+    let r = new_reader(f, code, p.known, p.roots, selector is .Some(_))
+    let g = f.clone()
+    let m = new_mind()
+    g.body = follow_memory(move std.mem.replace(mut g.body, []), mut m, mut r)
+    g.names.count = r.next
+    let body = settled_body(move g, writes)
+    if body.len() > 0 && body[body.len() - 1] is .Do { op, .. } && op == 0 { let _ = body.try_pop() }
+    if selector is .None && body.len() == 1 && body[0] is .Do { op, args } && op == 0xfd && args.len() == 1 { return }
+    p.begin(r)
+    let title: Option<str> = if selector is .Some(s) { p.known.get_cloned(s) } else { .None }
+    let params: Vec<str> = []
+    if title is .Some(t) {
+        // A tuple of fixed size takes several words, so names are only told apart up to there.
+        for x in types_in(t) {
+            p.kinds.push(x.clone())
+            params.push("$x arg${params.len()}")
+        }
+    } else if selector is .Some(_) {
+        for i in 0..std.num.max(r.asks, arguments_in(body)) {
+            let t = r.types.get_cloned(i) ?? "uint256"
+            p.kinds.push(t.clone())
+            params.push("$t arg$i")
+        }
+    }
+    let pays = if refuses || !r.payable { "" } else { " payable" }
+    let view_ = if changes(body) || !pays.is_empty() { "" } else { " view" }
+    p.out.push_byte('\n')
+    if selector is .Some(s) {
+        let name = if title is .Some(t) { t[0..t.find("(") ?? 0].clone() } else { "f_${selector_hex(s)[2..]}" }
+        p.line(1, "// ${selector_hex(s)}")
+        p.line(1, "function $name(${std.text.join(params, ", ")}) external$pays$view_ {")
+    } else { p.line(1, "fallback() external$pays {") }
+    p.statements(body, 2)
+    p.line(1, "}")
+}
+
+priv fn Scribe.internal(mut p: Scribe, code: [u8], f: Fun, writes: Map<u32, u8>) {
+    let r = new_reader(f, code, p.known, p.roots, false)
+    let g = f.clone()
+    let m = new_mind()
+    g.body = follow_memory(move std.mem.replace(mut g.body, []), mut m, mut r)
+    g.names.count = r.next
+    // Written for its caller, who may read it.
+    write_held(mut m, mut g.body)
+    let body = settled_body(move g, writes)
+    p.begin(r)
+    p.rets = f.rets.clone()
+    let params: Vec<str> = []
+    for i in 0..f.params.len() {
+        p.vars.insert(f.params[i], "a$i")
+        params.push("uint256 a$i")
+    }
+    let outs: Vec<str> = []
+    for i in 0..f.rets.len() {
+        p.vars.insert(f.rets[i], "r$i")
+        outs.push("uint256 r$i")
+    }
+    p.out.push_byte('\n')
+    p.line(1, "function ${p.names.get_cloned(f.pc) ?? "fun"}(${std.text.join(params, ", ")}) internal${if outs.is_empty() { "" } else { " returns (${std.text.join(outs, ", ")})" }} {")
+    p.statements(body, 2)
+    p.line(1, "}")
+}

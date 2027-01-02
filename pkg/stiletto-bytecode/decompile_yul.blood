@@ -1,0 +1,239 @@
+namespace stiletto.bytecode
+
+// Prints functions as Yul that `solc --strict-assembly` compiles.
+
+priv struct Printer {
+    out: std.bytes.Bytes
+    /// Bytes of memory kept for variables, below where the code's own memory then starts.
+    kept: u64
+    names: Map<u32, str>
+    /// The current function's variables, numbered as they come.
+    vars: Map<u32, str>
+    params: u32
+    rets: u32
+    /// The current function keeps variables in a frame of its own each time it is called.
+    framed: bool
+    uses_copy: bool
+    uses_at: bool
+    /// Comments for cases of a `switch` on the selector.
+    titles: Map<u32, str>
+    size: u64
+}
+
+priv fn Printer.line(mut p: Printer, depth: u64, text: str) {
+    for _ in 0..depth { p.out.push_str("    ") }
+    p.out.push_str(text)
+    p.out.push_byte('\n')
+}
+
+priv fn number(x: uint.U256) -> str { if x.bit_len() < 4 { "$x" } else { stiletto.codec.quantity(x) } }
+
+priv fn Printer.var(mut p: Printer, v: u32) -> str {
+    if p.vars.get_cloned(v) is .Some(s) { return s }
+    let s = "v${p.vars.len().to_u32() - p.params - p.rets}"
+    p.vars.insert(v, s.clone())
+    s
+}
+
+/// Which operands are places in memory.
+priv fn memory_operands(op: u8) -> Vec<u64> {
+    match op {
+        0x51 | 0x52 | 0x53 | 0x20 | 0x37 | 0x39 | 0x3e | 0xa0 | 0xa1 | 0xa2 | 0xa3 | 0xa4 | 0xf3 | 0xfd => [0]
+        0x3c | 0xf0 | 0xf5 => [1]
+        0x5e => [0, 1]
+        0xf1 | 0xf2 => [3, 5]
+        0xf4 | 0xfa => [2, 4]
+        _ => []
+    }
+}
+
+priv fn Printer.cell(p: Printer, n: u32) -> str { if p.framed { "add(frame, ${number(uint.U256.from_u64(32 * n.to_u64()))})" } else { number(uint.U256.from_u64(32 * n.to_u64())) } }
+
+priv fn Printer.ex(mut p: Printer, e: Ex) -> str {
+    match e {
+        .Num(c) => number(c)
+        .Var(v) => p.var(v)
+        .Cell(n) => "mload(${p.cell(n)})"
+        .Op { op, args } => {
+            if op == 0x38 { return number(uint.U256.from_u64(p.size)) }
+            let places = memory_operands(op)
+            let list: Vec<str> = []
+            for i in 0..args.len() {
+                let text = p.ex(args[i])
+                if p.kept > 0 && places.contains(i) {
+                    if args[i] is .Num(c) && c.bit_len() < 64 { text = number(c.wrapping_add(uint.U256.from_u64(p.kept))) } else {
+                        p.uses_at = true
+                        text = "at($text)"
+                    }
+                }
+                if op == 0x39 && i == 1 {
+                    p.uses_copy = true
+                    text = "original($text)"
+                }
+                list.push(text)
+            }
+            let inner = std.text.join(list, ", ")
+            match op {
+                // Newer than what the compiler has names for.
+                0x1e => "verbatim_1i_1o(hex\"1e\", $inner)"
+                KEPT_LOAD => "mload($inner)"
+                0x4b => "verbatim_0i_1o(hex\"4b\")"
+                0x59 if p.kept > 0 => "sub(msize(), ${number(uint.U256.from_u64(p.kept))})"
+                _ => "${op_name(op).lower()}($inner)"
+            }
+        }
+        // Checked for before printing.
+        _ => "invalid()"
+    }
+}
+
+priv fn Printer.list(mut p: Printer, list: Vec<St>, depth: u64) { for s in list { p.statement(s, depth) } }
+
+priv fn Printer.names_of(mut p: Printer, vars: Vec<u32>) -> str { std.text.join([p.var(v) for v in vars], ", ") }
+
+priv fn Printer.statement(mut p: Printer, s: St, depth: u64) {
+    match s {
+        .Set { var, value, first } => {
+            let v = p.ex(value)
+            p.line(depth, "${if first { "let " } else { "" }}${p.var(var)} := $v")
+        }
+        .Declare(vars) => p.line(depth, "let ${p.names_of(vars)}")
+        .Do { op, args } => {
+            let text = p.ex(.Op { op, args: args.clone() })
+            p.line(depth, if effect(op).1 == 1 && !ends(op) { "pop($text)" } else { text })
+        }
+        .Call { fun, args, outs, first } => {
+            let list: Vec<str> = [p.ex(a) for a in args]
+            let text = "${p.names.get_cloned(fun) ?? "fun"}(${std.text.join(list, ", ")})"
+            p.line(depth, if outs.is_empty() { text } else { "${if first { "let " } else { "" }}${p.names_of(outs)} := $text" })
+        }
+        .Put { at, value } => p.line(depth, "mstore(${p.ex(at)}, ${p.ex(value)})")
+        .Keep { cell, value } => p.line(depth, "mstore(${p.cell(cell)}, ${p.ex(value)})")
+        .If { cond, then, other } => {
+            let c = p.ex(cond)
+            if other.is_empty() {
+                p.line(depth, "if $c {")
+                p.list(then, depth + 1)
+                p.line(depth, "}")
+                return
+            }
+            // Yul has no `else`.
+            p.line(depth, "switch $c")
+            p.line(depth, "case 0 {")
+            p.list(other, depth + 1)
+            p.line(depth, "}")
+            p.line(depth, "default {")
+            p.list(then, depth + 1)
+            p.line(depth, "}")
+        }
+        .Loop { cond, body } => {
+            p.line(depth, "for { } ${p.ex(cond)} { } {")
+            p.list(body, depth + 1)
+            p.line(depth, "}")
+        }
+        .Switch { on, cases, other } => {
+            p.line(depth, "switch ${p.ex(on)}")
+            for c in cases {
+                let title = if c.value.bit_len() <= 32 && p.titles.get_view(c.value.low_u64().to_u32()) is .Some(t) { " // $t" } else { "" }
+                p.line(depth, "case ${number(c.value)} {$title")
+                p.list(c.body, depth + 1)
+                p.line(depth, "}")
+            }
+            if !other.is_empty() || cases.is_empty() {
+                p.line(depth, "default {")
+                p.list(other, depth + 1)
+                p.line(depth, "}")
+            }
+        }
+        .Break => p.line(depth, "break")
+        .Continue => p.line(depth, "continue")
+        .Leave => {
+            if p.framed { p.line(depth, "mstore(0, frame)") }
+            p.line(depth, "leave")
+        }
+        .Say(_) => {}
+    }
+}
+
+/// Whether the return address is used as a value somewhere, which Yul cannot say.
+priv fn has_back(list: Vec<St>) -> bool {
+    for s in list {
+        let here = match s {
+            .Set { value, .. } | .Keep { value, .. } | .Put { value, .. } => ex_has_back(value)
+            .Do { args, .. } | .Call { args, .. } => args.any { a => ex_has_back(a) }
+            .If { cond, .. } | .Loop { cond, .. } => ex_has_back(cond)
+            .Switch { on, .. } => ex_has_back(on)
+            _ => false
+        }
+        if here || (inner_lists(s).any { b => has_back(b) }) { return true }
+    }
+    false
+}
+
+priv fn ex_has_back(e: Ex) -> bool {
+    match e {
+        .Back | .Blank(_) | .Item(_) | .Word { .. } => true
+        .Op { args, .. } => args.any { a => ex_has_back(a) }
+        _ => false
+    }
+}
+
+priv fn print_yul(code: [u8], funs: Vec<Fun>, kept: u64, titles: Map<u32, str>, note: str) -> str {
+    let p = Printer { out: std.bytes.Bytes.new(), kept, names: Map.new(), vars: Map.new(), params: 0, rets: 0, framed: false, uses_copy: false, uses_at: false, titles: titles.clone(), size: code.len() }
+    for f in funs { p.names.insert(f.pc, "fun_${stiletto.codec.quantity_u64(f.pc.to_u64())[2..]}") }
+    p.out.push_str(note)
+    p.out.push_str("object \"Decompiled\" {\n    code {\n")
+    for i in 0..funs.len() {
+        let f = funs[i]
+        let given = f.params.clone()
+        given.append_cloned(f.rets)
+        let have = bits_of(given, f.names.count)
+        p.vars.clear()
+        p.params = f.params.len().to_u32()
+        p.rets = f.rets.len().to_u32()
+        for k in 0..f.params.len() { p.vars.insert(f.params[k], "a$k") }
+        for k in 0..f.rets.len() { p.vars.insert(f.rets[k], "r$k") }
+        let body = declare(f.body.clone(), have, f.names.count)
+        p.framed = f.frame > 0
+        if i == 0 {
+            // In a block of its own, because functions may not use names again that are in use around them.
+            p.line(2, "{")
+            // Variables are kept below the code's own memory, which counts as used from the start so that `msize` is right.
+            if kept > 0 { p.line(3, "mstore(${number(uint.U256.from_u64(kept - 32))}, 0)") }
+            if (funs.any { x => x.frame > 0 }) { p.line(3, "mstore(0, ${number(uint.U256.from_u64(kept - 32 * FRAME_WORDS))})") }
+            p.list(body, 3)
+            p.line(2, "}")
+            continue
+        }
+        let ins = p.names_of(f.params)
+        let outs = p.names_of(f.rets)
+        p.out.push_byte('\n')
+        p.line(2, "function ${p.names.get_cloned(f.pc) ?? "fun"}($ins)${if f.rets.is_empty() { "" } else { " -> $outs" }} {")
+        if p.framed {
+            p.line(3, "let frame := mload(0)")
+            p.line(3, "mstore(0, add(frame, ${number(uint.U256.from_u64(32 * f.frame.to_u64()))}))")
+            p.line(3, "if gt(mload(0), ${number(uint.U256.from_u64(kept))}) { invalid() }")
+        }
+        p.list(body, 3)
+        if p.framed && falls(body) { p.line(3, "mstore(0, frame)") }
+        p.line(2, "}")
+    }
+    if p.uses_at {
+        p.out.push_str("\n        // A place in the code's own memory, which comes after that kept for variables.\n")
+        p.line(2, "function at(place) -> real {")
+        p.line(3, "real := add(place, ${number(uint.U256.from_u64(kept))})")
+        p.line(3, "if lt(real, place) { real := not(0) }")
+        p.line(2, "}")
+    }
+    if p.uses_copy {
+        p.out.push_str("\n        // A place in the original code, which is kept as data; past its end there are zeros.\n")
+        p.line(2, "function original(place) -> real {")
+        p.line(3, "real := codesize()")
+        p.line(3, "if lt(place, datasize(\"original\")) { real := add(dataoffset(\"original\"), place) }")
+        p.line(2, "}")
+    }
+    p.out.push_str("    }\n")
+    if p.uses_copy { p.line(1, "data \"original\" hex\"${stiletto.codec.to_hex(code)[2..]}\"") }
+    p.out.push_str("}\n")
+    std.text.from_utf8_lossy(p.out.view_of())
+}
