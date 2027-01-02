@@ -555,6 +555,12 @@ priv fn look(mut n: Node, method: str, p: std.json.Cursor, env: stiletto.evm.Blo
     let a = read_asked(p)?
     let before = n.m.world.snapshot()
     let here = changes.env(seen(n, env))
+    // Arbitrum's contract is set to name the next block, for the next transaction; a question is about this one.
+    if n.like is .Some(b) && b.l1_number is .Some(_) {
+        let this = b.clone()
+        this.env = env
+        this.furnish(mut n.m)?
+    }
     let out = looked(mut n, method, a, changes, here) catch {
         Fault { code, message, data } => {
             n.m.world.restore(before)
