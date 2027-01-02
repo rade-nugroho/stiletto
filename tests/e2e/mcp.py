@@ -75,7 +75,7 @@ def main():
     send({"method": "notifications/initialized"})
 
     tools = {t["name"]: t for t in ask("tools/list", {})["result"]["tools"]}
-    assert set(tools) == {"map", "scan", "source", "disassemble", "encode", "decode", "hash", "trace", "call", "fuzz"}
+    assert set(tools) == {"map", "scan", "source", "decompile", "disassemble", "encode", "decode", "hash", "trace", "call", "fuzz"}
     assert all(t["annotations"]["readOnlyHint"] for t in tools.values())
 
     assert call("hash", kind="selector", value="transfer(address,uint256)") == (False, "0xa9059cbb")
@@ -88,6 +88,13 @@ def main():
     kinds = {(f["kind"], f.get("selector")) for f in json.loads(text)["findings"]}
     raw = call("hash", kind="selector", value="raw(uint256,uint256)")[1]
     assert not bad and kinds == {("controlled-storage-slot", raw)}, text
+    bad, text = call("decompile", target=owned, function="put(uint256,uint256)")
+    assert not bad and "function put(uint256 arg0, uint256 arg1)" in text and "] = arg1;" in text and "kill" not in text, text
+    bad, text = call("decompile", target=owned)
+    assert not bad and "require(msg.sender == address(immutable_" in text and "selfdestruct(msg.sender);" in text, text
+    bad, text = call("decompile", target=owned, yul=True)
+    assert not bad and 'object "Decompiled"' in text and "// kill()" in text, text
+    assert call("decompile", target=owned, function="none()")[0]
     bad, text = call("map", target=artifact, **{"as": ["bridge"]})
     drawn = json.loads(text)["map"]
     assert not bad and [k["kind"] for k in drawn["kinds"]] == ["bridge"] and drawn["functions"][0]["callerCheckSeen"] is False, text

@@ -1,0 +1,959 @@
+namespace stiletto.bytecode
+
+// Makes nested statements shorter without changing what they do: values used once move to where they are used, unless
+// something in between could change them, and what nothing uses goes.
+
+/// What an operation may change, or what its result depends on.
+priv const MEMORY: u8 = 1
+priv const STORAGE: u8 = 2
+priv const TRANSIENT: u8 = 4
+/// What the last call returned.
+priv const RETURNED: u8 = 8
+/// Balances and code of accounts.
+priv const ACCOUNTS: u8 = 16
+/// The gas left, which every statement changes.
+priv const GAS_LEFT: u8 = 32
+/// The stack, where that is kept in memory.
+priv const STACK: u8 = 64
+priv const ANYTHING: u8 = 63
+
+/// Not an opcode: reads from the memory that is kept for the stack and not the code's own.
+priv const KEPT_LOAD: u8 = 0x0c
+
+priv fn reads_of(op: u8) -> u8 {
+    match op {
+        0x51 | 0x20 => MEMORY
+        0x54 => STORAGE
+        0x5c => TRANSIENT
+        0x3d => RETURNED
+        0x31 | 0x3b | 0x3f | 0x47 => ACCOUNTS
+        0x5a => GAS_LEFT
+        0x59 => ANYTHING
+        KEPT_LOAD => STACK
+        _ => 0
+    }
+}
+
+priv fn writes_of(op: u8) -> u8 {
+    match op {
+        0x52 | 0x53 | 0x37 | 0x39 | 0x3c | 0x3e | 0x5e => MEMORY
+        0x55 => STORAGE
+        0x5d => TRANSIENT
+        0xfa => MEMORY | RETURNED
+        0xf0 | 0xf1 | 0xf2 | 0xf4 | 0xf5 => ANYTHING
+        _ => 0
+    }
+}
+
+/// Whether the opcode only gives a value, so that it need not run when nobody uses that.
+priv fn is_value(op: u8) -> bool { op == KEPT_LOAD || writes_of(op) == 0 && !ends(op) && effect(op).1 == 1 }
+
+priv fn ex_reads(e: Ex) -> u8 {
+    match e {
+        .Op { op, args } => {
+            let r = reads_of(op)
+            for a in args { r |= ex_reads(a) }
+            r
+        }
+        .Word { args, .. } => {
+            let r: u8 = 0
+            for a in args { r |= ex_reads(a) }
+            r
+        }
+        _ => 0
+    }
+}
+
+priv fn ex_size(e: Ex) -> u64 {
+    match e {
+        .Op { args, .. } | .Word { args, .. } => {
+            let n: u64 = 1
+            for a in args { n += ex_size(a) }
+            n
+        }
+        _ => 1
+    }
+}
+
+priv fn ex_has(e: Ex, var: u32) -> bool {
+    match e {
+        .Var(v) => v == var
+        .Op { args, .. } | .Word { args, .. } => args.any { a => ex_has(a, var) }
+        _ => false
+    }
+}
+
+priv fn ex_vars(e: Ex, mut out: Vec<u32>) {
+    match e {
+        .Var(v) => out.push(v)
+        .Op { args, .. } | .Word { args, .. } => for a in args { ex_vars(a, mut out) }
+        _ => {}
+    }
+}
+
+/// How often each variable is read and assigned.
+priv struct Counts { uses: Vec<u32>, sets: Vec<u32> }
+
+priv fn count_ex(e: Ex, mut c: Counts) {
+    match e {
+        .Var(v) => c.uses[v.to_u64()] += 1
+        .Op { args, .. } | .Word { args, .. } => for a in args { count_ex(a, mut c) }
+        _ => {}
+    }
+}
+
+priv fn count_list(list: Vec<St>, mut c: Counts) {
+    for s in list {
+        match s {
+            .Set { var, value, .. } => {
+                c.sets[var.to_u64()] += 1
+                count_ex(value, mut c)
+            }
+            .Do { args, .. } => for a in args { count_ex(a, mut c) }
+            .Call { args, outs, .. } => {
+                for a in args { count_ex(a, mut c) }
+                for v in outs { c.sets[v.to_u64()] += 1 }
+            }
+            .Keep { value, .. } | .Say(value) => count_ex(value, mut c)
+            .Put { at, value } => {
+                count_ex(at, mut c)
+                count_ex(value, mut c)
+            }
+            .If { cond, then, other } => {
+                count_ex(cond, mut c)
+                count_list(then, mut c)
+                count_list(other, mut c)
+            }
+            .Loop { cond, body } => {
+                count_ex(cond, mut c)
+                count_list(body, mut c)
+            }
+            .Switch { on, cases, other } => {
+                count_ex(on, mut c)
+                for x in cases { count_list(x.body, mut c) }
+                count_list(other, mut c)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn counts_of(f: Fun) -> Counts {
+    let c = Counts { uses: Vec.filled(f.names.count.to_u64(), 0), sets: Vec.filled(f.names.count.to_u64(), 0) }
+    // What a function returns is read by whoever called it.
+    for r in f.rets { c.uses[r.to_u64()] += 2 }
+    count_list(f.body, mut c)
+    c
+}
+
+/// A value on its way to the one place that uses it.
+priv struct Held { var: u32, value: Ex, reads: u8, first: bool }
+
+priv struct Mover {
+    counts: Counts
+    /// What each function may change, by where it starts.
+    writes: Map<u32, u8>
+    /// The longest expression to build.
+    most: u64
+    left: u64
+}
+
+/// Puts held values where they are used.
+priv fn placed(move e: Ex, mut hold: Vec<Held>, mut m: Mover) -> Ex {
+    if hold.is_empty() { return e }
+    match move e {
+        .Var(v) => {
+            for i in 0..hold.len() {
+                if hold[i].var == v {
+                    let h = hold.remove(i) ?? return .Var(v)
+                    return h.value
+                }
+            }
+            .Var(v)
+        }
+        .Op { op, args } => {
+            // Operands are worked out from the last to the first, which matters to none: none changes anything.
+            let to: Vec<Ex> = []
+            for a in move args { to.push(placed(move a, mut hold, mut m)) }
+            simpler(op, to)
+        }
+        .Word { name, args } => {
+            let to: Vec<Ex> = []
+            for a in move args { to.push(placed(move a, mut hold, mut m)) }
+            .Word { name, args: to }
+        }
+        x => x
+    }
+}
+
+/// An operation, or something shorter that gives the same.
+priv fn simpler(op: u8, move args: Vec<Ex>) -> Ex {
+    if args.len() == 2 && op < 0x20 && args[0] is .Num(a) && args[1] is .Num(b) && fold(op, a, b) is .Some(c) { return .Num(c) }
+    // Moved by nothing.
+    if (op == 0x1b || op == 0x1c || op == 0x1d) && args[0] is .Num(c) && c.is_zero() { return args[1].clone() }
+    if op == 0x15 && args[0] is .Num(c) { return .Num(truth(c.is_zero())) }
+    if op == 0x14 && args.len() == 2 {
+        if args[1] is .Num(c) && c.is_zero() { return .Op { op: 0x15, args: [args[0].clone()] } }
+        if args[0] is .Num(c) && c.is_zero() { return .Op { op: 0x15, args: [args[1].clone()] } }
+    }
+    if op == 0x15 && args[0] is .Op { op: o, args: inner } {
+        // A test gives 0 or 1, so that negating it twice changes nothing.
+        if o == 0x15 && inner[0] is .Op { op: p, .. } && is_test(p) { return inner[0].clone() }
+        if o == 0x03 || o == 0x18 { return .Op { op: 0x14, args: inner.clone() } }
+    }
+    .Op { op, args }
+}
+
+priv fn is_test(op: u8) -> bool { op >= 0x10 && op <= 0x15 }
+
+/// For a condition, where only zero or not matters.
+priv fn as_condition(move e: Ex) -> Ex {
+    let x = e
+    while x is .Op { op, args } && op == 0x15 && args[0] is .Op { op: o, args: inner } && o == 0x15 {
+        let y = inner[0].clone()
+        x = y
+    }
+    if x is .Op { op, args } && (op == 0x03 || op == 0x18) { opposite(.Op { op: 0x14, args: args.clone() }) } else { x }
+}
+
+/// Writes out what may not pass a statement that changes `writes` and assigns `sets`.
+priv fn let_go(mut hold: Vec<Held>, writes: u8, sets: Vec<u32>, mut out: Vec<St>) {
+    let i: u64 = 0
+    while i < hold.len() {
+        let stays = hold[i].reads & (writes | GAS_LEFT) == 0
+        if stays { for v in sets { if ex_has(hold[i].value, v) { stays = false } } }
+        if stays { i += 1 } else { release(mut hold, i, mut out) }
+    }
+}
+
+priv fn release(mut hold: Vec<Held>, i: u64, mut out: Vec<St>) {
+    let h = hold.remove(i) ?? return
+    out.push(.Set { var: h.var, value: h.value, first: h.first })
+}
+
+/// `let t := f(x)` and `v := t` as `v := f(x)`.
+priv fn join_results(move list: Vec<St>, c: Counts) -> Vec<St> {
+    let out: Vec<St> = []
+    for s in move list {
+        match move s {
+            .Set { var, value, first } => {
+                let done = false
+                if value is .Var(t) && c.uses[t.to_u64()] == 1 && c.sets[t.to_u64()] == 1 && out.try_pop() is .Some(last) {
+                    let to: St = last
+                    if to is .Call { fun, args, outs, .. } && outs.contains(t) && !outs.contains(var) {
+                        to = .Call { fun, args: args.clone(), outs: [if o == t { var } else { o } for o in outs], first: false }
+                        done = true
+                    }
+                    out.push(to)
+                }
+                if !done { out.push(.Set { var, value, first }) }
+            }
+            .If { cond, then, other } => out.push(.If { cond, then: join_results(move then, c), other: join_results(move other, c) })
+            .Loop { cond, body } => out.push(.Loop { cond, body: join_results(move body, c) })
+            .Switch { on, cases, other } => {
+                let to: Vec<Case> = []
+                for x in move cases { to.push(Case { value: x.value, body: join_results(move x.body, c) }) }
+                out.push(.Switch { on, cases: to, other: join_results(move other, c) })
+            }
+            x => out.push(x)
+        }
+    }
+    out
+}
+
+/// Takes out variables that only repeat another one, which does not change while they are used.
+priv fn drop_copies(move list: Vec<St>, mut c: Counts, mut left: u64) -> Vec<St> {
+    let rest = list
+    let out: Vec<St> = []
+    for i in 0..rest.len() {
+        let pair: Option<(u32, u32)> = if rest[i] is .Set { var, value: .Var(w), .. } && w != var && c.sets[var.to_u64()] == 1 && left > 0 { .Some((var, w)) } else { .None }
+        if pair is .Some(p) {
+            let seen: u32 = 0
+            let last: u64 = 0
+            let changed = rest.len()
+            for k in i + 1..rest.len() {
+                let reads: Vec<u32> = []
+                let sets: Vec<u32> = []
+                vars_of(rest[k..k + 1].to_vec(), mut reads, mut sets)
+                left = left.saturating_sub(reads.len() + 1)
+                for v in reads { if v == p.0 {
+                    seen += 1
+                    last = k
+                } }
+                if changed == rest.len() && sets.contains(p.1) { changed = k }
+                if seen == c.uses[p.0.to_u64()] { break }
+            }
+            if seen == c.uses[p.0.to_u64()] && last < changed {
+                for k in i + 1..last + 1 {
+                    let to = map_ex(move std.mem.replace(mut rest[k], .Break)) { e => with_part(e, .Var(p.0), .Var(p.1)) }
+                    rest[k] = to
+                }
+                c.uses[p.1.to_u64()] += seen
+                continue
+            }
+        }
+        let to: St = match move std.mem.replace(mut rest[i], .Break) {
+            .If { cond, then, other } => .If { cond, then: drop_copies(move then, mut c, mut left), other: drop_copies(move other, mut c, mut left) }
+            .Loop { cond, body } => .Loop { cond, body: drop_copies(move body, mut c, mut left) }
+            .Switch { on, cases, other } => {
+                let to: Vec<Case> = []
+                for x in move cases { to.push(Case { value: x.value, body: drop_copies(move x.body, mut c, mut left) }) }
+                .Switch { on, cases: to, other: drop_copies(move other, mut c, mut left) }
+            }
+            x => x
+        }
+        out.push(move to)
+    }
+    out
+}
+
+/// What is left after a store to memory at a known place: values read from other known places may pass it.
+priv fn let_go_store(mut hold: Vec<Held>, at: Ex, size: u64, mut out: Vec<St>) {
+    let i: u64 = 0
+    while i < hold.len() {
+        if hold[i].reads & (MEMORY | GAS_LEFT) == 0 || reads_apart(hold[i].value, at, size) { i += 1 } else { release(mut hold, i, mut out) }
+    }
+}
+
+/// Whether all an expression reads from memory is at known places outside the `size` bytes at `at`.
+priv fn reads_apart(e: Ex, at: Ex, size: u64) -> bool {
+    let .Op { op, args } = e else { return true }
+    if op == 0x20 || op == 0x5a || op == 0x59 { return false }
+    if op == 0x51 {
+        let .Num(a) = args[0] else { return false }
+        let .Num(b) = at else { return false }
+        let x = a.to_u64_saturating()
+        let y = b.to_u64_saturating()
+        if x >= 1 << 62 || y >= 1 << 62 || (x < y + size && y < x + 32) { return false }
+    }
+    for a in args { if !reads_apart(a, at, size) { return false } }
+    true
+}
+
+priv fn vars_of(list: Vec<St>, mut reads: Vec<u32>, mut sets: Vec<u32>) {
+    for s in list {
+        match s {
+            .Set { var, value, .. } => {
+                sets.push(var)
+                ex_vars(value, mut reads)
+            }
+            .Do { args, .. } => for a in args { ex_vars(a, mut reads) }
+            .Call { args, outs, .. } => {
+                for a in args { ex_vars(a, mut reads) }
+                for v in outs { sets.push(v) }
+            }
+            .Keep { value, .. } | .Say(value) => ex_vars(value, mut reads)
+            .Put { at, value } => {
+                ex_vars(at, mut reads)
+                ex_vars(value, mut reads)
+            }
+            .If { cond, then, other } => {
+                ex_vars(cond, mut reads)
+                vars_of(then, mut reads, mut sets)
+                vars_of(other, mut reads, mut sets)
+            }
+            .Loop { cond, body } => {
+                ex_vars(cond, mut reads)
+                vars_of(body, mut reads, mut sets)
+            }
+            .Switch { on, cases, other } => {
+                ex_vars(on, mut reads)
+                for c in cases { vars_of(c.body, mut reads, mut sets) }
+                vars_of(other, mut reads, mut sets)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn list_writes(list: Vec<St>, writes: Map<u32, u8>) -> u8 {
+    let w: u8 = 0
+    for s in list {
+        w |= match s {
+            .Set { value: .Op { op, .. }, .. } => writes_of(op)
+            .Set { value, .. } | .Say(value) => if is_deed(value) { ANYTHING } else { 0 }
+            .Do { op, .. } => writes_of(op)
+            .Put { .. } => STACK
+            .Call { fun, .. } => writes.get_cloned(fun) ?? ANYTHING
+            .If { then, other, .. } => list_writes(then, writes) | list_writes(other, writes)
+            .Loop { body, .. } => list_writes(body, writes)
+            .Switch { cases, other, .. } => {
+                let x = list_writes(other, writes)
+                for c in cases { x |= list_writes(c.body, writes) }
+                x
+            }
+            _ => 0
+        }
+    }
+    w
+}
+
+/// Moves values used once to where they are used. `hold` has those from before the list that it uses.
+priv fn move_values(move list: Vec<St>, move given: Vec<Held>, mut m: Mover) -> Vec<St> {
+    let out: Vec<St> = []
+    let hold = given
+    for s in move list {
+        m.left = m.left.saturating_sub(1 + hold.len())
+        match move s {
+            .Set { var, value, first } => {
+                let v = placed(move value, mut hold, mut m)
+                let writes: u8 = if v is .Op { op, .. } { writes_of(op) } else if is_deed(v) { ANYTHING } else { 0 }
+                let_go(mut hold, writes, [var], mut out)
+                let i = var.to_u64()
+                if writes == 0 && m.counts.uses[i] == 1 && m.counts.sets[i] == 1 && ex_size(v) <= m.most && m.left > 0 {
+                    let reads = ex_reads(v)
+                    hold.push(Held { var, value: v, reads, first })
+                } else { out.push(.Set { var, value: v, first }) }
+            }
+            .Do { op, args } => {
+                let to: Vec<Ex> = []
+                for a in move args { to.push(placed(move a, mut hold, mut m)) }
+                if op == 0x52 || op == 0x53 { let_go_store(mut hold, to[0], if op == 0x52 { 32 } else { 1 }, mut out) } else if ends(op) { while !hold.is_empty() { release(mut hold, 0, mut out) } } else { let_go(mut hold, writes_of(op), [], mut out) }
+                out.push(.Do { op, args: to })
+            }
+            .Call { fun, args, outs, first } => {
+                let to: Vec<Ex> = []
+                for a in move args { to.push(placed(move a, mut hold, mut m)) }
+                let_go(mut hold, m.writes.get_cloned(fun) ?? ANYTHING, outs, mut out)
+                out.push(.Call { fun, args: to, outs, first })
+            }
+            .Say(value) => {
+                let v = placed(move value, mut hold, mut m)
+                let_go(mut hold, 0, [], mut out)
+                out.push(.Say(v))
+            }
+            .Put { at, value } => {
+                let v = placed(move value, mut hold, mut m)
+                let_go(mut hold, STACK, [], mut out)
+                out.push(.Put { at, value: v })
+            }
+            .Keep { cell, value } => {
+                let v = placed(move value, mut hold, mut m)
+                let_go(mut hold, 0, [], mut out)
+                out.push(.Keep { cell, value: v })
+            }
+            .If { cond, then, other } => {
+                let c = as_condition(placed(move cond, mut hold, mut m))
+                let arms: Vec<Vec<St>> = [then, other]
+                let moved = move_into(move arms, mut hold, mut m, mut out)
+                let b = moved.try_pop() ?? []
+                let a = moved.try_pop() ?? []
+                out.push(.If { cond: c, then: a, other: b })
+            }
+            .Switch { on, cases, other } => {
+                let c = placed(move on, mut hold, mut m)
+                let arms: Vec<Vec<St>> = []
+                let values: Vec<uint.U256> = []
+                for x in move cases {
+                    values.push(x.value)
+                    arms.push(x.body)
+                }
+                arms.push(other)
+                let moved = move_into(move arms, mut hold, mut m, mut out)
+                let last = moved.try_pop() ?? []
+                let to: Vec<Case> = []
+                let i: u64 = 0
+                for b in move moved {
+                    to.push(Case { value: values[i], body: b })
+                    i += 1
+                }
+                out.push(.Switch { on: c, cases: to, other: last })
+            }
+            .Loop { cond, body } => {
+                // A loop runs its body again, and a value is to be worked out once.
+                while !hold.is_empty() { release(mut hold, 0, mut out) }
+                out.push(.Loop { cond, body: move_values(move body, [], mut m) })
+            }
+            x => {
+                while !hold.is_empty() { release(mut hold, 0, mut out) }
+                out.push(x)
+            }
+        }
+    }
+    while !hold.is_empty() { release(mut hold, 0, mut out) }
+    out
+}
+
+/// Hands each arm what only it uses, and writes out what may not pass the arms.
+priv fn move_into(move arms: Vec<Vec<St>>, mut hold: Vec<Held>, mut m: Mover, mut out: Vec<St>) -> Vec<Vec<St>> {
+    let gifts: Vec<Vec<Held>> = []
+    let writes: u8 = 0
+    let sets: Vec<u32> = []
+    for a in arms {
+        let gift: Vec<Held> = []
+        if !hold.is_empty() {
+            let reads: Vec<u32> = []
+            let own: Vec<u32> = []
+            vars_of(a, mut reads, mut own)
+            m.left = m.left.saturating_sub(reads.len())
+            let i: u64 = 0
+            while i < hold.len() {
+                if reads.contains(hold[i].var) { gift.push(hold.remove(i) ?? break) } else { i += 1 }
+            }
+            // What an arm that does not come back changes is nobody's concern.
+            if falls(a) {
+                writes |= list_writes(a, m.writes)
+                sets.append_move(move own)
+            }
+        }
+        gifts.push(gift)
+    }
+    let_go(mut hold, writes, sets, mut out)
+    let done: Vec<Vec<St>> = []
+    let i: u64 = 0
+    for a in move arms {
+        done.push(move_values(move a, std.Vec.replace(mut gifts, i, []) ?? [], mut m))
+        i += 1
+    }
+    done
+}
+
+/// Whether working this out may take more memory than there is gas for, which halts.
+priv fn reads_far(e: Ex) -> bool {
+    let .Op { op, args } = e else { return false }
+    if (op == 0x51 || op == 0x20) && !(args[0] is .Num(c) && c.bit_len() < 20 && (op == 0x51 || args[1] is .Num(n) && n.bit_len() < 20)) { return true }
+    args.any { a => reads_far(a) }
+}
+
+/// Removes assignments nobody reads, and keeps only what they do besides.
+priv fn drop_unused(move list: Vec<St>, c: Counts, mut dropped: bool) -> Vec<St> {
+    let out: Vec<St> = []
+    for s in move list {
+        match move s {
+            .Set { var, value, first } => {
+                let itself = value is .Var(v) && v == var
+                if itself || c.uses[var.to_u64()] == 0 {
+                    dropped = true
+                    if value is .Op { op, args } && (!is_value(op) || reads_far(value)) { out.push(.Do { op, args: args.clone() }) }
+                    if is_deed(value) { out.push(.Say(value)) }
+                } else { out.push(.Set { var, value, first }) }
+            }
+            .If { cond, then, other } => out.push(.If { cond, then: drop_unused(move then, c, mut dropped), other: drop_unused(move other, c, mut dropped) })
+            .Loop { cond, body } => out.push(.Loop { cond, body: drop_unused(move body, c, mut dropped) })
+            .Switch { on, cases, other } => {
+                let to: Vec<Case> = []
+                for x in move cases { to.push(Case { value: x.value, body: drop_unused(move x.body, c, mut dropped) }) }
+                out.push(.Switch { on, cases: to, other: drop_unused(move other, c, mut dropped) })
+            }
+            x => out.push(x)
+        }
+    }
+    out
+}
+
+/// The jump that the end of a list stands for.
+@derive(Copy)
+priv enum Tail { Nothing, Continue, Leave }
+
+/// Removes jumps to where control goes anyway, and `else` after code that does not come back. `tail` is the jump that the
+/// end of the list stands for.
+priv fn plain_control(move given: Vec<St>, tail: Tail) -> Vec<St> {
+    let out: Vec<St> = []
+    let list = failures_first(move given)
+    let n = list.len()
+    let i: u64 = 0
+    for s in move list {
+        i += 1
+        let here: Tail = if i == n { tail } else { .Nothing }
+        match move s {
+            .If { cond, then, other } => {
+                // Taking a jump out of an arm would let what is moved behind the `if` run too, so that goes first.
+                let (c, a, b, rest) = split_arms(move cond, move then, move other)
+                let last = rest.is_empty()
+                let x = plain_control(move a, if last { here } else { .Nothing })
+                let y = plain_control(move b, if last { here } else { .Nothing })
+                if x.is_empty() && !y.is_empty() { out.push(.If { cond: as_condition(opposite(c)), then: y, other: [] }) } else if !x.is_empty() { out.push(.If { cond: c, then: x, other: y }) }
+                if !last {
+                    let more = plain_control(move rest, here)
+                    out.append_move(move more)
+                }
+            }
+            .Loop { cond, body } => {
+                let b = plain_control(move body, .Continue)
+                // `for {} 1 {} { if c { break } ... }`
+                let first: Option<Ex> = if !b.is_empty() && b[0] is .If { cond: c, then, other } && other.is_empty() && then.len() == 1 && then[0] is .Break { .Some(c.clone()) } else { .None }
+                if first is .Some(c) && cond is .Num(_) {
+                    let _ = b.remove(0) ?? .Break
+                    out.push(.Loop { cond: as_condition(opposite(c)), body: b })
+                } else { out.push(.Loop { cond, body: b }) }
+            }
+            .Switch { on, cases, other } => {
+                let to: Vec<Case> = []
+                for x in move cases { to.push(Case { value: x.value, body: plain_control(move x.body, here) }) }
+                out.push(.Switch { on, cases: to, other: plain_control(move other, here) })
+            }
+            .Continue => if here is .Continue {} else { out.push(.Continue) }
+            .Leave => if here is .Leave {} else { out.push(.Leave) }
+            x => out.push(x)
+        }
+    }
+    out
+}
+
+/// `if ok { all the rest } fail` with the failure in the `if` instead.
+priv fn failures_first(move list: Vec<St>) -> Vec<St> {
+    for i in 0..list.len() {
+        let n = list.len() - i - 1
+        if n == 0 || n > 8 || !(list[i] is .If { .. }) || !fails(list) { continue }
+        let out: Vec<St> = []
+        let rest: Vec<St> = []
+        let k: u64 = 0
+        let found: Option<St> = .None
+        let good = list[i] is .If { then, other, .. } && other.is_empty() && !falls(then) && (then.len() > n || !fails(then))
+        for s in list[i + 1..list.len()] { if s is .If { .. } | .Loop { .. } | .Switch { .. } { good = false } }
+        // Not a dispatcher's last function.
+        if case_of(list[i]) is .Some(c) && c.1.bit_len() > 16 && c.1.bit_len() <= 32 { good = false }
+        if !good { continue }
+        for s in move list {
+            if k < i { out.push(s) } else if k == i { found = .Some(s) } else { rest.push(s) }
+            k += 1
+        }
+        if found is .Some(.If { cond, then, .. }) {
+            out.push(.If { cond: as_condition(opposite(cond)), then: rest, other: [] })
+            out.append_cloned(then)
+        }
+        return out
+    }
+    list
+}
+
+priv fn fails(list: Vec<St>) -> bool { !list.is_empty() && list[list.len() - 1] is .Do { op, .. } && (op == 0xfd || op == 0xfe) }
+
+priv fn halts(list: Vec<St>) -> bool { !list.is_empty() && list[list.len() - 1] is .Do { op, .. } && ends(op) }
+
+/// An `if`, and what can follow it because the other arm never comes back.
+priv fn split_arms(move cond: Ex, move then: Vec<St>, move other: Vec<St>) -> (Ex, Vec<St>, Vec<St>, Vec<St>) {
+    if then.is_empty() || other.is_empty() { return (cond, then, other, []) }
+    if !falls(then) && (falls(other) || then.len() <= other.len()) { return (cond, then, [], other) }
+    if !falls(other) { return (as_condition(opposite(cond)), other, [], then) }
+    (cond, then, other, [])
+}
+
+/// The tests of one value against constants one after the other, as a `switch`.
+priv fn to_switch(move list: Vec<St>) -> Vec<St> {
+    let out: Vec<St> = []
+    let rest = list
+    let i: u64 = 0
+    let done: Vec<St> = []
+    for s in move rest {
+        match move s {
+            .If { cond, then, other } => done.push(.If { cond, then: to_switch(move then), other: to_switch(move other) })
+            .Loop { cond, body } => done.push(.Loop { cond, body: to_switch(move body) })
+            .Switch { on, cases, other } => {
+                let to: Vec<Case> = []
+                for x in move cases { to.push(Case { value: x.value, body: to_switch(move x.body) }) }
+                done.push(.Switch { on, cases: to, other: to_switch(move other) })
+            }
+            x => done.push(x)
+        }
+    }
+    while i < done.len() {
+        let on = tested(done[i])
+        if on is .Some(v) {
+            let cases: Vec<Case> = []
+            let other: Option<Vec<St>> = .None
+            let all: bool = choose(done[i..done.len()], v, uint.U256.ZERO, uint.U256.MAX, mut cases, mut other, 0)
+            if all && cases.len() > 1 {
+                out.push(.Switch { on: .Var(v), cases, other: other ?? [] })
+                return out
+            }
+        }
+        out.push(done[i].clone())
+        i += 1
+    }
+    out
+}
+
+/// The variable that an `if` compares with a constant.
+priv fn tested(s: St) -> Option<u32> {
+    if case_of(s) is .Some((.Var(v), _)) { return .Some(v) }
+    if s is .Switch { on: .Var(v), .. } { return .Some(v) }
+    if s is .If { cond, .. } && limit_of(cond) is .Some(x) { return .Some(x.0) }
+    .None
+}
+
+/// For a test that holds for all values below a constant, or for no such value: the variable, the constant, and which.
+priv fn limit_of(e: Ex) -> Option<(u32, uint.U256, bool)> {
+    let .Op { op, args } = e else { return .None }
+    if op == 0x15 {
+        let .Some(x) = limit_of(args[0]) else { return .None }
+        return .Some((x.0, x.1, !x.2))
+    }
+    if op != 0x10 && op != 0x11 { return .None }
+    // As `a < b`.
+    let (a, b) = if op == 0x10 { (args[0].clone(), args[1].clone()) } else { (args[1].clone(), args[0].clone()) }
+    match (a, b) {
+        (.Var(v), .Num(c)) => .Some((v, c, true))
+        (.Num(c), .Var(v)) => if c == uint.U256.MAX { .None } else { .Some((v, c.wrapping_add(uint.U256.ONE), false)) }
+        _ => .None
+    }
+}
+
+/// Collects what is done for each value of `v`, through tests that only narrow it down. `from` and `to` are what it can
+/// be here. False when values that are not listed do not all end up with the same code, `other`.
+priv fn choose(list: [St], v: u32, from: uint.U256, to: uint.U256, mut cases: Vec<Case>, mut other: Option<Vec<St>>, depth: u64) -> bool {
+    let low = from
+    let high = to
+    for i in 0..list.len() {
+        if depth < 64 && case_of(list[i]) is .Some((.Var(x), c)) && x == v && list[i] is .If { then, .. } {
+            if c.ge(low) && c.le(high) && !(cases.any { k => k.value == c }) { cases.push(Case { value: c, body: then.clone() }) }
+            continue
+        }
+        if depth < 64 && list[i] is .If { cond, then, other: none } && none.is_empty() && !falls(then) && limit_of(cond) is .Some((x, c, below)) && x == v && !c.is_zero() {
+            let last = c.wrapping_sub(uint.U256.ONE)
+            let fine = if below { choose(then, v, low, high.min(last), mut cases, mut other, depth + 1) } else { choose(then, v, low.max(c), high, mut cases, mut other, depth + 1) }
+            if !fine { return false }
+            if below { low = low.max(c) } else { high = high.min(last) }
+            continue
+        }
+        if depth < 64 && i + 1 == list.len() && list[i] is .Switch { on: .Var(x), cases: some, other: others } && x == v && !falls(list.to_vec()) {
+            for c in some { if c.value.ge(low) && c.value.le(high) && !(cases.any { k => k.value == c.value }) { cases.push(Case { value: c.value, body: c.body.clone() }) } }
+            return choose(others, v, low, high, mut cases, mut other, depth + 1)
+        }
+        let rest = list[i..list.len()].to_vec()
+        if other is .Some(o) {
+            let names: Map<u32, u32> = Map.new()
+            return same_list(o, rest, mut names)
+        }
+        other = .Some(rest)
+        return true
+    }
+    // Falls out of the tests, which for a dispatcher is the end of the code.
+    if other is .Some(o) { return o.is_empty() }
+    other = .Some([])
+    true
+}
+
+/// Whether two lists do the same, apart from the names of variables they assign first.
+priv fn same_list(a: Vec<St>, b: Vec<St>, mut names: Map<u32, u32>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let same = match (a[i], b[i]) {
+            (.Set { var, value, .. }, .Set { var: w, value: y, .. }) => {
+                let r = same_named(value, y, names)
+                names.insert(var, w)
+                r
+            }
+            (.Do { op, args }, .Do { op: o, args: q }) => op == o && all_named(args, q, names)
+            (.Call { fun, args, outs, .. }, .Call { fun: g, args: q, outs: r, .. }) => {
+                let same = fun == g && all_named(args, q, names) && outs.len() == r.len()
+                if same { for k in 0..outs.len() { names.insert(outs[k], r[k]) } }
+                same
+            }
+            (.If { cond, then, other }, .If { cond: c, then: t, other: o }) => same_named(cond, c, names) && same_list(then, t, mut names) && same_list(other, o, mut names)
+            (.Leave, .Leave) => true
+            _ => false
+        }
+        if !same { return false }
+    }
+    true
+}
+
+priv fn all_named(a: Vec<Ex>, b: Vec<Ex>, names: Map<u32, u32>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !same_named(a[i], b[i], names) { return false } }
+    true
+}
+
+priv fn same_named(a: Ex, b: Ex, names: Map<u32, u32>) -> bool {
+    match (a, b) {
+        (.Var(x), .Var(y)) => (names.get_cloned(x) ?? x) == y
+        (.Op { op, args }, .Op { op: o, args: q }) => op == o && all_named(args, q, names)
+        _ => same_ex(a, b)
+    }
+}
+
+/// The value tested and the constant, for an `if` that does not come back from its only arm.
+priv fn case_of(s: St) -> Option<(Ex, uint.U256)> {
+    let .If { cond, then, other } = s else { return .None }
+    if !other.is_empty() || falls(then) { return .None }
+    let .Op { op, args } = cond else { return .None }
+    if op == 0x15 && args[0] is .Var(_) { return .Some((args[0].clone(), uint.U256.ZERO)) }
+    if op != 0x14 { return .None }
+    if args[0] is .Num(c) && args[1] is .Var(_) { return .Some((args[1].clone(), c)) }
+    if args[1] is .Num(c) && args[0] is .Var(_) { return .Some((args[0].clone(), c)) }
+    .None
+}
+
+priv fn same_ex(a: Ex, b: Ex) -> bool {
+    match (a, b) {
+        (.Num(x), .Num(y)) => x == y
+        (.Var(x), .Var(y)) => x == y
+        (.Cell(x), .Cell(y)) => x == y
+        (.Blank(x), .Blank(y)) => x == y
+        (.Item(x), .Item(y)) => x == y
+        (.Op { op, args }, .Op { op: o, args: more }) => op == o && same_all(args, more)
+        (.Word { name, args }, .Word { name: m, args: more }) => name == m && same_all(args, more)
+        _ => false
+    }
+}
+
+priv fn same_all(a: Vec<Ex>, b: Vec<Ex>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !same_ex(a[i], b[i]) { return false } }
+    true
+}
+
+/// What each function may change, whatever it calls included.
+priv fn effects_of(funs: Vec<Fun>) -> Map<u32, u8> {
+    let out: Map<u32, u8> = Map.new()
+    for f in funs { out.insert(f.pc, 0) }
+    let changed = true
+    while changed {
+        changed = false
+        for f in funs {
+            let w = list_writes(f.body, out)
+            if out.get_cloned(f.pc) != .Some(w) {
+                out.insert(f.pc, w)
+                changed = true
+            }
+        }
+    }
+    out
+}
+
+/// Removes operands that a function does nothing with.
+priv fn drop_operands(mut funs: Vec<Fun>) {
+    let changed = true
+    while changed {
+        changed = false
+        let idle: Map<u32, Vec<bool>> = Map.new()
+        for f in funs {
+            let c = counts_of(f)
+            idle.insert(f.pc, [c.uses[p.to_u64()] == 0 for p in f.params])
+            if (f.params.any { p => c.uses[p.to_u64()] == 0 }) { changed = true }
+        }
+        if !changed { return }
+        for f in mut funs {
+            f.params = [p for p in f.params if !is_idle(idle, f.pc, f.params, p)]
+            f.body = without_operands(move std.mem.replace(mut f.body, []), idle)
+        }
+    }
+}
+
+priv fn is_idle(idle: Map<u32, Vec<bool>>, pc: u32, params: Vec<u32>, p: u32) -> bool {
+    let .Some(list) = idle.get_view(pc) else { return false }
+    for i in 0..params.len() { if params[i] == p { return list[i] } }
+    false
+}
+
+priv fn without_operands(move list: Vec<St>, idle: Map<u32, Vec<bool>>) -> Vec<St> {
+    let out: Vec<St> = []
+    for s in move list {
+        match move s {
+            .Call { fun, args, outs, first } => {
+                let to: Vec<Ex> = args
+                if idle.get_view(fun) is .Some(skip) {
+                    let kept: Vec<Ex> = []
+                    for i in 0..to.len() { if !skip[i] { kept.push(to[i].clone()) } }
+                    to = kept
+                }
+                out.push(.Call { fun, args: to, outs, first })
+            }
+            .If { cond, then, other } => out.push(.If { cond, then: without_operands(move then, idle), other: without_operands(move other, idle) })
+            .Loop { cond, body } => out.push(.Loop { cond, body: without_operands(move body, idle) })
+            .Switch { on, cases, other } => {
+                let to: Vec<Case> = []
+                for x in move cases { to.push(Case { value: x.value, body: without_operands(move x.body, idle) }) }
+                out.push(.Switch { on, cases: to, other: without_operands(move other, idle) })
+            }
+            x => out.push(x)
+        }
+    }
+    out
+}
+
+/// What a function that only gives values returns, for writing it where it is called.
+priv fn just_values(f: Fun) -> Option<Vec<Ex>> {
+    if f.body.len() != f.rets.len() || f.rets.len() > 1 { return .None }
+    let out: Vec<Ex> = []
+    for s in f.body {
+        let .Set { value, .. } = s else { return .None }
+        if value is .Op { op, .. } && !is_value(op) || ex_size(value) > 8 { return .None }
+        // Each operand once, so that none is worked out twice.
+        let used: Vec<u32> = []
+        ex_vars(value, mut used)
+        for i in 0..used.len() { if !f.params.contains(used[i]) || used[i + 1..used.len()].to_vec().contains(used[i]) { return .None } }
+        out.push(value.clone())
+    }
+    .Some(out)
+}
+
+/// Writes functions that are one expression, or nothing, out where they are called.
+priv fn write_out(mut funs: Vec<Fun>) {
+    let easy: Map<u32, (Vec<u32>, Vec<Ex>)> = Map.new()
+    for i in 1..funs.len() { if just_values(funs[i]) is .Some(v) { easy.insert(funs[i].pc, (funs[i].params.clone(), v)) } }
+    if easy.is_empty() { return }
+    for f in mut funs { f.body = written_out(move std.mem.replace(mut f.body, []), easy) }
+    funs.retain { f => f.pc == 0 || !easy.contains(f.pc) }
+}
+
+priv fn written_out(move list: Vec<St>, easy: Map<u32, (Vec<u32>, Vec<Ex>)>) -> Vec<St> {
+    let out: Vec<St> = []
+    for s in move list {
+        match move s {
+            .Call { fun, args, outs, first } => {
+                if easy.get_view(fun) is .Some(e) {
+                    for i in 0..outs.len() { out.push(.Set { var: outs[i], value: filled(e.1[i], e.0, args), first }) }
+                } else { out.push(.Call { fun, args, outs, first }) }
+            }
+            .If { cond, then, other } => out.push(.If { cond, then: written_out(move then, easy), other: written_out(move other, easy) })
+            .Loop { cond, body } => out.push(.Loop { cond, body: written_out(move body, easy) })
+            .Switch { on, cases, other } => {
+                let to: Vec<Case> = []
+                for x in move cases { to.push(Case { value: x.value, body: written_out(move x.body, easy) }) }
+                out.push(.Switch { on, cases: to, other: written_out(move other, easy) })
+            }
+            x => out.push(x)
+        }
+    }
+    out
+}
+
+/// An expression with `args` in place of `params`.
+priv fn filled(e: Ex, params: Vec<u32>, args: Vec<Ex>) -> Ex {
+    match e {
+        .Var(v) => {
+            for i in 0..params.len() { if params[i] == v { return args[i].clone() } }
+            .Var(v)
+        }
+        .Op { op, args: inner } => simpler(op, [filled(a, params, args) for a in inner])
+        .Word { name, args: inner } => .Word { name: name.clone(), args: [filled(a, params, args) for a in inner] }
+        x => x.clone()
+    }
+}
+
+/// Leaves out what is not needed, and joins what is used once with its use, into expressions of up to `most` parts.
+priv fn tidy_body(mut f: Fun, writes: Map<u32, u8>, most: u64) {
+    let dropped = true
+    while dropped {
+        dropped = false
+        let c = counts_of(f)
+        f.body = drop_unused(move std.mem.replace(mut f.body, []), c, mut dropped)
+    }
+    let before = counts_of(f)
+    let left: u64 = 2_000_000
+    f.body = drop_copies(move std.mem.replace(mut f.body, []), mut before, mut left)
+    let m = Mover { counts: counts_of(f), writes: writes.clone(), most, left: 4_000_000 }
+    f.body = move_values(move std.mem.replace(mut f.body, []), [], mut m)
+    let c = counts_of(f)
+    f.body = join_results(move std.mem.replace(mut f.body, []), c)
+    f.body = plain_control(move std.mem.replace(mut f.body, []), .Leave)
+}
+
+/// Every function's blocks as statements, with what is not needed left out.
+priv fn tidy(mut funs: Vec<Fun>, most: u64) {
+    for f in mut funs {
+        let body = if shape(mut f) is .Some(b) { b } else { flat(mut f) }
+        f.body = body
+    }
+    drop_operands(mut funs)
+    for f in mut funs { split_names(mut f) }
+    for _ in 0..3 {
+        let writes = effects_of(funs)
+        for f in mut funs { tidy_body(mut f, writes, most) }
+        drop_operands(mut funs)
+        write_out(mut funs)
+    }
+    for f in mut funs { f.body = to_switch(move std.mem.replace(mut f.body, [])) }
+}

@@ -48,6 +48,17 @@ pub enum Command {
         @cli.Command(help: "Node URL", env: "ETH_RPC_URL")
         rpc: Option<str>
     }
+    /// Read a contract back into something like its source
+    Decompile {
+        @cli.Command(positional: true, value_name: "TARGET")
+        target: str
+        @cli.Command(help: "Print Yul that solc --strict-assembly compiles to code that does the same")
+        yul: bool
+        @cli.Command(help: "Print only this function", value_name: "SELECTOR_OR_SIGNATURE")
+        function: Option<str>
+        @cli.Command(help: "Node URL", env: "ETH_RPC_URL")
+        rpc: Option<str>
+    }
     /// Run a mined transaction again and show its calls
     Trace {
         @cli.Command(positional: true, value_name: "TX")

@@ -46,6 +46,10 @@ stiletto fuzz out/VaultTest.sol/VaultTest.json --solver z3 --every-path    # the
 stiletto node --rpc URL --block 21000000
 stiletto node --empty --fork amsterdam
 
+# Deployed code as something like Solidity, or as Yul that compiles and does the same
+stiletto decompile 0xVAULT
+stiletto decompile 0xVAULT --yul --function 'withdraw(uint256)'
+
 # What the sources show and bytecode cannot, with file and line (after `forge build --ast`)
 stiletto source out
 stiletto source out --contract Vault --next ../next/out    # one contract, and how its storage moved in the next version
@@ -141,6 +145,7 @@ python3 tests/e2e/hostile.py    # nodes that reorganise, limit and lie
 python3 tests/e2e/node.py    # the local node and anvil: overrides, earlier blocks, signatures, roots, dumps
 python3 tests/e2e/keys.py    # keystores and signatures, with cast
 python3 tests/e2e/forks.py    # forks, ffi and the environment in tests, allowed and refused
+python3 tests/e2e/decompile.py    # code against its own decompiled Yul, compiled again, call by call
 python3 tests/e2e/source.py    # each detector of `source`, on contracts with the fault and close ones without
 python3 tests/e2e/foundry.py    # Foundry-style tests, with the verdicts of forge
 python3 tests/e2e/solver.py    # --solver, on contracts whose faults chance misses; needs z3
@@ -161,6 +166,7 @@ The official execution tests are run by `blood build stiletto.eest.main -o eest`
 - The local node answers programs on this computer, not web pages: requests with a web `Origin`, or a `Host` other than 127.0.0.1 or localhost, get 403. One call may use 200 million gas at most.
 - The local node keeps the state after each of its blocks in memory. It signs for its own accounts, whose keys are public unless `--phrase-file` gives others; any other account can send, and cannot sign.
 - Keys are read from files and never from the command line. Nothing here has been audited: use `key` and `sign` for tests.
+- The Solidity-like form of `decompile` is a best guess for reading, and its header says what it assumes. `--yul` is the form to rely on: it is tested by running it against the original, and differs in gas, in what code sees when it looks at itself, and at the depth where very deep recursion ends. It was compiled with solc 0.8.30 only. For a proxy, give the implementation's address.
 - `source` reports leads. A setter without a comparable sibling, and calls to trusted stored contracts, are not reported; names such as `nonReentrant` and `onlyOwner` are believed; assembly is summarised.
 - The scanner recognises a reentrancy lock only when a path tests a fixed slot, reverts if it is taken, and takes it, all before the call: the guards of OpenZeppelin, Solmate, Solady and Vyper, transient ones included, and flags packed with other variables. Writes to mappings and to items of arrays in between do not hide it, as long as the code checks the index. Locks whose slot is hashed in free memory, locks under a `delegatecall`, and some in functions too large to follow closely still give `write-after-call`.
 - A lock silences `write-after-call` for the path that takes it and says nothing of other functions, which can be entered during the call if they do not test the same lock, or of contracts that read a half-done state.

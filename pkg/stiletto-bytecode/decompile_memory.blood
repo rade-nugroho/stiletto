@@ -1,0 +1,625 @@
+namespace stiletto.bytecode
+
+// Follows memory through a function, for the form for people.
+
+/// A sum: everything that is added up, and a constant.
+priv struct Sum { parts: Vec<Ex>, more: uint.U256 }
+
+priv fn sum_of(e: Ex) -> Sum {
+    let s = Sum { parts: [], more: uint.U256.ZERO }
+    add_up(e, mut s)
+    s
+}
+
+priv fn add_up(e: Ex, mut s: Sum) {
+    match e {
+        .Num(c) => s.more = s.more.wrapping_add(c)
+        .Op { op: 0x01, args } => for a in args { add_up(a, mut s) }
+        .Op { op: 0x03, args } => {
+            let before = Sum { parts: s.parts.clone(), more: s.more }
+            add_up(args[0], mut s)
+            let less = sum_of(args[1])
+            // Only whole parts can be taken away.
+            let left = s.parts.clone()
+            for p in less.parts {
+                let .Some(i) = left.find_index { x => same_ex(x, p) } else {
+                    s = before
+                    s.parts.push(e.clone())
+                    return
+                }
+                let _ = left.remove(i) ?? .Back
+            }
+            s.parts = left
+            s.more = s.more.wrapping_sub(less.more)
+        }
+        x => s.parts.push(x.clone())
+    }
+}
+
+priv fn sum_ex(s: Sum) -> Ex {
+    if s.parts.is_empty() { return .Num(s.more) }
+    let out = s.parts[0].clone()
+    for i in 1..s.parts.len() { out = .Op { op: 0x01, args: [out, s.parts[i].clone()] } }
+    if s.more.is_zero() { return out }
+    if s.more.bit(255) { .Op { op: 0x03, args: [out, .Num(s.more.wrapping_neg())] } } else { .Op { op: 0x01, args: [out, .Num(s.more)] } }
+}
+
+priv fn same_parts(a: Vec<Ex>, b: Vec<Ex>) -> bool {
+    if a.len() != b.len() { return false }
+    let left = b.clone()
+    for x in a {
+        let .Some(i) = left.find_index { y => same_ex(x, y) } else { return false }
+        let _ = left.remove(i) ?? .Back
+    }
+    true
+}
+
+/// The first `size` bytes of what was stored at a place.
+priv struct Known { base: Vec<Ex>, at: uint.U256, size: u64, value: Ex }
+
+/// What is known at a point of a function.
+priv struct Mind {
+    words: Vec<Known>
+    /// Stores not written out, because so far all that read them could be told what they are.
+    held: Vec<St>
+    /// What the free memory pointer is.
+    free: Ex
+}
+
+priv struct Reader {
+    counts: Counts
+    /// Values that variables stand for.
+    means: Map<u32, Ex>
+    /// What variables were last given, whether or not that still holds: enough to see what a check is about.
+    given: Map<u32, Ex>
+    fresh: u64
+    known: Map<u32, str>
+    /// Calls whose failure is passed on.
+    sure: Vec<u32>
+    /// Slots that hold arrays, so that what is stored there is a length.
+    arrays: Vec<Ex>
+    /// Slots that hold a text or bytes, whose length is packed in with them.
+    texts: Vec<Ex>
+    /// Hashes of small numbers, which are where arrays in the first slots keep their items.
+    roots: Map<stiletto.codec.B256, u64>
+    /// The code itself, which constants may be copied from.
+    code: Vec<u8>
+    /// The next variable that is free.
+    next: u32
+    /// For each argument, the type its checks give away.
+    types: Map<u64, str>
+    /// How many words of arguments the call data must have.
+    asks: u64
+    payable: bool
+    /// An external function, whose arguments are in the call data.
+    outside: bool
+}
+
+priv fn new_mind() -> Mind { Mind { words: [], held: [], free: word("free", [num(0)]) } }
+
+priv fn forget_memory(mut m: Mind, mut r: Reader) {
+    m.words.clear()
+    r.fresh += 1
+    m.free = word("free", [num(r.fresh)])
+}
+
+/// The value with what is known put in.
+priv fn read_ex(e: Ex, m: Mind, mut r: Reader) -> Ex {
+    match e {
+        .Var(v) => r.means.get_cloned(v) ?? .Var(v)
+        .Num(c) => known_number(c, mut r)
+        .Op { op, args } => {
+            let to: Vec<Ex> = [read_ex(a, m, mut r) for a in args]
+            match op {
+                0x01 | 0x03 => sum_ex(sum_of(.Op { op, args: to }))
+                0x51 => if is_num(to[0], 0x40) { m.free.clone() } else { part_at(m, to[0], 32) ?? .Op { op, args: to } }
+                0x20 => hashed(m, to, mut r) ?? .Op { op, args: to }
+                0x35 => argument_at(to[0], r)
+                0x1c | 0x04 => if (is_num(to[0], 224) || (op == 0x04 && to[1] is .Num(c) && c == uint.U256.ONE.shl(224))) && (to[0] is .Word { name, .. } && name == "data0" || to[1] is .Word { name: n, .. } && n == "data0") { word("msg.sig", []) } else { .Op { op, args: to } }
+                _ => simpler(op, to)
+            }
+        }
+        .Word { name, args } => {
+            let to: Vec<Ex> = [read_ex(a, m, mut r) for a in args]
+            if name == "bytesLength" && to[0] is .Op { op: 0x54, args: place } && !(r.texts.any { x => same_ex(x, place[0]) }) { r.texts.push(place[0].clone()) }
+            .Word { name: name.clone(), args: to }
+        }
+        x => x.clone()
+    }
+}
+
+/// A number, or the items of the array whose slot it is the hash of.
+priv fn known_number(c: uint.U256, mut r: Reader) -> Ex {
+    if c.bit_len() < 200 { return .Num(c) }
+    let .Some(n) = r.roots.get_cloned(stiletto.codec.B256.from_word(c)) else { return .Num(c) }
+    let slot = num(n)
+    if !(r.arrays.any { x => same_ex(x, slot) }) { r.arrays.push(slot.clone()) }
+    word("items", [slot])
+}
+
+/// The first `size` bytes stored at a place.
+priv fn part_at(m: Mind, at: Ex, size: u64) -> Option<Ex> {
+    let s = sum_of(at)
+    for k in m.words {
+        if !same_parts(k.base, s.parts) { continue }
+        let into = s.more.wrapping_sub(k.at).to_u64_saturating()
+        if into == 0 && k.size >= size { return .Some(if size == 32 { k.value.clone() } else { top_bytes(k.value, size) }) }
+        if into < k.size && into + size <= k.size && k.value is .Num(c) { return .Some(top_bytes(.Num(c.shl(8 * into)), size)) }
+    }
+    .None
+}
+
+/// The first bytes of a word, as a number.
+priv fn top_bytes(e: Ex, size: u64) -> Ex {
+    let shift = 8 * (32 - size)
+    match e {
+        .Num(c) => .Num(c.shr(shift))
+        .Op { op: 0x1b, args } if is_num(args[0], shift) => args[1].clone()
+        x => .Op { op: 0x1c, args: [num(shift), x.clone()] }
+    }
+}
+
+priv fn remember(mut m: Mind, at: Ex, value: Ex) {
+    let s = sum_of(at)
+    let kept: Vec<Known> = []
+    for k in move std.mem.replace(mut m.words, []) {
+        if same_parts(k.base, s.parts) {
+            let after = s.more.wrapping_sub(k.at).to_u64_saturating()
+            let before = k.at.wrapping_sub(s.more).to_u64_saturating()
+            if after == 0 || before < 32 { continue }
+            if after < k.size { k.size = after }
+        }
+        kept.push(k)
+    }
+    kept.push(Known { base: s.parts, at: s.more, size: 32, value: value.clone() })
+    m.words = kept
+}
+
+/// A hash of two words names an entry of a mapping, and of one the items of an array.
+priv fn hashed(m: Mind, args: Vec<Ex>, mut r: Reader) -> Option<Ex> {
+    let .Num(n) = args[1] else { return .None }
+    let first = part_at(m, args[0], 32) ?? return .None
+    if n == uint.U256.from_u64(32) {
+        if !is_place(first) { return .None }
+        if !(r.arrays.any { x => same_ex(x, first) }) { r.arrays.push(first.clone()) }
+        return .Some(word("items", [first]))
+    }
+    if n != uint.U256.from_u64(64) { return .None }
+    let slot = part_at(m, .Op { op: 0x01, args: [args[0].clone(), num(32)] }, 32) ?? return .None
+    if is_place(slot) { .Some(word("entry", [slot, first])) } else { .None }
+}
+
+/// Whether this names a place in storage: a small number, or something counted from such a place.
+priv fn is_place(e: Ex) -> bool {
+    match e {
+        .Num(c) => c.bit_len() <= 32 || c.bit_len() > 200
+        .Word { name, .. } => name == "entry" || name == "items"
+        .Op { op: 0x01, args } => args.any { a => !(a is .Num(_)) && is_place(a) }
+        _ => false
+    }
+}
+
+/// What a word of the call data is.
+priv fn argument_at(at: Ex, r: Reader) -> Ex {
+    let plain = Ex.Op { op: 0x35, args: [at.clone()] }
+    if !r.outside { return plain }
+    let s = sum_of(at)
+    let c = s.more.to_u64_saturating()
+    if s.parts.is_empty() {
+        if c == 0 { return word("data0", []) }
+        return if c >= 4 && (c - 4) % 32 == 0 && c < 4 + 32 * 64 { word("arg", [num((c - 4) / 32)]) } else { plain }
+    }
+    // Arguments of no fixed length stand elsewhere, and the argument's own word says where.
+    for i in 0..s.parts.len() {
+        if !(s.parts[i] is .Word { name, .. } && name == "arg") || c < 4 || (c - 4) % 32 != 0 { continue }
+        let arg = s.parts[i].clone()
+        let rest: Vec<Ex> = [s.parts[k].clone() for k in 0..s.parts.len() if k != i]
+        if rest.is_empty() { return if c == 4 { word("length", [arg]) } else { word("item", [arg, num((c - 36) / 32)]) } }
+        if rest.len() == 1 && c >= 36 && words_in(rest[0]) is .Some(k) { return word("item", [arg, sum_ex(Sum { parts: [k], more: uint.U256.from_u64((c - 36) / 32) })]) }
+    }
+    plain
+}
+
+/// The count, for an expression that is 32 times it.
+priv fn words_in(e: Ex) -> Option<Ex> {
+    match e {
+        .Op { op: 0x1b, args } if is_num(args[0], 5) => .Some(args[1].clone())
+        .Op { op: 0x02, args } if is_num(args[0], 32) => .Some(args[1].clone())
+        .Op { op: 0x02, args } if is_num(args[1], 32) => .Some(args[0].clone())
+        _ => .None
+    }
+}
+
+/// The words of a region of known length, after its first `skip` bytes. `None` when one of them is not known.
+priv fn words_at(m: Mind, at: Ex, size: Ex, skip: u64) -> Option<Vec<Ex>> {
+    let .Num(n) = size else { return .None }
+    let len = n.to_u64_saturating()
+    if len < skip || len > 32 * 64 { return .None }
+    let out: Vec<Ex> = []
+    let i = skip
+    while i < len {
+        // What is left at the end may be the tail of a text.
+        out.push(part_at(m, .Op { op: 0x01, args: [at.clone(), num(i)] }, std.num.min(32, len - i)) ?? return .None)
+        i += 32
+    }
+    .Some(out)
+}
+
+/// Writes out stores that something may read which cannot be followed.
+priv fn write_held(mut m: Mind, mut out: Vec<St>) { for s in move std.mem.replace(mut m.held, []) { out.push(s) } }
+
+/// Forgets stores that only prepared what a call or an event was given.
+priv fn used_up(mut m: Mind, at: Ex, size: Ex) {
+    let s = sum_of(at)
+    let .Num(n) = size else { return }
+    m.held.retain { x =>
+        let .Do { args, .. } = x else { return true }
+        let to = sum_of(args[0])
+        !(same_parts(to.parts, s.parts) && to.more.wrapping_sub(s.more).lt(n))
+    }
+}
+
+/// Whether a value leads to memory the function has written to.
+priv fn leads_to_memory(e: Ex) -> bool {
+    match e {
+        .Word { name, args } => name == "free" || (args.any { a => leads_to_memory(a) })
+        .Op { op, args } => op != 0x51 && (args.any { a => leads_to_memory(a) })
+        _ => false
+    }
+}
+
+/// Whether the value is the same wherever it is used, so that it can stand for its variable everywhere.
+priv fn is_lasting(e: Ex, r: Reader) -> bool {
+    match e {
+        .Num(_) | .Blank(_) => true
+        .Var(v) => r.counts.sets[v.to_u64()] == 1
+        .Word { name, args } => match name { "free" | "arg" | "length" | "item" | "msg.sig" | "data0" | "entry" | "items" | "+" | "-" | "*" | "/" | "%" => all_lasting(args, r), _ => false }
+        .Op { op, args } => is_value(op) && reads_of(op) == 0 && all_lasting(args, r)
+        _ => false
+    }
+}
+
+priv fn all_lasting(list: Vec<Ex>, r: Reader) -> bool { !(list.any { a => !is_lasting(a, r) }) }
+
+priv fn address_mask() -> uint.U256 { uint.U256.ONE.shl(160).wrapping_sub(uint.U256.ONE) }
+
+/// Whether the list only hands on what a failed call returned.
+priv fn passes_on(list: Vec<St>) -> bool {
+    halts(list) && (list.any { s => s is .Do { op, .. } && op == 0x3e }) && list[list.len() - 1] is .Do { op, .. } && op == 0xfd && !(list.any { s => s is .If { .. } | .Loop { .. } | .Call { .. } })
+}
+
+/// An expression with variables replaced by what they were given.
+priv fn filled_in(e: Ex, given: Map<u32, Ex>) -> Ex {
+    match e {
+        .Var(v) => given.get_cloned(v) ?? .Var(v)
+        .Op { op, args } => .Op { op, args: [filled_in(a, given) for a in args] }
+        .Word { name, args } => .Word { name: name.clone(), args: [filled_in(a, given) for a in args] }
+        x => x.clone()
+    }
+}
+
+priv fn is_bare_revert(list: Vec<St>) -> bool { list.len() == 1 && list[0] is .Do { op, args } && op == 0xfd && args.len() == 2 && is_num(args[1], 0) }
+
+priv fn ex_any(e: Ex, want: |Ex| -> bool from { want }) -> bool {
+    if want(e) { return true }
+    match e { .Op { args, .. } | .Word { args, .. } => args.any { a => ex_any(a, want) }, _ => false }
+}
+
+/// A list as people would put it.
+priv fn follow_memory(move list: Vec<St>, mut m: Mind, mut r: Reader) -> Vec<St> {
+    let out: Vec<St> = []
+    for s in move list {
+        match move s {
+            .Set { var, value, first } => {
+                let v = read_ex(value, m, mut r)
+                let i = var.to_u64()
+                if r.counts.sets[i] == 1 { r.given.insert(var, v.clone()) }
+                if v is .Op { op, args } && (op == 0xf1 || op == 0xf2 || op == 0xf4 || op == 0xfa) {
+                    let call = said_call(op, args, mut m, mut out)
+                    after_call(args, op, var, mut m)
+                    out.push(.Set { var, value: call, first })
+                    continue
+                }
+                if r.counts.sets[i] == 1 && is_lasting(v, r) && (ex_size(v) <= 3 || (ex_size(v) <= 20 && ex_any(v, { x => x is .Word { .. } }))) {
+                    r.means.insert(var, v)
+                    continue
+                }
+                if ex_any(v, { x => x is .Op { op, .. } && (op == 0x20 || op == 0x51) && leads_out(x) }) || v is .Op { op: 0xf0 | 0xf5, .. } { write_held(mut m, mut out) }
+                out.push(.Set { var, value: v, first })
+            }
+            .Do { op, args } => {
+                let to: Vec<Ex> = [read_ex(a, m, mut r) for a in args]
+                match op {
+                    0x52 => {
+                        if is_num(to[0], 0x40) { m.free = if is_lasting(to[1], r) { to[1].clone() } else { r.fresh += 1; word("free", [num(r.fresh)]) } } else {
+                            if !is_lasting(to[0], r) {
+                                // Where this goes changes, as in a loop, so it cannot wait.
+                                write_held(mut m, mut out)
+                                out.push(.Do { op, args: to })
+                                continue
+                            }
+                            let v = to[1].clone()
+                            if !is_lasting(v, r) {
+                                // Worked out now, whenever it is used.
+                                v = .Var(r.next)
+                                out.push(.Set { var: r.next, value: to[1].clone(), first: false })
+                                r.counts.uses.push(0)
+                                r.counts.sets.push(1)
+                                r.next += 1
+                            }
+                            remember(mut m, to[0], v)
+                            // Nothing read what was there before.
+                            m.held.retain { x => !(x is .Do { op: 0x52, args: old } && same_ex(old[0], to[0])) }
+                            m.held.push(.Do { op, args: [to[0].clone(), v] })
+                        }
+                    }
+                    0xa0 | 0xa1 | 0xa2 | 0xa3 | 0xa4 => out.push(.Say(said_event(r, to, mut m, mut out)))
+                    0xfd => out.push(said_revert(r, to, mut m, mut out))
+                    0xf3 => {
+                        let parts = words_at(m, to[0], to[1], 0)
+                        if parts is .Some(w) { out.push(.Do { op, args: [word("values", w)] }) } else {
+                            write_held(mut m, mut out)
+                            out.push(.Do { op, args: to })
+                        }
+                    }
+                    0xf1 | 0xf2 | 0xf4 | 0xfa => {
+                        let call = said_call(op, to, mut m, mut out)
+                        after_call(to, op, NO_NODE, mut m)
+                        out.push(.Say(call))
+                    }
+                    0x39 if constant_words(to, r.code) is .Some(_) && is_lasting(to[0], r) => {
+                        let words = constant_words(to, r.code) ?? []
+                        for k in 0..words.len() {
+                            let at = sum_ex(sum_of(.Op { op: 0x01, args: [to[0].clone(), num(32 * k)] }))
+                            let v = known_number(words[k], mut r)
+                            remember(mut m, at, v)
+                            m.held.push(.Do { op: 0x52, args: [at, v] })
+                        }
+                    }
+                    _ => {
+                        if memory_operands(op).len() > 0 && !ends(op) {
+                            write_held(mut m, mut out)
+                            // What this leaves in memory is not followed.
+                            let place = sum_of(to[memory_operands(op)[0]])
+                            m.words.retain { k => !same_parts(k.base, place.parts) }
+                        }
+                        out.push(.Do { op, args: to })
+                    }
+                }
+            }
+            .Call { fun, args, outs, first } => {
+                let to: Vec<Ex> = [read_ex(a, m, mut r) for a in args]
+                if (to.any { a => leads_to_memory(a) }) { write_held(mut m, mut out) }
+                forget_memory(mut m, mut r)
+                out.push(.Call { fun, args: to, outs, first })
+            }
+            .If { cond, then, other } => {
+                let c = read_ex(cond, m, mut r)
+                if c is .Num(n) {
+                    out.append_move(move follow_memory(if n.is_zero() { other } else { then }, mut m, mut r))
+                    continue
+                }
+                if other.is_empty() && then.len() > 0 && skips(c, then, m, mut r) { continue }
+                let arms: Vec<Vec<St>> = [then, other]
+                let done = follow_arms(move arms, mut m, mut r)
+                let b = done.try_pop() ?? []
+                let a = done.try_pop() ?? []
+                out.push(.If { cond: c, then: a, other: b })
+            }
+            .Switch { on, cases, other } => {
+                let c = read_ex(on, m, mut r)
+                let arms: Vec<Vec<St>> = []
+                let values: Vec<uint.U256> = []
+                for x in move cases {
+                    values.push(x.value)
+                    arms.push(x.body)
+                }
+                arms.push(other)
+                let done = follow_arms(move arms, mut m, mut r)
+                let last = done.try_pop() ?? []
+                let to: Vec<Case> = []
+                let i: u64 = 0
+                for b in move done {
+                    to.push(Case { value: values[i], body: b })
+                    i += 1
+                }
+                out.push(.Switch { on: c, cases: to, other: last })
+            }
+            .Loop { cond, body } => {
+                if list_writes(body, Map.new()) & MEMORY != 0 {
+                    write_held(mut m, mut out)
+                    forget_memory(mut m, mut r)
+                }
+                let c = read_ex(cond, m, mut r)
+                let inside = Mind { words: m.words.clone(), held: [], free: m.free.clone() }
+                let b = follow_memory(move body, mut inside, mut r)
+                if falls(b) { write_held(mut inside, mut b) }
+                out.push(.Loop { cond: c, body: b })
+            }
+            x => {
+                // Where this goes, the stores so far may be read.
+                write_held(mut m, mut out)
+                out.push(x)
+            }
+        }
+    }
+    out
+}
+
+/// The words that a CODECOPY of known length takes from a known place in the code.
+priv fn constant_words(args: Vec<Ex>, code: Vec<u8>) -> Option<Vec<uint.U256>> {
+    let .Num(from) = args[1] else { return .None }
+    let .Num(size) = args[2] else { return .None }
+    let at = from.to_u64_saturating()
+    let n = size.to_u64_saturating()
+    if n == 0 || n > 1024 || at >= code.len() || at + n > code.len() { return .None }
+    let out: Vec<uint.U256> = []
+    let i: u64 = 0
+    while i < n {
+        let b: [u8; 32] = [0; 32]
+        for k in 0..std.num.min(32, n - i) { b[k] = code[at + i + k] }
+        out.push(uint.U256.from_be_bytes(b))
+        i += 32
+    }
+    .Some(out)
+}
+
+/// Whether what is read is more than one word at a place already written.
+priv fn leads_out(e: Ex) -> bool { e is .Op { args, .. } && (args.any { a => leads_to_memory(a) || a is .Num(_) }) }
+
+priv fn follow_arms(move arms: Vec<Vec<St>>, mut m: Mind, mut r: Reader) -> Vec<Vec<St>> {
+    let out: Vec<Vec<St>> = []
+    let after: Option<Mind> = .None
+    for a in move arms {
+        let back = falls(a)
+        let own = Mind { words: m.words.clone(), held: m.held.clone(), free: m.free.clone() }
+        let list = follow_memory(move a, mut own, mut r)
+        if back {
+            // Stores made on one way only are written there.
+            if own.held.len() > m.held.len() { for i in m.held.len()..own.held.len() { list.push(own.held[i].clone()) } }
+            if after is .Some(x) {
+                let both: Vec<Known> = [k.clone() for k in x.words if (own.words.any { y => y.at == k.at && y.size == k.size && same_parts(y.base, k.base) && same_ex(y.value, k.value) })]
+                let free = if same_ex(x.free, own.free) { x.free.clone() } else {
+                    r.fresh += 1
+                    word("free", [num(r.fresh)])
+                }
+                after = .Some(Mind { words: both, held: m.held.clone(), free })
+            } else { after = .Some(Mind { words: own.words.clone(), held: m.held.clone(), free: own.free.clone() }) }
+        }
+        out.push(list)
+    }
+    if after is .Some(x) { m = x }
+    out
+}
+
+/// Checks that only keep malformed calls out, which a compiler adds and source does not show. Notes what they say.
+priv fn skips(c: Ex, then: Vec<St>, m: Mind, mut r: Reader) -> bool {
+    if passes_on(then) && c is .Op { op: 0x15, args } && args[0] is .Var(v) {
+        if !r.sure.contains(v) { r.sure.push(v) }
+        return true
+    }
+    if !is_bare_revert(then) { return false }
+    let about = filled_in(c, r.given)
+    if about is .Op { op, .. } && op == 0x34 {
+        r.payable = false
+        return true
+    }
+    // Words of arguments the call data must have.
+    if ex_any(about, { x => x is .Op { op, .. } && op == 0x36 }) {
+        if about is .Op { op, args } && (op == 0x12 || op == 0x10) && args[1] is .Num(n) && n.bit_len() < 16 { r.asks = std.num.max(r.asks, n.low_u64() / 32) }
+        return true
+    }
+    if ex_any(about, { x => x is .Op { op, .. } && (op == 0x3b || op == 0x3d) }) { return true }
+    // Compared with itself, where the type takes the whole word.
+    if about is .Op { op: 0x15, args } && args[0] is .Op { op: 0x14, args: pair } && same_ex(pair[0], pair[1]) { return true }
+    // An argument, or what a call returned, compared with itself cut to its type.
+    if checked_type(about) is .Some(t) {
+        if t.0 is .Word { name, args } && name == "arg" && args[0] is .Num(i) { r.types.insert(i.low_u64(), t.1) }
+        return true
+    }
+    // Places and lengths in the call data.
+    about is .Op { op, args } && (op == 0x11 || op == 0x10) && (args.any { a => a is .Num(n) && n == uint.U256.from_u64(std.u64.MAX) }) && (args.any { a => a is .Word { name, .. } && (name == "arg" || name == "length") })
+}
+
+/// For a test that a value fits a type: the value, and the type.
+priv fn checked_type(c: Ex) -> Option<(Ex, str)> {
+    let .Op { op, args } = c else { return .None }
+    if op != 0x15 { return .None }
+    let .Op { op: o, args: pair } = args[0] else { return .None }
+    if o != 0x14 { return .None }
+    for i in 0..2 {
+        if type_cut(pair[i]) is .Some(t) && same_ex(t.0, pair[1 - i]) { return .Some(t) }
+    }
+    .None
+}
+
+/// For a value cut to a type: the value as it was, and the type.
+priv fn type_cut(e: Ex) -> Option<(Ex, str)> {
+    let .Op { op, args } = e else { return .None }
+    if op == 0x15 && args[0] is .Op { op: o, args: inner } && o == 0x15 { return .Some((inner[0].clone(), "bool")) }
+    if op == 0x0b && args[0] is .Num(n) && n.bit_len() < 6 { return .Some((args[1].clone(), "int${8 * n.low_u64() + 8}")) }
+    if op != 0x16 { return .None }
+    for i in 0..2 {
+        let .Num(mask) = args[i] else { continue }
+        let n = mask.bit_len()
+        if n % 8 == 0 && mask.popcount() == n && n > 0 && n < 256 { return .Some((args[1 - i].clone(), if n == 160 { "address" } else { "uint$n" })) }
+        if n == 256 && mask.popcount() % 8 == 0 && mask.trailing_zeros() == 256 - mask.popcount() { return .Some((args[1 - i].clone(), "bytes${mask.popcount() / 8}")) }
+    }
+    .None
+}
+
+priv fn said_event(r: Reader, args: Vec<Ex>, mut m: Mind, mut out: Vec<St>) -> Ex {
+    let parts: Vec<Ex> = [args[i].clone() for i in 2..args.len()]
+    let name = "!emit log"
+    if args.len() > 2 && args[2] is .Num(topic) {
+        name = "!emit ${event_name(topic)}"
+        let _ = parts.remove(0) ?? .Back
+    }
+    if words_at(m, args[0], args[1], 0) is .Some(w) {
+        used_up(mut m, args[0], args[1])
+        parts.append_cloned(w)
+        return .Word { name, args: parts }
+    }
+    write_held(mut m, mut out)
+    parts.push(word("memory", [args[0].clone(), args[1].clone()]))
+    .Word { name, args: parts }
+}
+
+priv const EVENTS: str = "Transfer(address,address,uint256) Approval(address,address,uint256) ApprovalForAll(address,address,bool) OwnershipTransferred(address,address) RoleGranted(bytes32,address,address) RoleRevoked(bytes32,address,address) Upgraded(address) AdminChanged(address,address) Paused(address) Unpaused(address) Initialized(uint64) Initialized(uint8) Deposit(address,uint256) Withdrawal(address,uint256) Deposit(address,address,uint256,uint256) Withdraw(address,address,address,uint256,uint256) TransferSingle(address,address,address,uint256,uint256) TransferBatch(address,address,address,uint256[],uint256[]) Swap(address,uint256,uint256,uint256,uint256,address) Sync(uint112,uint112) Mint(address,uint256,uint256) Burn(address,uint256,uint256,address)"
+
+priv fn event_name(topic: uint.U256) -> str {
+    for s in EVENTS.split(" ") { if stiletto.codec.keccak(s).to_word() == topic { return s[0..s.find("(") ?? 0].clone() } }
+    "Event_${stiletto.codec.to_hex(topic.to_be_bytes()[0..4])[2..]}"
+}
+
+priv fn said_revert(r: Reader, args: Vec<Ex>, mut m: Mind, mut out: Vec<St>) -> St {
+    if args.len() == 2 && is_num(args[1], 0) { return .Do { op: 0xfd, args: [word("nothing", [])] } }
+    if args.len() == 2 && args[1] is .Num(n) && n.to_u64_saturating() % 32 == 4 && part_at(m, args[0], 4) is .Some(.Num(sign)) {
+        let parts = words_at(m, args[0], args[1], 4)
+        if parts is .Some(w) {
+            let s = sign.low_u64().to_u32()
+            if s == 0x08c379a0 && w.len() >= 2 && w[1] is .Num(len) && text_of(w[2..w.len()], len.to_u64_saturating()) is .Some(t) { return .Do { op: 0xfd, args: [word("text", [word(t, [])])] } }
+            if s == 0x4e487b71 && w.len() == 1 && w[0] is .Num(code) { return .Do { op: 0xfd, args: [word("panic", [.Num(code)])] } }
+            return .Do { op: 0xfd, args: [.Word { name: "error ${if r.known.get_view(s) is .Some(k) { k[0..k.find("(") ?? 0].clone() } else { "Error_${selector_hex(s)[2..]}" }}", args: w }] }
+        }
+    }
+    write_held(mut m, mut out)
+    .Do { op: 0xfd, args: args.clone() }
+}
+
+/// Words as the text they hold.
+priv fn text_of(words: [Ex], len: u64) -> Option<str> {
+    if words.len() != (len + 31) / 32 { return .None }
+    let b: Vec<u8> = []
+    for w in words {
+        let .Num(c) = w else { return .None }
+        b.push_bytes(c.to_be_bytes())
+    }
+    b.truncate(len)
+    .Some(std.text.from_utf8_lossy(b))
+}
+
+/// A call as `!call kind signature`, with the target, the ether, the gas and then what it is given.
+priv fn said_call(op: u8, args: Vec<Ex>, mut m: Mind, mut out: Vec<St>) -> Ex {
+    let pays = op == 0xf1 || op == 0xf2
+    let i: u64 = if pays { 3 } else { 2 }
+    let kind = match op { 0xf1 => "call", 0xf2 => "callcode", 0xf4 => "delegatecall", _ => "staticcall" }
+    let head: Vec<Ex> = [args[1].clone(), if pays { args[2].clone() } else { num(0) }, args[0].clone()]
+    if is_num(args[i + 1], 0) { return .Word { name: "!call $kind ", args: head } }
+    if args[i + 1] is .Num(n) && n.to_u64_saturating() % 32 == 4 && part_at(m, args[i], 4) is .Some(.Num(sign)) && words_at(m, args[i], args[i + 1], 4) is .Some(w) {
+        head.append_cloned(w)
+        used_up(mut m, args[i], args[i + 1])
+        return .Word { name: "!call $kind ${selector_hex(sign.low_u64().to_u32())}", args: head }
+    }
+    write_held(mut m, mut out)
+    head.push(word("memory", [args[i].clone(), args[i + 1].clone()]))
+    .Word { name: "!call $kind data", args: head }
+}
+
+/// Notes where a call leaves what it returns. `var` holds whether it succeeded.
+priv fn after_call(args: Vec<Ex>, op: u8, var: u32, mut m: Mind) {
+    let i: u64 = if op == 0xf1 || op == 0xf2 { 5 } else { 4 }
+    let .Num(n) = args[i + 1] else { return }
+    if var == NO_NODE { return }
+    for k in 0..std.num.min(n.to_u64_saturating() / 32, 16) { remember(mut m, .Op { op: 0x01, args: [args[i].clone(), num(32 * k)] }, word("result", [.Var(var), num(k)])) }
+}

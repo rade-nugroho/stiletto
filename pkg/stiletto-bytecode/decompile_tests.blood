@@ -1,0 +1,88 @@
+namespace stiletto.bytecode
+
+// Whether the Yul does what the code does is for tests/e2e/decompile.py, which compiles and runs it. These look at the text.
+
+priv fn yul(hex: str) -> Decompiled { decompile_yul(stiletto.codec.from_hex(hex) ?? [], [], .None) }
+
+test "the functions of a contract read like source" {
+    let d = decompile(stiletto.codec.from_hex(FAULTY)?, ["setOwner(address)"], .None)
+    assert !d.partial
+    // setOwner(address), kill(), originOnly() and lucky(), and a mapping.
+    assert d.text.contains("function f_41c0e1b5() external {\n        selfdestruct(msg.sender);")
+    assert d.text.contains("require(msg.sender == address(slot0), \"no\");")
+    assert d.text.contains("require(tx.origin == address(slot0));")
+    assert d.text.contains("return blockhash(block.number - 1) % 2 == 0;")
+    assert d.text.contains("(bool ok1, result1) = msg.sender.call{value: slot2[msg.sender]}(\"\");")
+    // Known by its signature, and because it takes ether.
+    assert d.text.contains("function deposit() external payable {\n        slot2[msg.sender] += msg.value;")
+}
+
+test "one function can be asked for" {
+    let code = stiletto.codec.from_hex(FAULTY)?
+    let d = decompile(code, [], .Some(0x41c0e1b5))
+    assert d.text.contains("f_41c0e1b5") && !d.text.contains("f_8029e7c0") && !d.text.contains("fallback")
+    let y = decompile_yul(code, ["kill()"], .Some(0x41c0e1b5))
+    assert y.text.contains("case 0x41c0e1b5 { // kill()") && !y.text.contains("case 0x8029e7c0")
+}
+
+test "code called from two places is a function" {
+    // f(f(calldataload(0))) where f triples is short enough to be written out.
+    assert yul("60075f356012565b600e906012565b5f55005b6003029056").text.contains("sstore(0, mul(3, mul(3, calldataload(0))))")
+    // One that clears slots from its second operand on, and whose first block is a loop's: it starts at what it is given.
+    let d = yul("60095f3560016016565b601460203560096016565b005b8181106020575050565b5f8155600101601656")
+    assert d.text.contains("fun_16(1, calldataload(0))") && d.text.contains("fun_16(0x9, calldataload(0x20))")
+    assert d.text.contains("function fun_16(a0, a1) {\n            let v0 := a0\n            for { } lt(v0, a1) { } {\n                sstore(v0, 0)\n                v0 := add(1, v0)\n            }")
+}
+
+test "blocks that do not nest are chosen by a loop" {
+    // A loop that can be entered at its second half.
+    let d = yul("5f35600d575b60015f54015f555b6001546001018060015560051160055700")
+    assert !d.partial && d.text.contains("for { } 1 { } {\n                switch v0")
+}
+
+test "a jump to a place worked out while running keeps the code's blocks" {
+    let code = "5f3560040156fe5b600760005560aa60005260206000f3"
+    let d = yul(code)
+    assert d.partial && d.text.contains("case 7 {\n                        sstore(0, 7)")
+    // The code's own memory comes after that for the stack.
+    assert d.text.contains("return(0x8000, 0x20)")
+    assert decompile(stiletto.codec.from_hex(code)?, [], .None).partial
+}
+
+test "what the stack or the compiler cannot do halts" {
+    // POP of nothing, a jump to no JUMPDEST, a byte that is no opcode, and the end of the code.
+    for code in ["50", "600456", "0c"] { assert yul(code).text.contains("invalid()") }
+    assert yul("6001600055").text.contains("sstore(0, 1)\n            stop()")
+}
+
+test "a read of memory that may be too far stays" {
+    // MLOAD of what the caller says, whose result nobody uses, can still run out of gas.
+    assert yul("5f35515000").text.contains("pop(mload(calldataload(0)))")
+    assert !yul("5f515000").text.contains("mload")
+}
+
+test "code that grows its stack or is all jumps comes to an end" {
+    let many: Vec<u8> = Vec.filled(3000, 0x5b)
+    assert decompile_yul(many, [], .None).text.ends_with("}\n")
+    let _ = decompile(many, [], .None)
+    let grows = yul("5b6001600056")
+    assert grows.text.contains("object")
+    // Every block goes on to the next, or to the one after it.
+    let ladder: Vec<u8> = []
+    for i in 0..600 {
+        let to = std.num.min(i + 2, 599) * 8
+        ladder.push_bytes([0x5b, 0x36, 0x61, (to >> 8).to_u8(), (to & 255).to_u8(), 0x57, 0x5b, 0x5b])
+    }
+    assert decompile_yul(ladder, [], .None).text.ends_with("}\n")
+}
+
+priv fn n256(x: u64) -> uint.U256 { uint.U256.from_u64(x) }
+
+test "known operands are worked out as the EVM does" {
+    let minus = uint.U256.MAX
+    assert fold(0x0b, n256(0), n256(0xff)) == .Some(minus) && fold(0x0b, n256(0), n256(0x17f)) == .Some(n256(0x7f)) && fold(0x0b, n256(31), n256(5)) == .Some(n256(5))
+    assert fold(0x12, minus, n256(1)) == .Some(n256(1)) && fold(0x13, minus, n256(1)) == .Some(n256(0)) && fold(0x12, n256(2), n256(1)) == .Some(n256(0))
+    assert fold(0x1a, n256(31), n256(0x1234)) == .Some(n256(0x34)) && fold(0x1a, n256(32), n256(5)) == .Some(n256(0))
+    assert fold(0x1d, n256(300), minus) == .Some(minus) && fold(0x1d, n256(1), n256(6)) == .Some(n256(3))
+    assert fold(0x0a, n256(3), n256(5)) == .Some(n256(243)) && fold(0x06, n256(7), n256(0)) == .Some(n256(0))
+}

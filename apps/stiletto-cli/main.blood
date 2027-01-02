@@ -137,6 +137,11 @@ priv fn run(c: Command) -> u8
             }
             std.sys.Stdio.write_out(b.view_of())?
         }
+        .Decompile { target, yul, function, rpc } => {
+            let d = stiletto.mcp.decompile(setup(rpc, .None)?, target, yul, function, "latest")?
+            std.sys.Stdio.write_out(stiletto.codec.printable(d.text, true))?
+            if d.partial { warn(stiletto.mcp.PLAIN_WARNING) }
+        }
         .Trace { tx, rpc, alone, steps, json, fork } => {
             let s = setup(rpc, fork)?
             if steps is .Some(n) {

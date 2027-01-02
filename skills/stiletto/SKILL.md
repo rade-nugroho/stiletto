@@ -16,6 +16,7 @@ A TARGET is a contract address, `0x`-prefixed runtime code, or the path of a com
 | Where do I start reading, and what do I ask there? | `stiletto map TARGET` |
 | What can this contract do, and what looks wrong? | `stiletto scan TARGET` |
 | What does the code say at a finding? | `stiletto disasm TARGET` |
+| What does this function do, without its source? | `stiletto decompile TARGET --function 'f(uint256)'` |
 | What happened in this transaction? | `stiletto trace TX` |
 | The same, opcode by opcode | `stiletto trace TX --steps 5000` |
 | What would this call do now, from anyone? | `stiletto call TO 'f(uint256)(bool)' 5 --from ADDR --trace` |
@@ -33,6 +34,7 @@ Add `--json` to `map`, `scan`, `trace`, `call` and `fuzz` for compact JSON.
 2. `map` the target. It follows common proxies to the implementation and says which address that is; use it for the steps below. Functions that anyone may call and that move something come first. Work through `ask here`: each question has the functions and byte offsets that gave reason for it, and each answer should name the line that settles it. Then the questions about the whole, which nothing in the code was looked for. If the kind is wrong or missing, name it: `--as bridge`.
    It says only what it saw. `prepares transfer(...)` means the function builds such a call, not to whom. A kind, or a check of the caller, is a guess from bytecode: an unlisted risk is not an absent one.
    With sources at hand, run `source` too, one `--contract` at a time: it gives file, line and path, what each function reads and writes, and the storage layout. Silence does not mean that a function is protected.
+   Without sources, `decompile` one function at a time after `map`. The form for people is a guess: check whatever a finding rests on against `--yul` (over MCP `yul: true`) or the disassembly. `unchecked(a + b)` wraps and `a + b` reverts on overflow. A `partial` warning means that a jump could not be followed. For a proxy, give the implementation's address.
 3. `scan` it. Treat each finding as a lead. Confirm it with `call --trace` from an ordinary account before reporting it. Scan reads bytecode only: a check or a reentrancy lock it does not recognise looks like none. `partial` means it could not follow all of the code, so "no findings" says nothing then.
    `locked` (in text, `calls under a lock`) means that every CALL found in the function is made under a lock it took, so it has no `write-after-call`. It does not mean safe from reentrancy: look for functions that write or read the same state without testing that lock, for anything else that opens it, and for other contracts that read this one during the call.
    A caller without the ether a call sends is given it, and the output says so: such a call proves nothing about what that caller can afford.
@@ -66,7 +68,7 @@ It forks the node in `--rpc` or `ETH_RPC_URL`; `--empty` starts a blank chain in
 
 ## MCP
 
-`stiletto mcp` serves `map`, `scan`, `disassemble`, `encode`, `decode`, `hash`, `trace`, `call` and `fuzz` on stdio:
+`stiletto mcp` serves `map`, `scan`, `source`, `decompile`, `disassemble`, `encode`, `decode`, `hash`, `trace`, `call` and `fuzz` on stdio:
 
 ```json
 {"mcpServers": {"stiletto": {"command": "stiletto", "args": ["mcp"], "env": {"ETH_RPC_URL": "https://..."}}}}

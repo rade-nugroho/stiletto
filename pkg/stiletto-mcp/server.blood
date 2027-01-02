@@ -22,6 +22,8 @@ priv fn catalog() -> mcp.Catalog fails { mcp.Error } {
         r#"{"type":"object","properties":{"target":{"type":"string","description":"a Foundry out folder or artifact, a build-info file, or solc's JSON with the syntax tree"},"contract":{"type":"string","description":"only this contract; also gives what each of its functions reads, writes and calls, and its storage layout"},"all":{"type":"boolean","description":"dependencies, tests and scripts too"},"next":{"type":"string","description":"the same for the next version, to compare storage layouts"}},"required":["target"],"additionalProperties":false}"#, false)?)
     tools.push(tool("disassemble", "Disassemble a contract's runtime code, a page at a time.",
         r#"{"type":"object","properties":{"target":{"type":"string"},"from":{"type":"integer","minimum":0,"description":"first byte offset"},"count":{"type":"integer","minimum":1,"maximum":2000,"description":"default 200"}},"required":["target"],"additionalProperties":false}"#, true)?)
+    tools.push(tool("decompile", "Read a contract's code back into something like its source. By default a form like Solidity: storage slots, calls, events and revert reasons by name, for reading; it is a best guess, so check what matters. With yul=true, Yul that compiles with solc --strict-assembly to code that does the same.",
+        r#"{"type":"object","properties":{"target":{"type":"string"},"function":{"type":"string","description":"only this one: a selector such as 0xa9059cbb or a signature"},"yul":{"type":"boolean"},"block":{"type":"string","description":"default latest"}},"required":["target"],"additionalProperties":false}"#, true)?)
     tools.push(tool("encode", "Encode a call: signature such as transfer(address,uint256) and one string per argument. Lists are [1,2], tuples (1,0xab); 1e18 and 1.5ether work.",
         r#"{"type":"object","properties":{"signature":{"type":"string"},"args":{"type":"array","items":{"type":"string"}}},"required":["signature"],"additionalProperties":false}"#, false)?)
     tools.push(tool("decode", "Decode call data against a signature, return data with output=true, bare data against a tuple type such as (uint256,address), or, without a signature, a raw signed transaction.",
@@ -52,6 +54,10 @@ priv struct SourceArgs { target: str, contract: str = "", all: bool = false, nex
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct DisassembleArgs { target: str, from: u64 = 0, count: u64 = 200 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DecompileArgs { target: str, function: str = "", yul: bool = false, block: str = "latest" }
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -92,9 +98,15 @@ priv fn fitting(t: Traced, returns: Option<str>) -> str fails { ToolError } {
     let text = t.trace.text()
     let head = "${if t.applied.status.is_success() { "success" } else { "failed" }}, gas ${t.applied.gas_used}${if t.matches == .Some(false) { ", NOT as on the chain" } else { "" }}${if t.funded { "; $FUNDED_WARNING" } else { "" }}${if t.trace.partial { "; $PARTIAL_WARNING" } else { "" }}. The JSON is ${json.len()} bytes, so this is the short form, with long data cut"
     if text.len() <= MOST_TEXT { return "$head.\n$text" }
+    let end = last_line(text)
+    "$head; only the first $end of ${text.len()} bytes are shown. `stiletto trace --json` gives all.\n${text[0..end]}"
+}
+
+/// Where the last whole line within the limit ends.
+priv fn last_line(text: str) -> u64 {
     let end = MOST_TEXT
     while text.byte(end) != '\n' { end -= 1 }
-    "$head; only the first $end of ${text.len()} bytes are shown. `stiletto trace --json` gives all.\n${text[0..end]}"
+    end
 }
 
 priv fn dispatch(s: Setup, solver: Option<str>, c: mcp.Tool.Call) -> str needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process } fails { ToolError, std.json.Bad } {
@@ -114,6 +126,16 @@ priv fn dispatch(s: Setup, solver: Option<str>, c: mcp.Tool.Call) -> str needs {
         "disassemble" => {
             let a = c.decode<DisassembleArgs>()?
             disassembly(runtime_of(load(s, a.target, "latest")?)?, a.from, std.num.clamp(a.count, 1, 2000))
+        }
+        "decompile" => {
+            let a = c.decode<DecompileArgs>()?
+            let d = decompile(s, a.target, a.yul, if a.function.is_empty() { .None } else { .Some(a.function.clone()) }, a.block)?
+            let text = stiletto.codec.printable(d.text, true)
+            let head = if d.partial { "// Warning: $PLAIN_WARNING.\n" } else { "" }
+            if text.len() <= MOST_TEXT { "$head$text" } else {
+                let end = last_line(text)
+                "$head// Only the first $end of ${text.len()} bytes are shown: ask for one `function` at a time.\n${text[0..end]}"
+            }
         }
         "encode" => {
             let a = c.decode<EncodeArgs>()?

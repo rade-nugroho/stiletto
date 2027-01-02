@@ -1,0 +1,93 @@
+namespace stiletto.bytecode
+
+// Reads deployed code back into something like its source: as Yul that does the same, which can be compiled and compared,
+// or in a form like Solidity for people, which says it more plainly and may leave things out.
+
+pub struct Decompiled {
+    pub text: str
+    /// Not all could be read as structured code.
+    pub partial: bool
+}
+
+/// Yul that does what the code does, and that `solc --strict-assembly` compiles. `names` are signatures to label functions
+/// with. With `only`, a selector, the other functions are left out.
+pub fn decompile_yul(code: [u8], names: Vec<str>, only: Option<u32>) -> Decompiled {
+    let titles = names_known(names)
+    let l = survey(code, false)
+    if structured(code, l) is .Some(funs) {
+        let all = funs
+        if only is .Some(s) { leave_only(mut all, s) }
+        mark_recursive(mut all)
+        let kept = keep_in_memory(mut all, 1)
+        return Decompiled { text: print_yul(code, all, kept, titles, if kept > 0 { "// mload(0x20) and the like, below ${number(uint.U256.from_u64(kept))}, are variables that Yul has no room for on the stack. The code's own memory starts there.\n" } else { "" }), partial: false }
+    }
+    let all = plain_form(code, l)
+    let kept = keep_in_memory(mut all, STACK_WORDS.to_u32())
+    Decompiled { text: print_yul(code, all, kept, titles, "// Some jumps go to places that are worked out while running, so this keeps the code's own blocks, and its stack in memory.\n"), partial: true }
+}
+
+/// A form like Solidity, for people to read.
+pub fn decompile(code: [u8], names: Vec<str>, only: Option<u32>) -> Decompiled {
+    let known = names_known(names)
+    let l = survey(code, true)
+    let funs: Vec<Fun> = []
+    if !l.lost { if lift(code, mut l) is .Some(f) { funs = f } }
+    if funs.is_empty() { return Decompiled { text: "// This code is too tangled to read back. Its Yul form is right, if long.\n", partial: true } }
+    tidy(mut funs, 40)
+    write_helpers_out(mut funs)
+    let writes = effects_of(funs)
+    for f in mut funs {
+        f.body = fold_checks(move std.mem.replace(mut f.body, []))
+        tidy_body(mut f, writes, 40)
+    }
+    Decompiled { text: print_people(code, move funs, known, only, l.skipped), partial: l.skipped }
+}
+
+/// Signatures by selector: those given, and the ones that Stiletto knows.
+priv fn names_known(names: Vec<str>) -> Map<u32, str> {
+    let known: Map<u32, str> = Map.new()
+    learn_names(mut known, MOVES)
+    learn_names(mut known, EVERYONES)
+    for q in QUESTIONS { if q.sign is .Sends(list) | .Offers(list) { learn_names(mut known, list) } }
+    for k in KINDS { learn_names(mut known, k.1) }
+    for n in names { known.insert(number_of(n), n.clone()) }
+    known
+}
+
+/// `None` when the code can only be given block by block.
+priv fn structured(code: [u8], l: Lift) -> Option<Vec<Fun>> {
+    if l.lost { return .None }
+    let s = l.clone()
+    let funs = lift(code, mut s) ?? return .None
+    tidy(mut funs, 16)
+    if (funs.any { f => has_back(f.body) }) { .None } else { .Some(funs) }
+}
+
+/// Leaves out the other functions of the dispatcher, and what only they call.
+priv fn leave_only(mut funs: Vec<Fun>, selector: u32) {
+    funs[0].body = only_case(move std.mem.replace(mut funs[0].body, []), uint.U256.from_u32(selector))
+    let used: Vec<u32> = [0]
+    let i: u64 = 0
+    while i < used.len() {
+        for f in funs { if f.pc == used[i] { calls_in(f.body, mut used) } }
+        i += 1
+    }
+    funs.retain { f => used.contains(f.pc) }
+}
+
+priv fn only_case(move list: Vec<St>, value: uint.U256) -> Vec<St> {
+    let out: Vec<St> = []
+    for s in move list {
+        match move s {
+            .Switch { on, cases, other } => {
+                let here = cases.any { c => c.value == value }
+                let to: Vec<Case> = []
+                for c in move cases { if !here || c.value == value { to.push(c) } }
+                out.push(.Switch { on, cases: to, other })
+            }
+            .If { cond, then, other } => out.push(.If { cond, then: only_case(move then, value), other: only_case(move other, value) })
+            x => out.push(x)
+        }
+    }
+    out
+}

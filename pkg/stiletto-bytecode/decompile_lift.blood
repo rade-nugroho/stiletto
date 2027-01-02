@@ -1,0 +1,845 @@
+namespace stiletto.bytecode
+
+// From jumps and a stack to functions of blocks that pass values in variables. First each block is run alone, on a stack
+// it knows nothing of, which tells what it does to the stack and where it goes. Put together these say of every place in
+// the code whether it comes back to an address its caller left on the stack: that is what a function is here. Then every
+// function is followed from its start with a stack of named values. Nothing is guessed: a jump whose target is not known
+// makes the whole attempt fail, and the code is then printed in a plainer way.
+
+/// A value on the stack.
+@derive(Copy, Eq)
+priv enum Val {
+    Num(uint.U256)
+    Var(u32)
+    /// What an opcode without operands gives, if it is the same all through a call.
+    Env(u8)
+    /// An immutable that `readable` left open, by its place in the code.
+    Blank(u32)
+    /// Where the function returns to.
+    Back
+    /// What was so many items below the top when the block began.
+    In(u32)
+    /// Nothing known. This and `In` are only for blocks run alone.
+    Any
+}
+
+priv enum Ex {
+    Num(uint.U256)
+    Var(u32)
+    Op { op: u8, args: Vec<Ex> }
+    Blank(u32)
+    /// The return address used as a value. Yul has none, so nothing that contains this can be printed.
+    Back
+    /// A variable kept in memory, by its number.
+    Cell(u32)
+    /// What is so many items below the top of a stack kept in memory; see `decompile_plain.blood`.
+    Item(u32)
+    /// Something only the form for people has, such as `slot2[k]`; see `decompile_solidity.blood`.
+    Word { name: str, args: Vec<Ex> }
+}
+
+priv struct Case { value: uint.U256, body: Vec<St> }
+
+priv enum St {
+    /// `let` the first time.
+    Set { var: u32, value: Ex, first: bool }
+    /// Variables to declare before the blocks that assign them.
+    Declare(Vec<u32>)
+    Do { op: u8, args: Vec<Ex> }
+    Call { fun: u32, args: Vec<Ex>, outs: Vec<u32>, first: bool }
+    /// A variable kept in memory is assigned.
+    Keep { cell: u32, value: Ex }
+    /// An item of a stack kept in memory is.
+    Put { at: Ex, value: Ex }
+    If { cond: Ex, then: Vec<St>, other: Vec<St> }
+    Loop { cond: Ex, body: Vec<St> }
+    Switch { on: Ex, cases: Vec<Case>, other: Vec<St> }
+    Break
+    Continue
+    Leave
+    /// Something only the form for people has.
+    Say(Ex)
+}
+
+/// A stack. An `open` one goes on below what is known of it.
+priv struct Frame { items: Vec<Val>, taken: u32, open: bool, short: bool }
+
+priv fn Frame.need(mut f: Frame, n: u64) {
+    while f.items.len() < n {
+        let _ = f.items.insert(0, if f.open { .In(f.taken) } else { .Num(uint.U256.ZERO) }) ?? ()
+        if f.open { f.taken += 1 } else { f.short = true }
+    }
+}
+
+priv fn Frame.pop(mut f: Frame) -> Val {
+    f.need(1)
+    f.items.try_pop() ?? .Any
+}
+
+/// The item `i` places below the top.
+priv fn Frame.at(mut f: Frame, i: u64) -> Val {
+    f.need(i + 1)
+    f.items[f.items.len() - 1 - i]
+}
+
+/// Gives every definition the same variable each time its block is run again.
+priv struct Names { ids: Map<u64, u32>, count: u32 }
+
+priv fn name_of(mut n: Names, kind: u64, at: u64, item: u64) -> u32 {
+    let key = kind << 60 | at << 24 | item
+    if n.ids.get_view(key) is .Some(id) { return id }
+    let id = n.count
+    n.ids.insert(key, id)
+    n.count += 1
+    id
+}
+
+/// The variable for a definition, if there is one yet.
+priv fn known_name(n: Names, kind: u64, at: u64, item: u64) -> u32 { n.ids.get_cloned(kind << 60 | at << 24 | item) ?? NO_NODE }
+
+priv const NAME_VALUE: u64 = 1
+priv const NAME_JOIN: u64 = 2
+priv const NAME_RESULT: u64 = 3
+priv const NAME_PARAM: u64 = 4
+priv const NAME_TEMP: u64 = 5
+
+/// Where the statements of a block go, unless it is run alone and not `on`.
+priv struct Sink {
+    steps: Vec<St>
+    names: Names
+    on: bool
+    /// For people to read, so that immutables left open may have a name.
+    people: bool
+    /// Results of ISZERO in this block, and what they were made of.
+    inverse: Vec<(Val, Val)>
+    /// Results in this block that are 0 or 1.
+    flags: Vec<Val>
+}
+
+priv fn new_sink(on: bool, people: bool) -> Sink { Sink { people, steps: [], names: Names { ids: Map.new(), count: 0 }, on, inverse: [], flags: [] } }
+
+priv enum Exit {
+    Halt
+    Jump(Val)
+    /// Goes `to` when `cond` is not zero, and on to the next instruction otherwise.
+    Fork { to: Val, cond: Val, next: u32 }
+    Fall(u32)
+}
+
+/// The same value wherever in a call it is asked for.
+priv fn is_fixed(op: u8) -> bool {
+    match op {
+        0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x38 | 0x3a | 0x41 | 0x42 | 0x43 | 0x44 | 0x45 | 0x46 | 0x48 | 0x4a | 0x4b => true
+        _ => false
+    }
+}
+
+priv fn expression(v: Val) -> Ex {
+    match v {
+        .Num(c) => .Num(c)
+        .Var(id) => .Var(id)
+        .Env(op) => .Op { op, args: [] }
+        .Blank(at) => .Blank(at)
+        .In(i) => .Item(i)
+        _ => .Back
+    }
+}
+
+priv fn truth(b: bool) -> uint.U256 { if b { uint.U256.ONE } else { uint.U256.ZERO } }
+
+priv fn negative(x: uint.U256) -> bool { x.bit(255) }
+
+/// The result for known operands, the first being the top of the stack.
+priv fn fold(op: u8, a: uint.U256, b: uint.U256) -> Option<uint.U256> {
+    match op {
+        0x06 => .Some(a.rem(b) ?? uint.U256.ZERO)
+        0x0a => .Some(power(a, b))
+        0x0b => {
+            let n = a.to_u64_saturating()
+            if n > 30 { return .Some(b) }
+            let low = uint.U256.ONE.shl(8 * n + 8).wrapping_sub(uint.U256.ONE)
+            .Some(if b.bit(8 * n + 7) { b.bit_or(low.bit_not()) } else { b.bit_and(low) })
+        }
+        0x12 => .Some(truth(if negative(a) == negative(b) { a.lt(b) } else { negative(a) }))
+        0x13 => .Some(truth(if negative(a) == negative(b) { a.gt(b) } else { negative(b) }))
+        0x1a => .Some(if a.to_u64_saturating() > 31 { uint.U256.ZERO } else { b.shr(8 * (31 - a.low_u64())).bit_and(uint.U256.from_u64(255)) })
+        0x1d => {
+            let n = std.num.min(a.to_u64_saturating(), 255)
+            .Some(if negative(b) { b.bit_not().shr(n).bit_not() } else { b.shr(n) })
+        }
+        _ => constant(binary(op, .Const(a), .Const(b)))
+    }
+}
+
+priv fn power(base: uint.U256, exp: uint.U256) -> uint.U256 {
+    let out = uint.U256.ONE
+    let b = base
+    for i in 0..exp.bit_len() {
+        if exp.bit(i) { out = out.wrapping_mul(b) }
+        b = b.wrapping_mul(b)
+    }
+    out
+}
+
+/// What is left of an operation that does nothing with one operand known.
+priv fn plain_result(op: u8, a: Val, b: Val) -> Option<Val> {
+    let zero = Val.Num(uint.U256.ZERO)
+    let one = Val.Num(uint.U256.ONE)
+    let all = Val.Num(uint.U256.MAX)
+    match op {
+        0x01 | 0x17 | 0x18 => if a == zero { .Some(b) } else if b == zero { .Some(a) } else { .None }
+        0x02 => if a == one { .Some(b) } else if b == one { .Some(a) } else { .None }
+        0x03 => if b == zero { .Some(a) } else { .None }
+        0x04 => if b == one { .Some(a) } else { .None }
+        0x16 => if a == all { .Some(b) } else if b == all { .Some(a) } else if a == zero || b == zero { .Some(zero) } else { .None }
+        0x1b | 0x1c | 0x1d => if a == zero { .Some(b) } else { .None }
+        _ => .None
+    }
+}
+
+/// Where `readable` put GASLIMIT and pairs of DUP1 and POP for an immutable's 32 bytes.
+priv fn is_blank(code: [u8], at: u64) -> bool {
+    if at + 33 > code.len() || code[at] != 0x45 { return false }
+    for i in 0..16 { if code[at + 1 + 2 * i] != 0x80 || code[at + 2 + 2 * i] != 0x50 { return false } }
+    true
+}
+
+/// Runs the block at `start` on `f`, up to where control goes elsewhere or may come from elsewhere.
+priv fn run_block(code: [u8], start: u32, mut f: Frame, mut w: Sink) -> Exit {
+    let pc = start.to_u64()
+    if start == NOWHERE { return halt(mut w, 0xfe, []) }
+    while pc < code.len() {
+        let op = code[pc]
+        if op == 0x5b && pc != start.to_u64() { return .Fall(pc.to_u32()) }
+        let n = push_size(op)
+        if n > 0 {
+            let end = std.num.min(pc + 1 + n, code.len())
+            let arg: [u8] = code[pc + 1..end]
+            f.items.push(.Num((uint.U256.from_be_slice(arg) ?? uint.U256.ZERO).shl(8 * (n - arg.len()))))
+            pc += 1 + n
+            continue
+        }
+        if op >= 0x80 && op < 0x90 {
+            let v = f.at(op.to_u64() - 0x80)
+            f.items.push(v)
+        } else if op >= 0x90 && op < 0xa0 {
+            f.need(op.to_u64() - 0x8e)
+            f.items.swap(f.items.len() - 1, f.items.len() - 1 - (op.to_u64() - 0x8f))
+        } else if op >= 0xe6 && op <= 0xe8 {
+            if !deep_move(mut f, op, if pc + 1 < code.len() { code[pc + 1] } else { 0 }) { f.short = true }
+            pc += 1
+        } else if op == 0x5b {} else if op == 0x50 { let _ = f.pop() } else if op == 0x56 {
+            let to = f.pop()
+            return if f.short { halt(mut w, 0xfe, []) } else { .Jump(to) }
+        } else if op == 0x57 {
+            let to = f.pop()
+            let cond = f.pop()
+            return if f.short { halt(mut w, 0xfe, []) } else { .Fork { to, cond, next: (pc + 1).to_u32() } }
+        } else if op == 0x5f { f.items.push(.Num(uint.U256.ZERO)) } else if op == 0x58 { f.items.push(.Num(uint.U256.from_u64(pc))) } else if w.people && is_blank(code, pc) {
+            f.items.push(.Blank(pc.to_u32()))
+            pc += 33
+            continue
+        } else if is_fixed(op) { f.items.push(.Env(op)) } else if ends(op) {
+            let count: u64 = match op { 0xf3 | 0xfd => 2, 0xff => 1, _ => 0 }
+            let args: Vec<Val> = []
+            for _ in 0..count { args.push(f.pop()) }
+            return if f.short { halt(mut w, 0xfe, []) } else { halt(mut w, if op == 0 || count > 0 { op } else { 0xfe }, args) }
+        } else { operate(mut f, mut w, op, pc) }
+        // The EVM halts where the stack has too little or too much on it.
+        if f.short || f.items.len() > MAX_STACK { return halt(mut w, 0xfe, []) }
+        pc += 1
+    }
+    halt(mut w, 0, [])
+}
+
+priv fn halt(mut w: Sink, op: u8, args: Vec<Val>) -> Exit {
+    if w.on { w.steps.push(.Do { op, args: [expression(a) for a in args] }) }
+    .Halt
+}
+
+priv fn deep_move(mut f: Frame, op: u8, operand: u8) -> bool {
+    let (a, b) = if op == 0xe8 {
+        let .Some(pair) = deep_pair(operand) else { return false }
+        pair
+    } else {
+        let .Some(d) = deep_index(operand) else { return false }
+        if op == 0xe6 {
+            let v = f.at(d - 1)
+            f.items.push(v)
+            return true
+        }
+        (0u64, d)
+    }
+    f.need(b + 1)
+    let top = f.items.len() - 1
+    f.items.swap(top - a, top - b)
+    true
+}
+
+/// An opcode that takes operands and may give a result.
+priv fn operate(mut f: Frame, mut w: Sink, op: u8, pc: u64) {
+    let (pops, pushes) = effect(op)
+    let args: Vec<Val> = []
+    for _ in 0..pops { args.push(f.pop()) }
+    if pushes == 0 {
+        if w.on { w.steps.push(.Do { op, args: [expression(a) for a in args] }) }
+        return
+    }
+    if pops == 1 && args[0] is .Num(c) {
+        if op == 0x15 || op == 0x19 {
+            f.items.push(.Num(if op == 0x15 { truth(c.is_zero()) } else { c.bit_not() }))
+            return
+        }
+    }
+    if pops == 2 {
+        if args[0] is .Num(a) && args[1] is .Num(b) && fold(op, a, b) is .Some(c) {
+            f.items.push(.Num(c))
+            return
+        }
+        if plain_result(op, args[0], args[1]) is .Some(v) {
+            f.items.push(v)
+            return
+        }
+    }
+    let var = name_of(mut w.names, NAME_VALUE, pc, 0)
+    if w.on { w.steps.push(.Set { var, value: .Op { op, args: [expression(a) for a in args] }, first: false }) }
+    if op == 0x15 { w.inverse.push((.Var(var), args[0])) }
+    if is_test(op) || (op >= 0xf1 && op <= 0xfa && op != 0xf3 && op != 0xf5) { w.flags.push(.Var(var)) }
+    f.items.push(.Var(var))
+}
+
+/// The stack on one side of a branch, where the condition is known to be zero or not. After `try` compilers leave the
+/// success flag there, which says how much else there is.
+priv fn on_side(f: Frame, w: Sink, cond: Val, holds: bool) -> Frame {
+    let out = f.clone()
+    let x = cond
+    let not_zero = holds
+    for _ in 0..8 {
+        if !not_zero || w.flags.contains(x) { for i in 0..out.items.len() { if out.items[i] == x { out.items[i] = .Num(truth(not_zero)) } } }
+        let next: Option<Val> = .None
+        for p in w.inverse { if p.0 == x { next = .Some(p.1) } }
+        if next is .Some(y) { x = y } else { break }
+        not_zero = !not_zero
+    }
+    out
+}
+
+/// What another block can know of values made in this one: nothing.
+priv fn forget_made(mut f: Frame) { for i in 0..f.items.len() { if f.items[i] is .Var(_) { f.items[i] = .Any } } }
+
+/// What becomes of the stack from a place on, until it goes back to an address that was there.
+priv enum Course {
+    /// Every way halts, as far as known.
+    Never
+    /// Goes back to what was `at` items below the top. `outs` replace the top `depth` items, which are all it touches.
+    Back { at: u32, depth: u32, outs: Vec<Val> }
+    /// Goes to places that cannot be told, or not to the same one each time.
+    Lost
+}
+
+/// One block run alone, and the stack on both sides when it ends in a branch.
+priv struct Piece { start: u32, frame: Frame, exit: Exit, yes: Frame, no: Frame }
+
+priv struct Lift {
+    targets: Vec<bool>
+    /// By place in the code: one more than the number of the block there.
+    index: Vec<u32>
+    courses: Vec<Course>
+    /// Blocks that are functions: called from places that want to be returned to differently.
+    funs: Vec<bool>
+    /// One more than an address each block was called with.
+    seen_back: Vec<u32>
+    people: bool
+    /// For people, a jump whose target is not known ends its function instead of the whole attempt.
+    skipped: bool
+    grew: bool
+    lost: bool
+    /// Instructions and values that may still be handled.
+    left: u64
+}
+
+priv const MAX_LIFT: u64 = 60_000_000
+priv const MAX_NODES: u64 = 20_000
+
+priv fn spend(mut l: Lift, n: u64) {
+    if l.left <= n {
+        l.left = 0
+        l.lost = true
+    } else { l.left -= n }
+}
+
+priv fn target_of(l: Lift, x: uint.U256) -> Option<u32> { if is_target(x, l.targets) { .Some(x.low_u64().to_u32()) } else { .None } }
+
+/// Runs every block alone and joins what they do. `lost` when that does not settle.
+priv fn survey(code: [u8], people: bool) -> Lift {
+    let l = Lift { targets: jump_targets(code), index: Vec.filled(code.len() + 1, 0), courses: [], funs: [], seen_back: [], people, skipped: false, grew: false, lost: false, left: MAX_LIFT }
+    let pieces: Vec<Piece> = []
+    let sink = new_sink(false, people)
+    let pc: u64 = 0
+    let begins = true
+    while pc < code.len() {
+        if begins || code[pc] == 0x5b {
+            let frame = Frame { items: [], taken: 0, open: true, short: false }
+            let exit = run_block(code, pc.to_u32(), mut frame, mut sink)
+            let (yes, no) = if exit is .Fork { cond, .. } { (on_side(frame, sink, cond, true), on_side(frame, sink, cond, false)) } else { (frame.clone(), frame.clone()) }
+            forget_made(mut frame)
+            forget_made(mut yes)
+            forget_made(mut no)
+            sink.inverse.clear()
+            sink.flags.clear()
+            pieces.push(Piece { start: pc.to_u32(), frame, exit, yes, no })
+            l.index[pc] = pieces.len().to_u32()
+        }
+        begins = code[pc] == 0x57
+        pc += 1 + push_size(code[pc])
+    }
+    for _ in pieces {
+        l.courses.push(.Never)
+        l.funs.push(false)
+        l.seen_back.push(0)
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for k in 0..pieces.len() {
+            let i = pieces.len() - 1 - k
+            if l.courses[i] is .Lost { continue }
+            let now = course_of(mut l, pieces, i)
+            if !same_course(now, l.courses[i]) {
+                l.courses[i] = now
+                changed = true
+            }
+        }
+        if l.lost { break }
+    }
+    l
+}
+
+priv fn same_course(a: Course, b: Course) -> bool {
+    match (a, b) {
+        (.Never, .Never) => true
+        (.Lost, .Lost) => true
+        (.Back { at, depth, outs }, .Back { at: at2, depth: depth2, outs: outs2 }) => at == at2 && depth == depth2 && outs == outs2
+        _ => false
+    }
+}
+
+priv fn course_of(mut l: Lift, all: Vec<Piece>, i: u64) -> Course {
+    spend(mut l, 8 + all[i].frame.items.len())
+    match all[i].exit {
+        .Halt => .Never
+        .Jump(to) => course_to(mut l, all, all[i].frame.clone(), to)
+        .Fall(next) => course_on(mut l, all, all[i].frame.clone(), next)
+        .Fork { to, cond: _, next } => {
+            let a = course_to(mut l, all, all[i].yes.clone(), to)
+            join_courses(a, course_on(mut l, all, all[i].no.clone(), next))
+        }
+    }
+}
+
+priv fn course_to(mut l: Lift, all: Vec<Piece>, move f: Frame, to: Val) -> Course {
+    match to {
+        .In(at) => .Back { at: at, depth: f.taken, outs: f.items.clone() }
+        .Num(c) => if target_of(l, c) is .Some(pc) { course_on(mut l, all, move f, pc) } else { .Never }
+        _ => .Lost
+    }
+}
+
+/// Goes on from the block at `pc`, and from wherever that returns to.
+priv fn course_on(mut l: Lift, all: Vec<Piece>, move f: Frame, pc: u32) -> Course {
+    let next = pc
+    for _ in 0..64 {
+        if next.to_u64() >= l.index.len() || l.index[next.to_u64()] == 0 { return .Never }
+        let k = (l.index[next.to_u64()] - 1).to_u64()
+        spend(mut l, 4 + f.items.len())
+        if f.items.len() > MAX_STACK || f.taken.to_u64() > MAX_STACK { return .Lost }
+        // A branch on something known already goes one way.
+        if all[k].exit is .Fork { to, cond: .In(i), next: after } && f.at(i.to_u64()) is .Num(c) {
+            let side = if c.is_zero() { all[k].no.clone() } else { all[k].yes.clone() }
+            let target = if to is .In(j) { f.at(j.to_u64()) } else { to }
+            returned(mut f, side.taken, side.items)
+            if c.is_zero() { next = after; continue }
+            match target {
+                .In(j) => return .Back { at: j, depth: f.taken, outs: f.items.clone() }
+                .Num(t) => if target_of(l, t) is .Some(x) { next = x } else { return .Never }
+                _ => return .Lost
+            }
+            continue
+        }
+        let .Back { at, depth, outs } = l.courses[k] else { return l.courses[k].clone() }
+        let to = f.at(at.to_u64())
+        let back = outs.clone()
+        returned(mut f, depth, back)
+        match to {
+            .In(i) => return .Back { at: i, depth: f.taken, outs: f.items.clone() }
+            .Num(c) => if target_of(l, c) is .Some(x) { next = x } else { return .Never }
+            _ => return .Lost
+        }
+    }
+    .Lost
+}
+
+/// The stack after a function that did `outs` to its top `depth` items.
+priv fn returned(mut f: Frame, depth: u32, outs: Vec<Val>) {
+    f.need(depth.to_u64())
+    let n = f.items.len()
+    let put: Vec<Val> = [if x is .In(i) { f.items[n - 1 - i.to_u64()] } else { x } for x in outs]
+    f.items.truncate(n - depth.to_u64())
+    for x in put { f.items.push(x) }
+}
+
+priv fn join_courses(a: Course, b: Course) -> Course {
+    if a is .Never { return b.clone() }
+    if b is .Never { return a.clone() }
+    let .Back { at, depth, outs } = a else { return .Lost }
+    let .Back { at: at2, depth: depth2, outs: outs2 } = b else { return .Lost }
+    let d = std.num.max(depth, depth2)
+    let x = deepened(depth, d, outs)
+    let y = deepened(depth2, d, outs2)
+    if at != at2 || x.len() != y.len() { return .Lost }
+    for i in 0..x.len() { if x[i] != y[i] { x[i] = .Any } }
+    .Back { at, depth: d, outs: x }
+}
+
+priv fn deepened(depth: u32, to: u32, outs: Vec<Val>) -> Vec<Val> {
+    let out: Vec<Val> = []
+    for i in 0..to - depth { out.push(.In(to - 1 - i)) }
+    for x in outs { out.push(x) }
+    out
+}
+
+/// A way out of a block, and the stack it takes along.
+priv struct Way { to: u32, with: Vec<Val> }
+
+priv enum End {
+    Halt
+    Leave(Vec<Val>)
+    Goto(Way)
+    Fork { cond: Val, yes: Way, no: Way }
+}
+
+/// A block within a function.
+priv struct Node {
+    /// For a `hop`, which stands for a call on one side of a branch, what is called.
+    pc: u32
+    hop: bool
+    /// The stack each way in brings, by where it comes from.
+    ins: Vec<(u32, Vec<Val>)>
+    entry: Vec<Val>
+    /// The places in `entry` that hold different values depending on the way in, and the variable for each.
+    joins: Vec<(u64, u32)>
+    steps: Vec<St>
+    end: End
+    queued: bool
+}
+
+priv struct Fun {
+    pc: u32
+    at: u32
+    outs: Vec<Val>
+    /// The function's variable for each item, the top of the stack first; for the return address, one never read.
+    params: Vec<u32>
+    /// What is returned, in the order of `outs`.
+    rets: Vec<u32>
+    nodes: Vec<Node>
+    /// The stack it is called with.
+    start: Vec<Val>
+    names: Names
+    body: Vec<St>
+    /// Calls itself, maybe through others.
+    recursive: bool
+    /// Variables kept in memory separately for each time it is called.
+    frame: u32
+}
+
+priv const NO_NODE: u32 = 0xffff_ffff
+/// Where a jump to a place that is no JUMPDEST goes.
+priv const NOWHERE: u32 = 0xffff_ffff
+
+/// Everything `survey` found, as functions; the first is where the code starts. `None` when a jump's target is not known
+/// or the code is too much work.
+priv fn lift(code: [u8], mut l: Lift) -> Option<Vec<Fun>> {
+    // Each round may find that what was taken for one way through the code is a function called from several places.
+    for _ in 0..1000 {
+        l.grew = false
+        let out: Vec<Fun> = [lift_function(code, mut l, 0, true)]
+        let asked: Map<u32, bool> = Map.new()
+        let i: u64 = 0
+        let nodes: u64 = 0
+        while i < out.len() && !l.lost && !l.grew {
+            nodes += out[i].nodes.len()
+            if nodes > MAX_NODES { return .None }
+            for c in called(out[i]) {
+                if asked.contains(c) { continue }
+                asked.insert(c, true)
+                out.push(lift_function(code, mut l, c, false))
+            }
+            i += 1
+        }
+        // What was lost may have been so only for want of that function.
+        if l.grew && l.left > 0 { l.lost = false } else { return if l.lost { .None } else { .Some(out) } }
+    }
+    .None
+}
+
+priv fn called(f: Fun) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for n in f.nodes { for s in n.steps { if s is .Call { fun, .. } && !out.contains(fun) { out.push(fun) } } }
+    out
+}
+
+priv struct Weaver { main: bool, f: Fun, at: Map<u64, u32>, queue: Vec<u32> }
+
+priv fn lift_function(code: [u8], mut l: Lift, pc: u32, main: bool) -> Fun {
+    let w = Weaver { main, f: Fun { pc, at: 0, outs: [], params: [], rets: [], nodes: [], start: [], names: Names { ids: Map.new(), count: 0 }, body: [], recursive: false, frame: 0 }, at: Map.new(), queue: [] }
+    let stack: Vec<Val> = []
+    if !main {
+        let .Back { at, depth, outs } = l.courses[(l.index[pc.to_u64()] - 1).to_u64()] else { l.lost = true; return w.f }
+        w.f.at = at
+        w.f.outs = outs.clone()
+        for i in 0..depth {
+            let v = name_of(mut w.f.names, NAME_PARAM, i.to_u64(), 0)
+            w.f.params.push(v)
+            let _ = stack.insert(0, if i == at { .Back } else { .Var(v) }) ?? ()
+        }
+        for i in 0..outs.len() { if outs[i] is .Any { w.f.rets.push(name_of(mut w.f.names, NAME_RESULT, 0xf_ffff_ffff, i)) } }
+    }
+    arrive(mut l, mut w, NO_NODE, pc, false, 0, stack)
+    w.f.start = stack
+    while w.queue.try_pop() is .Some(n) {
+        if l.lost || l.grew { break }
+        w.f.nodes[n.to_u64()].queued = false
+        follow_node(code, mut l, mut w, n)
+    }
+    drop_joins(mut l, mut w.f)
+    w.f
+}
+
+/// Runs a node on what is now known of its stack.
+priv fn follow_node(code: [u8], mut l: Lift, mut w: Weaver, n: u32) {
+    let pc = w.f.nodes[n.to_u64()].pc
+    let hop = w.f.nodes[n.to_u64()].hop
+    let frame = Frame { items: w.f.nodes[n.to_u64()].entry.clone(), taken: 0, open: false, short: false }
+    let sink = new_sink(true, l.people)
+    sink.names = std.mem.replace(mut w.f.names, Names { ids: Map.new(), count: 0 })
+    let exit: Exit = if hop { .Fall(pc) } else { run_block(code, pc, mut frame, mut sink) }
+    spend(mut l, 8 + sink.steps.len() + frame.items.len())
+    // Only where the code starts is it known that there is nothing below.
+    if frame.short && !w.main { l.lost = true }
+    w.f.names = std.mem.replace(mut sink.names, Names { ids: Map.new(), count: 0 })
+    let steps = std.mem.replace(mut sink.steps, [])
+    let end: End = match exit {
+        .Halt => .Halt
+        .Jump(to) => go(mut l, mut w, n, mut steps, move frame, to, false)
+        .Fall(next) => go(mut l, mut w, n, mut steps, move frame, .Num(uint.U256.from_u32(next)), true)
+        .Fork { to, cond, next } => {
+            let on = Val.Num(uint.U256.from_u32(next))
+            if cond is .Num(c) { go(mut l, mut w, n, mut steps, move frame, if c.is_zero() { on } else { to }, c.is_zero()) } else {
+                let valid: Option<u32> = if to is .Num(t) { target_of(l, t) } else { .None }
+                if !(to is .Num(_)) { if l.people { l.skipped = true } else { l.lost = true } }
+                // A bad target halts, as a place outside the code does.
+                let yes = aside(mut l, mut w, n, 1, if valid is .Some(t) { t } else { NOWHERE }, on_side(frame, sink, cond, true).items)
+                let no = aside(mut l, mut w, n, 2, next, on_side(frame, sink, cond, false).items)
+                .Fork { cond, yes, no }
+            }
+        }
+    }
+    w.f.nodes[n.to_u64()].steps = steps
+    w.f.nodes[n.to_u64()].end = end
+}
+
+/// The function that control goes to when it goes to `pc` with this stack, if it is one that returns to a known place.
+priv fn call_at(mut l: Lift, f: Frame, pc: u32) -> Option<uint.U256> {
+    if pc.to_u64() >= l.index.len() || l.index[pc.to_u64()] == 0 { return .None }
+    let i = (l.index[pc.to_u64()] - 1).to_u64()
+    let .Back { at, depth, .. } = l.courses[i] else { return .None }
+    if f.items.len() < depth.to_u64() { return .None }
+    let .Num(c) = f.items[f.items.len() - 1 - at.to_u64()] else { return .None }
+    let mark = (std.num.min(c.to_u64_saturating(), 0xffff_fffe) + 1).to_u32()
+    if l.seen_back[i] == 0 { l.seen_back[i] = mark }
+    if l.seen_back[i] != mark && !l.funs[i] {
+        l.funs[i] = true
+        l.grew = true
+    }
+    if l.funs[i] { .Some(c) } else { .None }
+}
+
+/// Makes a function of the block at `pc`, if it returns to a known place, so that what is below its operands stays apart.
+priv fn part(mut l: Lift, pc: u32, stack: Vec<Val>) {
+    if pc.to_u64() >= l.index.len() || l.index[pc.to_u64()] == 0 { return }
+    let i = (l.index[pc.to_u64()] - 1).to_u64()
+    let .Back { at, depth, .. } = l.courses[i] else { return }
+    if l.funs[i] || stack.len() < depth.to_u64() || !(stack[stack.len() - 1 - at.to_u64()] is .Num(_)) { return }
+    l.funs[i] = true
+    l.grew = true
+}
+
+/// One side of a branch: straight to a block, or to a node that makes the call first.
+priv fn aside(mut l: Lift, mut w: Weaver, from: u32, side: u32, pc: u32, with: Vec<Val>) -> Way {
+    let f = Frame { items: with.clone(), taken: 0, open: false, short: false }
+    let hop = call_at(mut l, f, pc) is .Some(_)
+    let to = arrive(mut l, mut w, from * 4 + side, pc, hop, if hop { from * 4 + side } else { 0 }, with)
+    Way { to, with: with.clone() }
+}
+
+/// Goes on at `to`, making the calls that stands for. A jump may be to nowhere, where control that is `placed` never goes.
+priv fn go(mut l: Lift, mut w: Weaver, from: u32, mut steps: Vec<St>, move f: Frame, to: Val, placed: bool) -> End {
+    let next = to
+    for turn in 0..4096 {
+        if next is .Back {
+            if f.items.len() != w.f.outs.len() { l.lost = true; return .Halt }
+            return .Leave([f.items[i] for i in 0..f.items.len() if w.f.outs[i] is .Any])
+        }
+        let .Num(c) = next else {
+            if l.people {
+                l.skipped = true
+                steps.push(.Do { op: 0xfe, args: [] })
+            } else { l.lost = true }
+            return .Halt
+        }
+        let .Some(pc) = (if placed && turn == 0 { Option.Some(c.low_u64().to_u32()) } else { target_of(l, c) }) else {
+            steps.push(.Do { op: 0xfe, args: [] })
+            return .Halt
+        }
+        let .Some(back) = call_at(mut l, f, pc) else {
+            let with = f.items.clone()
+            return .Goto(Way { to: arrive(mut l, mut w, from * 4, pc, false, 0, with), with })
+        }
+        let .Back { depth, outs, .. } = l.courses[(l.index[pc.to_u64()] - 1).to_u64()] else { l.lost = true; return .Halt }
+        let n = f.items.len()
+        let args: Vec<Ex> = [expression(f.items[n - 1 - i.to_u64()]) for i in 0..depth]
+        let results: Vec<u32> = []
+        let put: Vec<Val> = []
+        for i in 0..outs.len() {
+            if outs[i] is .Any {
+                let v = name_of(mut w.f.names, NAME_RESULT, from.to_u64(), turn << 12 | i)
+                results.push(v)
+                put.push(.Var(v))
+            } else { put.push(outs[i]) }
+        }
+        steps.push(.Call { fun: pc, args, outs: results, first: false })
+        returned(mut f, depth, put)
+        spend(mut l, 4 + f.items.len())
+        next = .Num(back)
+    }
+    l.lost = true
+    .Halt
+}
+
+/// Notes that a way leads to the block at `pc`, and has it run again if that changes what its stack holds.
+priv fn arrive(mut l: Lift, mut w: Weaver, from: u32, pc: u32, hop: bool, hop_key: u32, with: Vec<Val>) -> u32 {
+    let key = pc.to_u64() << 12 | with.len()
+    if hop { key = 1 << 63 | hop_key.to_u64() << 12 | with.len() }
+    let id = if w.at.get_view(key) is .Some(id) { id } else {
+        let id = w.f.nodes.len().to_u32()
+        w.f.nodes.push(Node { pc, hop, ins: [], entry: [], joins: [], steps: [], end: .Halt, queued: false })
+        w.at.insert(key, id)
+        id
+    }
+    if w.f.nodes.len() > MAX_NODES { l.lost = true }
+    let i = id.to_u64()
+    let fresh = w.f.nodes[i].ins.is_empty()
+    let known = false
+    for k in 0..w.f.nodes[i].ins.len() {
+        if w.f.nodes[i].ins[k].0 == from {
+            w.f.nodes[i].ins[k].1 = with.clone()
+            known = true
+        }
+    }
+    if !known { w.f.nodes[i].ins.push((from, with.clone())) }
+    let changed = fresh
+    let entry: Vec<Val> = []
+    for k in 0..with.len() {
+        let old: Option<Val> = if fresh { .None } else { .Some(w.f.nodes[i].entry[k]) }
+        // A join stays one, so that this ends.
+        let v = if old == .Some(.Var(known_name(w.f.names, NAME_JOIN, i, k))) { old ?? .Any } else {
+            let v = w.f.nodes[i].ins[0].1[k]
+            for x in w.f.nodes[i].ins {
+                if x.1[k] == v { continue }
+                // Two callers further out that want to be returned to differently.
+                if x.1[k] is .Num(a) && v is .Num(b) && is_target(a, l.targets) && is_target(b, l.targets) { part(mut l, pc, with) }
+                v = .Var(name_of(mut w.f.names, NAME_JOIN, i, k))
+                break
+            }
+            v
+        }
+        if old != .Some(v) { changed = true }
+        entry.push(v)
+    }
+    spend(mut l, with.len() * w.f.nodes[i].ins.len() + 1)
+    // The place where the function returns to is the same on every way.
+    w.f.nodes[i].entry = entry
+    if changed && !w.f.nodes[i].queued {
+        w.f.nodes[i].queued = true
+        w.queue.push(id)
+    }
+    id
+}
+
+/// Removes joins that turn out to hold one value whichever way one comes, and lists the others.
+priv fn drop_joins(mut l: Lift, mut f: Fun) {
+    let same: Vec<Option<Val>> = Vec.filled(f.names.count.to_u64(), .None)
+    let changed = true
+    while changed && !l.lost {
+        changed = false
+        for i in 0..f.nodes.len() {
+            for k in 0..f.nodes[i].entry.len() {
+                let .Var(v) = f.nodes[i].entry[k] else { continue }
+                if same[v.to_u64()] is .Some(_) || v != known_name(f.names, NAME_JOIN, i, k) { continue }
+                let one: Option<Val> = .None
+                let many = false
+                for x in f.nodes[i].ins {
+                    let y = settled(same, x.1[k])
+                    if y == .Var(v) { continue }
+                    if one is .None { one = .Some(y) } else if one != .Some(y) { many = true }
+                }
+                spend(mut l, f.nodes[i].ins.len())
+                if !many && one is .Some(_) {
+                    same[v.to_u64()] = one
+                    changed = true
+                }
+            }
+        }
+    }
+    for i in 0..f.nodes.len() {
+        f.nodes[i].ins.clear()
+        let joins: Vec<(u64, u32)> = []
+        for k in 0..f.nodes[i].entry.len() {
+            if f.nodes[i].entry[k] is .Var(v) && same[v.to_u64()] is .None && v == known_name(f.names, NAME_JOIN, i, k) { joins.push((k, v)) }
+        }
+        f.nodes[i].joins = joins
+        let steps: Vec<St> = []
+        for s in move std.mem.replace(mut f.nodes[i].steps, []) { steps.push(settle_step(move s, same)) }
+        f.nodes[i].steps = steps
+        let end: End = match f.nodes[i].end {
+            .Halt => .Halt
+            .Leave(vals) => .Leave([settled(same, v) for v in vals])
+            .Goto(w) => .Goto(settled_way(same, w))
+            .Fork { cond, yes, no } => .Fork { cond: settled(same, cond), yes: settled_way(same, yes), no: settled_way(same, no) }
+        }
+        f.nodes[i].end = end
+    }
+}
+
+priv fn settled_way(same: Vec<Option<Val>>, w: Way) -> Way { Way { to: w.to, with: [settled(same, v) for v in w.with] } }
+
+priv fn settled(same: Vec<Option<Val>>, v: Val) -> Val {
+    let x = v
+    while x is .Var(id) { if same[id.to_u64()] is .Some(y) { x = y } else { break } }
+    x
+}
+
+/// Steps straight from a block hold no blocks of their own, and their operands are plain values.
+priv fn settle_step(move s: St, same: Vec<Option<Val>>) -> St {
+    match move s {
+        .Set { var, value, first } => {
+            let to: Ex = if value is .Op { op, args } { .Op { op, args: [settled_ex(same, a) for a in args] } } else { value }
+            .Set { var, value: to, first }
+        }
+        .Do { op, args } => .Do { op, args: [settled_ex(same, a) for a in args] }
+        .Call { fun, args, outs, first } => .Call { fun, args: [settled_ex(same, a) for a in args], outs, first }
+        x => x
+    }
+}
+
+priv fn settled_ex(same: Vec<Option<Val>>, e: Ex) -> Ex { if e is .Var(id) { expression(settled(same, .Var(id))) } else { e.clone() } }

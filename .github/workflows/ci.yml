@@ -52,6 +52,7 @@ jobs:
       - run: python3 tests/e2e/mcp.py
       - run: python3 tests/e2e/hostile.py
       - run: python3 tests/e2e/source.py
+      - run: python3 tests/e2e/decompile.py
       - run: python3 tests/e2e/node.py
       - run: python3 tests/e2e/keys.py
       - run: python3 tests/e2e/forks.py
