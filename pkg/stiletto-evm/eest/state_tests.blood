@@ -11,7 +11,8 @@ priv const BY_HAND: str = r#"{
   "0x0000000000000000000000000000000000001000": {"nonce": "0x00", "balance": "0x00", "code": "0x60016000556000600155600060006000a100", "storage": {"0x01": "0x05"}},
   "0x0000000000000000000000000000000000002000": {"nonce": "0x00", "balance": "0x01", "code": "0x", "storage": {"0x03": "0x04"}}},
 "post": {"Paris": [{
-  "txbytes": "TXBYTES", "logs": "LOGS", "receipt": {"cumulativeGasUsed": "0xac27", "status": true},
+  "hash": "0xcc6f21cf6e657c32b45bf5b11ed74e93571c7c22ad5ebe91a5d3609cc2420d8f",
+  "txbytes": "TXBYTES", "logs": "LOGS", "receipt": {"cumulativeGasUsed": "0xac27", "status": true, "rlp": "RECEIPT"},
   "state": {
     "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266": {"nonce": "0x01", "balance": "0x928921", "code": "0x", "storage": {}},
     "0x00000000000000000000000000000000000000cc": {"nonce": "0x00", "balance": "0x1584e", "code": "0x", "storage": {}},
@@ -35,7 +36,10 @@ test "a right fixture passes, and one wrong in any part fails" {
     stiletto.crypto.sign_transaction(mut tx, uint.U256.parse_hex("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80")?)?
     let zeros = "00000000000000000000000000000000"
     let logs = stiletto.codec.keccak(stiletto.codec.from_hex("f83af838940000000000000000000000000000000000001000e1a0$zeros${zeros}80")?)
-    let good = BY_HAND.replace("TXBYTES", stiletto.codec.to_hex(stiletto.codec.rlp.encode_tx(tx))).replace("LOGS", logs.hex())
+    let receipt = stiletto.codec.to_hex(stiletto.codec.rlp.encode_receipt(2, true, 0xac27, [stiletto.codec.Log {
+        address: stiletto.codec.Address.from_low_u64(0x1000), topics: [stiletto.codec.B256.ZERO], data: []
+    }]))
+    let good = BY_HAND.replace("RECEIPT", receipt).replace("TXBYTES", stiletto.codec.to_hex(stiletto.codec.rlp.encode_tx(tx))).replace("LOGS", logs.hex())
     let r = tally(good)?
     assert r.failures.is_empty() && r.tallies.len() == 1 && r.tallies[0].passed == 1
 
@@ -44,6 +48,7 @@ test "a right fixture passes, and one wrong in any part fails" {
         ("\"nonce\": \"0x01\"", "\"nonce\": \"0x02\"", "nonce"), ("0x1584e", "0x1584f", "balance"), ("{\"0x00\": \"0x01\"}", "{}", "slot 0x0")
         ("{\"0x00\": \"0x01\"}", "{\"0x00\": \"0x01\", \"0x01\": \"0x05\"}", "slot 0x1"), ("\"receipt\"", "\"expectException\": \"TransactionException.NONCE_IS_MAX\", \"receipt\"", "accepted")
         ("\"0x989680\"", "\"0x01\"", "INSUFFICIENT_ACCOUNT_FUNDS"), ("\"state\"", "\"other\"", "bad fixture")
+        ("0xcc6f21cf", "0xcc6f21ce", "state root"), ("\"hash\"", "\"other\"", "bad fixture"), (receipt.clone(), "0x${receipt[4..]}", "receipt")
     ] {
         let bad = tally(good.replace(c.0, c.1))?
         assert bad.tallies[0].passed == 0 && bad.failures.len() == 1 && bad.failures[0].contains(c.2)

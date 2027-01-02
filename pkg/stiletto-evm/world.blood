@@ -6,6 +6,8 @@ namespace stiletto.evm
 @derive(Copy)
 priv struct Acct {
     address: stiletto.codec.Address
+    /// The chain it was read from.
+    fork: u32
     nonce: u64
     balance: uint.U256
     /// Position in `World.codes`.
@@ -46,6 +48,9 @@ priv enum Undo {
     Transient { key: SlotKey, old: uint.U256 }
     WarmAccount { account: u32 }
     WarmSlot { slot: u32 }
+    /// The chain that was looked at, and that the last shared account was not.
+    Fork(u32)
+    Shared
     Created { account: u32, old: u64, fresh: bool }
     Destroyed { account: u32 }
     /// A finished transaction moved the slot's original value.
@@ -58,7 +63,7 @@ priv enum Undo {
 pub struct Checkpoint { priv undo: u64, priv logs: u64, priv refund: i64 }
 
 /// A point between transactions that `restore` can return to, as often as wanted.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Snapshot { priv undo: u64 }
 
 /// Contract code, kept once however many accounts share it.
@@ -67,6 +72,12 @@ pub struct Deployed { pub hash: stiletto.codec.B256, pub bytes: Vec<u8> }
 pub struct World {
     priv accounts: Vec<Acct>
     priv account_index: std.SecureMap<stiletto.codec.Address, u32>
+    /// The chain whose accounts are looked at: 0, or a fork that a test opened. The accounts of the others wait in `aside`,
+    /// at their chain's number, and `shared` ones are the same on all.
+    priv fork: u32
+    priv aside: Vec<std.SecureMap<stiletto.codec.Address, u32>>
+    priv shared: Vec<(stiletto.codec.Address, u32)>
+    priv key: std.crypto.SipKey
     /// Index of the account found last. Opcodes ask for the same one several times in a row.
     priv last: u32
     priv slots: Vec<Slot>
@@ -101,7 +112,7 @@ pub const EMPTY_CODE: stiletto.codec.B256 = stiletto.codec.B256 { bytes: [
 /// `key` seeds the hash tables: addresses and slots are attacker-chosen, so it should be unpredictable.
 pub fn World.new(key: std.crypto.SipKey) -> World {
     World {
-        accounts: [], account_index: std.SecureMap.with_key(key), last: 0
+        accounts: [], account_index: std.SecureMap.with_key(key), last: 0, fork: 0, aside: [], shared: [], key
         slots: [], slot_index: std.SecureMap.with_key(key), transient: std.SecureMap.with_key(key)
         codes: [Deployed { hash: EMPTY_CODE, bytes: [] }], code_index: std.SecureMap.with_key(key)
         block_hashes: std.SecureMap.with_key(key)
@@ -132,6 +143,7 @@ priv fn same_address(a: stiletto.codec.Address, b: stiletto.codec.Address) -> bo
 priv fn index_of(w: World, address: stiletto.codec.Address) -> Option<u32> {
     let last = w.last.to_u64()
     if last < w.accounts.len() && same_address(w.accounts[last].address, address) { return .Some(w.last) }
+    if !w.shared.is_empty() { for s in w.shared { if s.0 == address { return .Some(s.1) } } }
     w.account_index.get_cloned(address)
 }
 
@@ -141,11 +153,14 @@ priv fn account(mut w: World, address: stiletto.codec.Address) -> u64 needs { St
         w.last = i
         return i.to_u64()
     }
-    let a = StateAccess.account(address)?
+    let a = if w.fork == 0 { StateAccess.account(address)? } else { match StateAccess.beyond(.Account { fork: w.fork, address })? {
+        .Account(a) => a.clone()
+        _ => fail StateError { what: "the forked chain gave no account" }
+    } }
     let i = w.accounts.len()
     let code = intern(mut w, a.code)
     w.accounts.push(Acct {
-        address, nonce: a.nonce, balance: a.balance, code, generation: 0, fresh: false, warm: 0, created: 0, destroyed: false
+        address, fork: w.fork, nonce: a.nonce, balance: a.balance, code, generation: 0, fresh: false, warm: 0, created: 0, destroyed: false
     })
     w.account_index.insert(address, i.to_u32())
     i
@@ -185,7 +200,10 @@ priv fn slot(mut w: World, i: u64, at: uint.U256) -> u64 needs { StateAccess } f
     let a = w.accounts[i]
     let key = SlotKey { account: i.to_u32(), generation: a.generation, slot: at }
     if w.slot_index.get_cloned(key) is .Some(s) { return s.to_u64() }
-    let value = if a.fresh { uint.U256.ZERO } else { StateAccess.storage(a.address, at)? }
+    let value = if a.fresh { uint.U256.ZERO } else if a.fork == 0 { StateAccess.storage(a.address, at)? } else { match StateAccess.beyond(.Slot { fork: a.fork, address: a.address, slot: at })? {
+        .Word(x) => x
+        _ => fail StateError { what: "the forked chain gave no storage" }
+    } }
     let s = w.slots.len()
     w.slots.push(Slot { key, original: value, current: value, warm: 0 })
     w.slot_index.insert(key, s.to_u32())
@@ -199,11 +217,41 @@ pub fn World.storage(mut w: World, a: stiletto.codec.Address, at: uint.U256) -> 
 }
 
 priv fn block_hash(mut w: World, number: u64) -> stiletto.codec.B256 needs { StateAccess } fails { StateError } {
-    if w.block_hashes.get_cloned(number) is .Some(h) { return h }
-    let h = StateAccess.block_hash(number)?
-    w.block_hashes.insert(number, h)
+    // No chain has 2^40 blocks.
+    let name = number ^ w.fork.to_u64() << 40
+    if w.block_hashes.get_cloned(name) is .Some(h) { return h }
+    let h = if w.fork == 0 { StateAccess.block_hash(number)? } else { match StateAccess.beyond(.Hash { fork: w.fork, number })? {
+        .Hash(h) => h
+        _ => fail StateError { what: "the forked chain gave no block hash" }
+    } }
+    w.block_hashes.insert(name, h)
     h
 }
+
+/// Looks at another chain's accounts from now on, until `restore`.
+priv fn select_fork(mut w: World, to: u32) {
+    if w.fork == to { return }
+    w.undo.push(.Fork(w.fork))
+    turn_to(mut w, to)
+}
+
+priv fn turn_to(mut w: World, to: u32) {
+    while w.aside.len() <= std.num.max(to, w.fork).to_u64() { w.aside.push(std.SecureMap.with_key(w.key)) }
+    std.mem.swap(mut w.aside[w.fork.to_u64()], mut w.account_index)
+    std.mem.swap(mut w.aside[to.to_u64()], mut w.account_index)
+    w.fork = to
+    w.last = std.u32.MAX
+}
+
+/// Makes an account, as it is now, the same on every chain.
+priv fn share_account(mut w: World, a: stiletto.codec.Address) needs { StateAccess } fails { StateError } {
+    for s in w.shared { if s.0 == a { return } }
+    let i = account(mut w, a)?
+    w.shared.push((a, i.to_u32()))
+    w.undo.push(.Shared)
+}
+
+priv fn is_shared(w: World, a: stiletto.codec.Address) -> bool { w.shared.any { s => s.0 == a } }
 
 /// Makes a block hash known without asking the chain.
 pub fn World.set_block_hash(mut w: World, number: u64, h: stiletto.codec.B256) { w.block_hashes.insert(number, h) }
@@ -345,6 +393,11 @@ priv fn undo_to(mut w: World, n: u64) {
                 w.accounts[account.to_u64()].fresh = fresh
             }
             .Destroyed(account) => w.accounts[account.to_u64()].destroyed = false
+            .Fork(old) => turn_to(mut w, old)
+            .Shared => {
+                w.shared.truncate(w.shared.len() - 1)
+                w.last = std.u32.MAX
+            }
             .Original { slot, old } => w.slots[slot.to_u64()].original = old
             .Removed { account, at } => {
                 w.accounts[account.to_u64()] = w.removed[at.to_u64()]
@@ -356,7 +409,10 @@ priv fn undo_to(mut w: World, n: u64) {
 }
 
 priv fn revert(mut w: World, c: Checkpoint) {
+    let fork = w.fork
     undo_to(mut w, c.undo)
+    // As in Foundry, a test stays on the fork that a failed call turned to.
+    select_fork(mut w, fork)
     w.logs.truncate(c.logs)
     w.refund = c.refund
 }
@@ -418,16 +474,116 @@ pub fn World.restore(mut w: World, s: Snapshot) {
     abandon(mut w)
 }
 
+/// Changes taken back by `World.rewind`, to be made again.
+pub struct Later { priv from: u64, priv entries: Vec<(Undo, Again)> }
+
+/// How to make a change again that was undone.
+priv enum Again {
+    Nothing
+    /// The same kind of entry, with the newer value.
+    Set(Undo)
+    Gone(Acct)
+}
+
+/// Goes back to the state at a snapshot for a while. Whatever is done there is dropped by `World.forward`.
+pub fn World.rewind(mut w: World, s: Snapshot) -> Later {
+    abandon(mut w)
+    let out = Later { from: s.undo, entries: [] }
+    while w.undo.len() > s.undo {
+        let last = w.undo[w.undo.len() - 1]
+        let again: Again = match last {
+            .Balance { account, .. } => .Set(.Balance { account, old: w.accounts[account.to_u64()].balance })
+            .Nonce { account, .. } => .Set(.Nonce { account, old: w.accounts[account.to_u64()].nonce })
+            .Code { account, .. } => .Set(.Code { account, old: w.accounts[account.to_u64()].code })
+            .Storage { slot, .. } => .Set(.Storage { slot, old: w.slots[slot.to_u64()].current })
+            .Original { slot, .. } => .Set(.Original { slot, old: w.slots[slot.to_u64()].original })
+            .Created { account, .. } => .Set(.Created { account, old: w.accounts[account.to_u64()].created, fresh: w.accounts[account.to_u64()].fresh })
+            .Removed { account, .. } => .Gone(w.accounts[account.to_u64()])
+            // What is warm, transient or marked for removal ends with its transaction, and only tests open forks.
+            .Transient { .. } | .WarmAccount(_) | .WarmSlot(_) | .Destroyed(_) | .Fork(_) | .Shared => .Nothing
+        }
+        out.entries.push((last, again))
+        undo_to(mut w, w.undo.len() - 1)
+    }
+    w.begun = w.undo.len()
+    out
+}
+
+/// Returns from `World.rewind`.
+pub fn World.forward(mut w: World, move l: Later) {
+    undo_to(mut w, l.from)
+    w.begun = l.from
+    abandon(mut w)
+    while l.entries.try_pop() is .Some((entry, again)) {
+        match again {
+            .Nothing => {}
+            .Set(.Balance { account, old }) => w.accounts[account.to_u64()].balance = old
+            .Set(.Nonce { account, old }) => w.accounts[account.to_u64()].nonce = old
+            .Set(.Code { account, old }) => w.accounts[account.to_u64()].code = old
+            .Set(.Storage { slot, old }) => w.slots[slot.to_u64()].current = old
+            .Set(.Original { slot, old }) => w.slots[slot.to_u64()].original = old
+            .Set(.Created { account, old, fresh }) => {
+                w.accounts[account.to_u64()].created = old
+                w.accounts[account.to_u64()].fresh = fresh
+            }
+            .Set(_) => {}
+            .Gone(newer) => if entry is .Removed { account, .. } {
+                w.removed.push(w.accounts[account.to_u64()])
+                w.accounts[account.to_u64()] = newer
+            }
+        }
+        w.undo.push(entry)
+    }
+    w.begun = w.undo.len()
+}
+
+/// Empties an account's storage, what the chain keeps included. Call between transactions.
+pub fn World.clear_storage(mut w: World, a: stiletto.codec.Address) needs { StateAccess } fails { StateError } {
+    let i = account(mut w, a)?
+    if w.keeps {
+        w.undo.push(.Removed { account: i.to_u32(), at: w.removed.len().to_u32() })
+        w.removed.push(w.accounts[i])
+    }
+    w.accounts[i].generation += 1
+    w.accounts[i].fresh = true
+    w.begun = w.undo.len()
+}
+
 /// One account as it stands now, for output.
-pub struct Changed { pub address: stiletto.codec.Address, pub nonce: u64, pub balance: uint.U256, pub slots: Vec<(uint.U256, uint.U256)> }
+pub struct Changed { pub address: stiletto.codec.Address, pub nonce: u64, pub balance: uint.U256, pub code: Vec<u8>, pub slots: Vec<(uint.U256, uint.U256)> }
 
 /// Accounts loaded so far with the slots they used.
 pub fn World.touched(w: World) -> Vec<Changed> {
     let out: Vec<Changed> = []
-    for a in w.accounts { out.push(Changed { address: a.address, nonce: a.nonce, balance: a.balance, slots: [] }) }
+    for a in w.accounts { out.push(Changed { address: a.address, nonce: a.nonce, balance: a.balance, code: w.codes[a.code.to_u64()].bytes.clone(), slots: [] }) }
     for s in w.slots {
         let i = s.key.account.to_u64()
         if s.key.generation == w.accounts[i].generation { out[i].slots.push((s.key.slot, s.current)) }
     }
     out
+}
+
+/// The state root as it stands between transactions, over every account and slot loaded so far. So it is the chain's only when
+/// nothing lies unread underneath, as over `StateAccess.Empty`. Empty accounts are left out (EIP-161).
+// shortcut: hashes the whole state every time. Keep the storage roots of unchanged accounts if a large local state makes blocks slow.
+pub fn World.state_root(w: World) -> stiletto.codec.B256 {
+    let storage: Vec<Vec<stiletto.codec.trie.Entry>> = []
+    for _ in w.accounts { storage.push([]) }
+    for s in w.slots {
+        let i = s.key.account.to_u64()
+        if s.key.generation != w.accounts[i].generation || s.current.is_zero() { continue }
+        let value: Vec<u8> = []
+        stiletto.codec.rlp.put_u256(mut value, s.current)
+        storage[i].push(stiletto.codec.trie.Entry { key: s.key.slot.to_be_bytes().to_vec(), value })
+    }
+    let entries: Vec<stiletto.codec.trie.Entry> = []
+    for i in 0..w.accounts.len() {
+        let a = w.accounts[i]
+        if a.nonce == 0 && a.balance.is_zero() && a.code == 0 { continue }
+        let account = stiletto.codec.trie.Account {
+            nonce: a.nonce, balance: a.balance, storage_root: stiletto.codec.trie.secure_root(std.mem.take(mut storage[i])), code_hash: w.codes[a.code.to_u64()].hash
+        }
+        entries.push(stiletto.codec.trie.Entry { key: a.address.bytes.to_vec(), value: account.encode() })
+    }
+    stiletto.codec.trie.secure_root(move entries)
 }

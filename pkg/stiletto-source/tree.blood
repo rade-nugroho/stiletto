@@ -1,0 +1,385 @@
+namespace stiletto.source
+
+// Solc's compact syntax tree, from any of the files that hold it, as one list of nodes that point to each other by
+// place. Nothing here trusts the file: what does not fit is left out, and the analysis then knows less.
+
+/// The file is not what was hoped for; `what` says why.
+@derive(Show)
+pub struct BadSource { pub what: str }
+
+/// No node, no cell and no function. The first of each list is empty and stands for it, so that looking it up is no error.
+pub const NONE: u32 = 0
+
+/// Kinds of node the analysis looks at.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Other, Nothing
+    SourceUnit, Import, Contract, Function, Modifier, ModifierUse, Variable, Struct, Enum, EnumValue, UserType, Event, Error, Params
+    ElementaryType, UserTypeName, MappingType, ArrayType, FunctionType
+    Block, Unchecked, If, For, While, DoWhile, Return, Declare, Do, Emit, Revert, Try, Clause, Placeholder, Assembly, Break, Continue
+    Call, CallOptions, Member, Name, Binary, Unary, Assign, Literal, Index, Range, Conditional, Tuple
+    YulCall, YulName, YulLiteral
+}
+
+priv fn kind_of(s: str) -> Kind {
+    match s {
+        "SourceUnit" => .SourceUnit, "ImportDirective" => .Import, "ContractDefinition" => .Contract
+        "FunctionDefinition" => .Function, "ModifierDefinition" => .Modifier, "ModifierInvocation" => .ModifierUse
+        "VariableDeclaration" => .Variable, "StructDefinition" => .Struct, "EnumDefinition" => .Enum, "EnumValue" => .EnumValue
+        "UserDefinedValueTypeDefinition" => .UserType, "EventDefinition" => .Event, "ErrorDefinition" => .Error, "ParameterList" => .Params
+        "ElementaryTypeName" => .ElementaryType, "UserDefinedTypeName" => .UserTypeName, "Mapping" => .MappingType, "ArrayTypeName" => .ArrayType
+        "FunctionTypeName" => .FunctionType
+        "Block" => .Block, "UncheckedBlock" => .Unchecked, "IfStatement" => .If, "ForStatement" => .For, "WhileStatement" => .While
+        "DoWhileStatement" => .DoWhile, "Return" => .Return, "VariableDeclarationStatement" => .Declare, "ExpressionStatement" => .Do
+        "EmitStatement" => .Emit, "RevertStatement" => .Revert, "TryStatement" => .Try, "TryCatchClause" => .Clause
+        "PlaceholderStatement" => .Placeholder, "InlineAssembly" => .Assembly, "Break" => .Break, "Continue" => .Continue
+        "FunctionCall" => .Call, "FunctionCallOptions" => .CallOptions, "MemberAccess" => .Member, "Identifier" => .Name
+        "BinaryOperation" => .Binary, "UnaryOperation" => .Unary, "Assignment" => .Assign, "Literal" => .Literal, "IndexAccess" => .Index
+        "IndexRangeAccess" => .Range, "Conditional" => .Conditional, "TupleExpression" => .Tuple
+        "YulFunctionCall" => .YulCall, "YulIdentifier" => .YulName, "YulLiteral" => .YulLiteral
+        _ => .Other
+    }
+}
+
+/// What a node is to the one above it.
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Other, Nodes, Params, Returns, Body, Modifiers, Statements, Expression, Left, Right, Condition, True, False, Args, Options
+    Components, Base, Index, Declarations, Clauses, Init, Step, TypeName, Key, Element, Length, Members, Value, Layout
+}
+
+priv fn role_of(s: str) -> Role {
+    match s {
+        "nodes" => .Nodes, "parameters" => .Params, "returnParameters" => .Returns, "body" | "block" | "AST" => .Body, "modifiers" => .Modifiers
+        "statements" => .Statements
+        "expression" | "subExpression" | "externalCall" | "eventCall" | "errorCall" | "initialValue" | "modifierName" | "baseName" | "functionName" => .Expression
+        "leftExpression" | "leftHandSide" => .Left, "rightExpression" | "rightHandSide" => .Right, "condition" => .Condition
+        "trueBody" | "trueExpression" => .True, "falseBody" | "falseExpression" => .False, "arguments" => .Args, "options" => .Options
+        "components" => .Components, "baseExpression" => .Base, "indexExpression" | "startExpression" | "endExpression" => .Index
+        "declarations" => .Declarations, "clauses" => .Clauses, "initializationExpression" => .Init, "loopExpression" => .Step
+        "typeName" | "underlyingType" => .TypeName, "keyType" => .Key, "valueType" | "baseType" => .Element, "length" => .Length, "members" => .Members
+        "value" => .Value, "storageLayout" => .Layout
+        _ => .Other
+    }
+}
+
+pub const PUBLIC: u32 = 1
+pub const EXTERNAL: u32 = 2
+/// View or pure.
+pub const VIEW: u32 = 8
+pub const PAYABLE: u32 = 16
+/// A state variable.
+pub const STATE: u32 = 32
+pub const CONSTANT: u32 = 64
+pub const IMMUTABLE: u32 = 128
+pub const TRANSIENT: u32 = 256
+/// A pointer into storage.
+pub const STORAGE: u32 = 512
+pub const ABSTRACT: u32 = 1024
+/// A library function called on its first argument.
+pub const BOUND: u32 = 4096
+
+@derive(Copy)
+pub struct Kid { pub role: Role, pub at: u32 }
+
+pub struct Node {
+    pub kind: Kind
+    pub flags: u32 = 0
+    /// Solc's number for it, which others refer to.
+    pub id: u64 = 0
+    pub start: u32 = 0
+    pub len: u32 = 0
+    pub unit: u32
+    pub up: u32
+    /// One past the last node below this one.
+    pub end: u32 = 0
+    pub refers: u64 = 0
+    /// What `refers` names, once all files are read.
+    pub to: u32 = 0
+    /// A name, a member's name, an operator or a literal's text.
+    pub name: str = ""
+    /// Kind of function, contract or literal; for what is called, such as `external_view`; for a call, its arguments' names.
+    pub sub: str = ""
+    pub ty: str = ""
+    pub kids: Vec<Kid> = []
+    /// Numbers of the base contracts, nearest first, or of the variables that assembly uses.
+    pub links: Vec<u64> = []
+}
+
+/// One source file.
+pub struct Unit {
+    pub path: str
+    pub id: u64
+    pub root: u32
+    /// Files it imports, with the numbers they had in that run of the compiler.
+    pub imports: Vec<(str, u64)> = []
+    /// Where each line starts; empty while the text is not known.
+    pub lines: Vec<u32> = []
+    pub foreign: bool = false
+}
+
+pub struct Tree {
+    pub nodes: Vec<Node> = []
+    pub units: Vec<Unit> = []
+    /// References to files of another run of the compiler, which stay unresolved.
+    pub lost: u64 = 0
+}
+
+pub fn Tree.kid(t: Tree, n: u32, role: Role) -> u32 {
+    if n == NONE { return NONE }
+    for k in t.nodes[n.to_u64()].kids { if k.role == role { return k.at } }
+    NONE
+}
+
+pub fn Tree.kids(t: Tree, n: u32, role: Role) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if n == NONE { return out }
+    for k in t.nodes[n.to_u64()].kids { if k.role == role { out.push(k.at) } }
+    out
+}
+
+pub fn Tree.is(t: Tree, n: u32, kind: Kind) -> bool { n != NONE && t.nodes[n.to_u64()].kind == kind }
+pub fn Tree.has(t: Tree, n: u32, flag: u32) -> bool { n != NONE && t.nodes[n.to_u64()].flags & flag != 0 }
+
+/// The nearest node of a kind that holds this one.
+pub fn Tree.above(t: Tree, n: u32, kind: Kind) -> u32 {
+    let at = n
+    while at != NONE && t.nodes[at.to_u64()].kind != kind { at = t.nodes[at.to_u64()].up }
+    at
+}
+
+/// `path:line`, or `path@offset` when the source text is not known.
+pub fn Tree.place(t: Tree, n: u32) -> str {
+    let x = t.nodes[n.to_u64()]
+    let u = t.units[x.unit.to_u64()]
+    if t.line(n) is .Some(l) { "${u.path}:$l" } else { "${u.path}@${x.start}" }
+}
+
+pub fn Tree.line(t: Tree, n: u32) -> Option<u64> {
+    let x = t.nodes[n.to_u64()]
+    let u = t.units[x.unit.to_u64()]
+    if u.lines.is_empty() { return .None }
+    let start = x.start
+    .Some(std.slice.partition_point(u.lines.view_of()) { l => l <= start })
+}
+
+/// Deeper nesting than any compiler's stack allows is refused, which also bounds the recursion here.
+priv const DEEPEST: u64 = 800
+
+pub fn Tree.new() -> Tree { Tree { nodes: [Node { kind: .Nothing, unit: 0, up: 0, end: 1 }] } }
+
+/// Reads a Foundry artifact, a build-info file, or what solc's `--combined-json ast` or standard JSON gives.
+pub fn Tree.add(mut t: Tree, text: str) fails { BadSource } {
+    let doc = std.json.Doc.parse_with(text, .{ max_depth: DEEPEST }) catch { _ => fail BadSource { what: "not JSON, or nested too deeply" } }
+    let root = doc.root()
+    if root.get("nodeType") is .Some(_) { return t.add_unit(root, .None)? }
+    if root.get("ast") is .Some(ast) && ast.is_object() { return t.add_unit(ast, .None)? }
+    let input = if root.get("input") is .Some(i) { i.get("sources") } else { Option<std.json.DocNode>.None }
+    let output = if root.get("output") is .Some(o) { o } else { root }
+    let found = false
+    if output.get("sources") is .Some(files) {
+        let it = files.fields()
+        while it.next(files) is .Some(f) {
+            let ast = if f.value.get("ast") is .Some(a) { a } else if f.value.get("AST") is .Some(a) { a } else { continue }
+            let text: Option<str> = .None
+            if input is .Some(i) && i.get(f.key_str()) is .Some(x) && x.get("content") is .Some(c) { text = c.as_str() }
+            t.add_unit(ast, text)?
+            found = true
+        }
+    }
+    if !found { fail BadSource { what: "no syntax tree in it: build with `forge build --ast`, or give what `solc --combined-json ast` prints" } }
+}
+
+priv fn Tree.add_unit(mut t: Tree, n: std.json.DocNode, text: Option<str>) fails { BadSource } {
+    if !(word(n, "nodeType") == "SourceUnit") { fail BadSource { what: "its syntax tree is in the old form; before solc 0.8 only standard JSON output and Foundry give the compact one" } }
+    let path = word(n, "absolutePath")
+    let id = number(n, "id")
+    for u in t.units { if u.id == id && u.path == path { return } }
+    if t.nodes.len() > 40_000_000 || t.units.len() >= 10_000 { fail BadSource { what: "more syntax than can be held" } }
+    let unit = t.units.len().to_u32()
+    t.units.push(Unit { path: path.clone(), id, root: t.nodes.len().to_u32(), foreign: is_foreign(path) })
+    let _ = t.grow(n, NONE, unit)
+    if text is .Some(s) { let _ = t.attach(unit, s) }
+}
+
+/// Gives a file's text, if it is the text that was compiled: each contract's name must stand where the tree says.
+pub fn Tree.attach(mut t: Tree, unit: u32, text: str) -> bool {
+    let root = t.units[unit.to_u64()].root.to_u64()
+    for i in root..t.nodes[root].end.to_u64() {
+        let n = t.nodes[i]
+        if n.kind != .Contract { continue }
+        let end = n.start.to_u64() + n.len.to_u64()
+        if end > text.len() || std.bytes.find(text, n.start.to_u64(), end, n.name) >= end { return false }
+        let last: u8 = std.text.byte(text, end - 1)
+        if last != '}' { return false }
+    }
+    let lines: Vec<u32> = [0]
+    for i in 0..text.len() { if text.byte(i) == '\n' { lines.push((i + 1).to_u32()) } }
+    t.units[unit.to_u64()].lines = lines
+    true
+}
+
+priv fn word(n: std.json.DocNode, key: str) -> str {
+    if n.get(key) is .Some(x) && x.as_str() is .Some(s) { s } else { "" }
+}
+
+priv fn number(n: std.json.DocNode, key: str) -> u64 {
+    if n.get(key) is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+}
+
+/// Adds a node and all below it, in the order of the file: everything below a node directly follows it.
+priv fn Tree.grow(mut t: Tree, n: std.json.DocNode, up: u32, unit: u32) -> u32 {
+    let at = t.nodes.len().to_u32()
+    let x = Node { kind: kind_of(word(n, "nodeType")), unit, up }
+    let it = n.fields()
+    while it.next(n) is .Some(f) {
+        let v = f.value
+        if v.is_object() { if f.key_eq("typeDescriptions") { type_of(mut x, v) } } else if v.is_array() {
+            if f.key_eq("linearizedBaseContracts") || f.key_eq("names") || f.key_eq("externalReferences") { list_of(mut x, v) }
+        } else { scalar(mut x, f.key_str(), v) }
+    }
+    if x.kind == .Import { t.units[unit.to_u64()].imports.push((word(n, "absolutePath"), number(n, "sourceUnit"))) }
+    t.nodes.push(x)
+    let fields = n.fields()
+    while fields.next(n) is .Some(f) {
+        let v = f.value
+        if v.is_object() && v.get("nodeType") is .Some(_) {
+            let k = t.grow(v, at, unit)
+            t.nodes[at.to_u64()].kids.push(Kid { role: role_of(f.key_str()), at: k })
+        } else if v.is_array() {
+            let role = role_of(f.key_str())
+            if role == .Other { continue }
+            let e = v.elems()
+            while e.next(v) is .Some(y) {
+                let k = t.nodes.len().to_u32()
+                if y.is_null() { t.nodes.push(Node { kind: .Nothing, unit, up: at, end: k + 1 }) } else if y.is_object() { let _ = t.grow(y, at, unit) } else { continue }
+                t.nodes[at.to_u64()].kids.push(Kid { role, at: k })
+            }
+        }
+    }
+    t.nodes[at.to_u64()].end = t.nodes.len().to_u32()
+    at
+}
+
+/// Base contracts, names of arguments, or the variables assembly uses.
+priv fn list_of(mut x: Node, v: std.json.DocNode) {
+    let names: Vec<str> = []
+    let e = v.elems()
+    while x.links.len() + names.len() < 4096 && e.next(v) is .Some(y) {
+        if y.as_u64() is .Some(id) { x.links.push(id) } else if y.as_str() is .Some(s) { names.push(s) } else if y.get("declaration") is .Some(d) { x.links.push(d.as_u64() ?? 0) } else {
+            // Before 0.6 each stood under its own name.
+            let f = y.fields()
+            while f.next(y) is .Some(z) { x.links.push(number(z.value, "declaration")) }
+        }
+    }
+    if !names.is_empty() { x.name = std.text.join(names, ",") }
+}
+
+priv fn type_of(mut x: Node, v: std.json.DocNode) {
+    let id = word(v, "typeIdentifier")
+    if !id.starts_with("t_function_") { x.ty = word(v, "typeString"); return }
+    x.sub = id[11..id.find("$$") ?? id.len()].clone()
+    if id.contains("$$attached_to$$") || id.contains("$$bound_to$$") { x.flags |= BOUND }
+    x.ty = "function"
+}
+
+priv fn scalar(mut x: Node, key: str, v: std.json.DocNode) {
+    match key {
+        "id" => x.id = v.as_u64() ?? 0
+        "referencedDeclaration" => x.refers = v.as_u64() ?? 0
+        "name" | "memberName" | "operator" | "value" => if v.as_str() is .Some(s) { x.name = s }
+        "src" => if v.as_str() is .Some(s) {
+            let a = s.find(":") ?? 0
+            let b = s.find_from(":", a + 1) ?? a
+            if b > a {
+                x.start = (std.num.parse_u64(s[0..a]) ?? 0).to_u32()
+                x.len = (std.num.parse_u64(s[a + 1..b]) ?? 0).to_u32()
+            }
+        }
+        "kind" | "contractKind" => if x.sub.is_empty() { x.sub = v.as_str() ?? "" }
+        // Before 0.5 a constructor was told apart in this way alone.
+        "isConstructor" => if v.as_bool() == .Some(true) { x.sub = "constructor" }
+        "visibility" => match v.as_str() ?? "" {
+            "public" => x.flags |= PUBLIC
+            "external" => x.flags |= EXTERNAL
+            _ => {}
+        }
+        "stateMutability" => match v.as_str() ?? "" {
+            "view" | "pure" => x.flags |= VIEW
+            "payable" => x.flags |= PAYABLE
+            _ => {}
+        }
+        "mutability" => match v.as_str() ?? "" {
+            "constant" => x.flags |= CONSTANT
+            "immutable" => x.flags |= IMMUTABLE
+            _ => {}
+        }
+        "storageLocation" => match v.as_str() ?? "" {
+            "storage" => x.flags |= STORAGE
+            "transient" => x.flags |= TRANSIENT
+            _ => {}
+        }
+        "constant" => if v.as_bool() == .Some(true) { x.flags |= CONSTANT }
+        "stateVariable" => if v.as_bool() == .Some(true) { x.flags |= STATE }
+        "abstract" => if v.as_bool() == .Some(true) { x.flags |= ABSTRACT }
+        _ => {}
+    }
+}
+
+/// Connects every reference. Numbers are unique only within one run of the compiler, and a folder can hold the results
+/// of several: a reference counts only towards files that the file imports, under the number that it knows them by.
+pub fn Tree.link(mut t: Tree) {
+    let known: Vec<(u64, u32)> = []
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if n.id != 0 && (match n.kind { .Contract | .Function | .Modifier | .Variable | .Struct | .Enum | .EnumValue | .UserType | .Event | .Error => true, _ => false }) { known.push((n.id, i.to_u32())) }
+    }
+    known.sort_unstable_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    for u in 0..t.units.len() {
+        let near: Vec<bool> = Vec.filled(t.units.len(), false)
+        near[u] = true
+        let todo: Vec<u64> = [u]
+        while todo.try_pop() is .Some(x) {
+            for i in t.units[x].imports {
+                let j = t.units.find_index { y => y.id == i.1 && y.path == i.0 } ?? { t.lost += 1; continue }
+                if !near[j] { near[j] = true; todo.push(j) }
+            }
+        }
+        let root = t.units[u].root.to_u64()
+        for i in root..t.nodes[root].end.to_u64() {
+            let want = t.nodes[i].refers
+            if want != 0 { t.nodes[i].to = t.lookup(known, near, want) }
+            for k in 0..t.nodes[i].links.len() {
+                let id = t.nodes[i].links[k]
+                t.nodes[i].links[k] = t.lookup(known, near, id).to_u64()
+            }
+        }
+    }
+}
+
+priv fn Tree.lookup(t: Tree, known: Vec<(u64, u32)>, near: Vec<bool>, id: u64) -> u32 {
+    let i = std.slice.partition_point(known.view_of()) { x => x.0 < id }
+    // Files can lie about their numbers; honest ones share a number among few runs.
+    let end = std.num.min(i + 256, known.len())
+    while i < end && known[i].0 == id {
+        if near[t.nodes[known[i].1.to_u64()].unit.to_u64()] { return known[i].1 }
+        i += 1
+    }
+    NONE
+}
+
+/// Dependencies, tests, scripts and mocks: read, because others build on them, but not reported on.
+priv fn is_foreign(path: str) -> bool {
+    if path.starts_with("@") || path.ends_with(".t.sol") || path.ends_with(".s.sol") { return true }
+    let own = false
+    for s in path.split("/") {
+        match s {
+            "node_modules" | "dependencies" | "oz" | "open-zeppelin" | "solmate" | "solady" | "forge-std" | "hardhat" | "test" | "tests" | "script" | "scripts" | "mock" | "mocks" => return true
+            // `src/lib` is a project's own.
+            "lib" => if !own { return true }
+            "src" | "contracts" => own = true
+            _ => if s.starts_with("@") || s.starts_with("openzeppelin") { return true }
+        }
+    }
+    false
+}

@@ -1,0 +1,265 @@
+namespace stiletto.fork
+
+// What rollups charge beside gas. Chains of the OP Stack take a fee for the data they post to Ethereum, and one for the
+// operator, out of the sender's balance. Arbitrum counts the data as gas that is used up before execution begins.
+
+/// Prices that the first transaction of an OP Stack block sets.
+@derive(Copy)
+pub struct DataPrice {
+    /// Wei for a byte on Ethereum, times a million.
+    per_unit: uint.U256
+    /// Since the Fjord upgrade the data counts by how far it can be compressed.
+    compressed: bool
+    operator_scalar: u64
+    operator_constant: u64
+    /// Since the Jovian upgrade the operator's scalar stands for 100 wei a gas, and before it for a millionth of one.
+    jovian: bool
+}
+
+/// OP Mainnet, Base and the other chains that follow the same schedule.
+priv const FJORD: u64 = 1720627201
+
+/// 0x42000000000000000000000000000000000000..
+priv fn predeploy(last: u8) -> stiletto.codec.Address {
+    stiletto.codec.Address { bytes: [0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last] }
+}
+
+priv fn number_at(data: [u8], at: u64, len: u64) -> uint.U256 {
+    if at + len > data.len() { return uint.U256.ZERO }
+    uint.U256.from_be_slice(data[at..at + len]) ?? uint.U256.ZERO
+}
+
+/// Reads the prices from the call that begins each block. `None` on other chains, and before the Ecotone upgrade.
+priv fn data_price(first: RemoteTx, time: u64) -> Option<DataPrice> {
+    if first.tx.ty != 0x7e || first.tx.to != .Some(predeploy(0x15)) { return .None }
+    let d: [u8] = first.tx.data.view_of()
+    if d.len() < 164 { return .None }
+    let operator = match number_at(d, 0, 4).low_u64() {
+        0x440a5e20 => false
+        0x098999be | 0x3db6be2b => true
+        _ => return .None
+    }
+    let base = number_at(d, 4, 4).saturating_mul(uint.U256.from_u64(16)).saturating_mul(number_at(d, 36, 32))
+    let blob = number_at(d, 8, 4).saturating_mul(number_at(d, 68, 32))
+    .Some(DataPrice {
+        per_unit: base.saturating_add(blob), compressed: time >= FJORD
+        operator_scalar: if operator { number_at(d, 164, 4).low_u64() } else { 0 }
+        operator_constant: if operator { number_at(d, 168, 8).low_u64() } else { 0 }
+        jovian: number_at(d, 0, 4).low_u64() == 0x3db6be2b
+    })
+}
+
+/// The rules of a block of the OP Stack, when its first call shows that they are older than the newest.
+priv fn rules_of(first: RemoteTx) -> Option<stiletto.codec.Fork> {
+    if first.tx.ty != 0x7e || first.tx.to != .Some(predeploy(0x15)) { return .None }
+    match number_at(first.tx.data, 0, 4).low_u64() {
+        0x440a5e20 => .Some(.Cancun)
+        0x098999be => .Some(.Prague)
+        _ => .None
+    }
+}
+
+/// The fee for posting a signed transaction.
+pub fn DataPrice.data_fee(p: DataPrice, signed: [u8]) -> uint.U256 {
+    if !p.compressed {
+        let gas: u64 = 0
+        for b in signed { gas += if b == 0 { 4 } else { 16 } }
+        return uint.U256.from_u64(gas).saturating_mul(p.per_unit).div(uint.U256.from_u64(16_000_000)) ?? uint.U256.ZERO
+    }
+    // A line through the sizes that real batches came to, in millionths of a byte.
+    let size = std.num.max((836_500 * compressed_size(signed)).saturating_sub(42_585_600), 100_000_000)
+    uint.U256.from_u64(size).saturating_mul(p.per_unit).div(uint.U256.from_u64(1_000_000_000_000)) ?? uint.U256.ZERO
+}
+
+pub fn DataPrice.operator_fee(p: DataPrice, gas: u64) -> uint.U256 {
+    let rate = uint.U256.from_u64(gas).saturating_mul(uint.U256.from_u64(p.operator_scalar))
+    let share = if p.jovian { rate.saturating_mul(uint.U256.from_u64(100)) } else { rate.div(uint.U256.from_u64(1_000_000)) ?? uint.U256.ZERO }
+    share.saturating_add(uint.U256.from_u64(p.operator_constant))
+}
+
+/// How long FastLZ would make `b`, at its first level.
+priv fn compressed_size(b: [u8]) -> u64 {
+    let n = b.len()
+    if n < 13 { return literal_size(n) }
+    let last = n - 13
+    let table: Vec<u64> = Vec.filled(8192, 0)
+    let out: u64 = 0
+    // Where what is not written yet begins.
+    let from: u64 = 0
+    let at: u64 = 2
+    // A match at the very last place does not count.
+    while at + 1 < last {
+        let match_at: u64 = 0
+        let found = false
+        while at + 1 < last {
+            let three = three_at(b, at)
+            let place = place_in_table(three)
+            match_at = table[place]
+            table[place] = at
+            if at - match_at <= 8191 && three == three_at(b, match_at) {
+                found = true
+                break
+            }
+            at += 1
+        }
+        if !found { break }
+        if at > from { out += literal_size(at - from) }
+        let len: u64 = 0
+        while at + 3 + len < last + 9 {
+            len += 1
+            if b[match_at + 2 + len] != b[at + 2 + len] { break }
+        }
+        let more = len - 1
+        out += 3 * (more / 262) + (if more % 262 >= 6 { 3 } else { 2 })
+        at += len
+        for _ in 0..2 {
+            table[place_in_table(three_at(b, at))] = at
+            at += 1
+        }
+        from = at
+    }
+    out + literal_size(n - from)
+}
+
+priv fn literal_size(n: u64) -> u64 { 33 * (n / 32) + (if n % 32 == 0 { 0 } else { n % 32 + 1 }) }
+priv fn three_at(b: [u8], i: u64) -> u64 { b[i].to_u64() | b[i + 1].to_u64() << 8 | b[i + 2].to_u64() << 16 }
+priv fn place_in_table(three: u64) -> u64 { (three * 2654435769 & 0xffffffff) >> 19 }
+
+/// What a transaction paid beside its gas.
+pub fn RemoteBlock.data_fee(b: RemoteBlock, index: u64) -> Option<uint.U256> {
+    let .Some(p) = b.price else { return .None }
+    let t = b.transactions[index]
+    if t.foreign { .Some(uint.U256.ZERO) } else { .Some(p.data_fee(stiletto.codec.rlp.encode_tx(t.tx))) }
+}
+
+/// Whether its chain charges beside gas, in a way known here.
+pub fn RemoteBlock.is_rollup(b: RemoteBlock) -> bool { b.price is .Some(_) || b.l1_number is .Some(_) }
+
+/// What contracts in the block see: on Arbitrum the number is that of a block of Ethereum.
+pub fn RemoteBlock.inside(b: RemoteBlock) -> stiletto.evm.BlockEnv { stiletto.evm.BlockEnv { number: b.l1_number ?? b.env.number, ..b.env } }
+
+/// 0x64, where Arbitrum answers questions about itself.
+priv const ARB_SYS: stiletto.codec.Address = stiletto.codec.Address { bytes: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x64] }
+
+/// Puts in place what Arbitrum's nodes do outside the EVM: `arbBlockNumber()`, which many contracts ask for. Its other
+/// built-in contracts halt when called, as their code on the chain says.
+pub fn RemoteBlock.furnish(b: RemoteBlock, mut m: stiletto.evm.Machine) needs { stiletto.evm.StateAccess } fails { stiletto.evm.StateError } {
+    if b.l1_number is .None { return }
+    // Arbitrum has these where Ethereum has its precompiles, 0x64 to 0x73.
+    m.warm = []
+    for i in 0u8..16 {
+        let a = ARB_SYS
+        a.bytes[19] += i
+        m.warm.push(a)
+    }
+    // selector == 0xa3b1b31d, or INVALID; then the number.
+    let code: Vec<u8> = [0x5f, 0x35, 0x60, 0xe0, 0x1c, 0x63, 0xa3, 0xb1, 0xb3, 0x1d, 0x14, 0x61, 0x03, 0x04, 0x57, 0xfe, 0x5b, 0x67]
+    code.push_u64_be(b.env.number)
+    code.push_bytes([0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3])
+    // JUMPDESTs make it cost what it costs there, 803 gas.
+    let slow: Vec<u8> = Vec.filled(803 - 47, 0x5b)
+    slow.append_move(code)
+    m.world.set_code(ARB_SYS, slow)?
+    let _ = m.world.finish_tx()
+}
+
+/// Runs the block's transaction `index` and charges for it as its chain does.
+priv fn run_one<P: stiletto.evm.Probe>(mut m: stiletto.evm.Machine, b: RemoteBlock, index: u64, mut p: P) -> Result<stiletto.evm.Applied, stiletto.evm.Invalid>
+    needs { stiletto.evm.StateAccess } fails { stiletto.evm.StateError }
+{
+    let t = b.transactions[index]
+    let env = b.inside()
+    m.rollup = b.is_rollup()
+    // ArbOS starting a block, which is no EVM code.
+    if t.tx.ty == 0x6a && b.l1_number is .Some(_) { return .Ok(stiletto.evm.Applied { status: .Success, gas_used: 0, logs: [], output: [], created: .None, block_gas: 0 }) }
+    if t.foreign {
+        if t.tx.ty == 0x7e {
+            // Ether that comes from Ethereum, and stays even when the call fails.
+            m.world.set_balance(t.from, m.world.balance(t.from)?.saturating_add(t.mint))?
+            let _ = m.world.finish_tx()
+            let strict = m.any_sender
+            m.any_sender = true
+            let out = m.apply(env, stiletto.codec.Transaction { ty: 0, ..t.tx.clone() }, t.from, mut p) catch { e => { m.any_sender = strict; fail e } }
+            m.any_sender = strict
+            if out is .Ok(_) { return out }
+        }
+        return .Ok(m.send(env, stiletto.evm.Call { from: t.from, to: t.tx.to, value: t.tx.value, data: t.tx.data.clone(), gas: t.tx.gas_limit }, mut p)?)
+    }
+    let gas_price = stiletto.evm.effective_gas_price(t.tx, env.base_fee)
+    let first = uint.U256.ZERO
+    let data_fee = uint.U256.ZERO
+    if b.price is .Some(x) {
+        data_fee = x.data_fee(stiletto.codec.rlp.encode_tx(t.tx))
+        first = data_fee.saturating_add(x.operator_fee(t.tx.gas_limit))
+    }
+    if t.l1_gas > 0 { first = first.saturating_add(uint.U256.from_u64(t.l1_gas).saturating_mul(gas_price)) }
+    if first.is_zero() { return m.apply(env, t.tx, t.from, mut p)? }
+    let before = m.world.balance(t.from)?
+    if before.lt(first) { return .Err(.InsufficientFunds) }
+    m.world.set_balance(t.from, before.wrapping_sub(first))?
+    let _ = m.world.finish_tx()
+    let tx = stiletto.codec.Transaction { gas_limit: t.tx.gas_limit.saturating_sub(t.l1_gas), ..t.tx.clone() }
+    let a = match m.apply(env, tx, t.from, mut p)? {
+        .Ok(a) => a
+        .Err(why) => {
+            m.world.set_balance(t.from, before)?
+            let _ = m.world.finish_tx()
+            return .Err(why)
+        }
+    }
+    if b.price is .Some(x) {
+        let fee = x.operator_fee(a.gas_used)
+        let back = x.operator_fee(t.tx.gas_limit).saturating_sub(fee)
+        // The sender, and the vaults for the base fee, the data and the operator.
+        for (to, sum) in [(t.from, back), (predeploy(0x19), uint.U256.from_u64(a.gas_used).saturating_mul(env.base_fee)), (predeploy(0x1a), data_fee), (predeploy(0x1b), fee)] {
+            if !sum.is_zero() { m.world.set_balance(to, m.world.balance(to)?.saturating_add(sum))? }
+        }
+        let _ = m.world.finish_tx()
+    }
+    a.gas_used += t.l1_gas
+    .Ok(a)
+}
+
+/// What Arbitrum's node says posting a transaction takes, in gas.
+priv fn ask_l1_gas(url: str, from: stiletto.codec.Address, to: Option<stiletto.codec.Address>, data: [u8], at: str) -> u64 needs { http.Client, std.sys.Clock } fails { RpcError } {
+    // gasEstimateL1Component(address,bool,bytes) of the contract that only its node has.
+    let b: Vec<u8> = [0x77, 0xd4, 0x88, 0xa2]
+    b.push_bytes((to ?? stiletto.codec.Address.ZERO).to_word().to_be_bytes())
+    b.push_bytes(uint.U256.from_u64(if to is .None { 1 } else { 0 }).to_be_bytes())
+    b.push_bytes(uint.U256.from_u64(96).to_be_bytes())
+    b.push_bytes(uint.U256.from_u64(data.len()).to_be_bytes())
+    b.push_bytes(data)
+    while b.len() % 32 != 4 { b.push(0) }
+    let said = ask(url, "eth_call", "[{\"from\":\"${from.hex()}\",\"to\":\"0x00000000000000000000000000000000000000c8\",\"data\":\"${stiletto.codec.to_hex(b)}\"},$at]")?
+    let out = stiletto.codec.read_data(std.json.Cursor.new(said), "answer") catch { e => fail bad_json(e) }
+    if out.len() < 32 { fail RpcError { what: "the node did not say what posting the data takes" } }
+    (uint.U256.from_be_slice(out[0..32]) ?? uint.U256.ZERO).to_u64_saturating()
+}
+
+/// What a transaction would pay on a rollup beside the gas of its execution.
+pub struct Extra {
+    /// Wei for posting the data, on the OP Stack. The signature is not known yet, so it may come out a little different.
+    pub data_fee: Option<uint.U256> = .None
+    pub operator_fee: Option<uint.U256> = .None
+    /// Gas for posting the data, on Arbitrum.
+    pub l1_gas: Option<u64> = .None
+}
+
+/// Asks the chain at block `b` what a call would cost beside its gas, if it were sent. Empty elsewhere.
+pub fn extra_costs(url: str, b: RemoteBlock, c: stiletto.evm.Call, gas: u64) -> Extra needs { http.Client, std.sys.Clock } fails { RpcError } {
+    if b.l1_number is .Some(_) { return Extra { l1_gas: .Some(ask_l1_gas(url, c.from, c.to, c.data, by_hash(b.pin))?) } }
+    // Ethereum and its test networks.
+    if b.pin.chain_id == 1 || b.pin.chain_id == 11155111 || b.pin.chain_id == 560048 { return Extra {} }
+    let text = ask(url, "eth_getTransactionByBlockNumberAndIndex", "[\"${stiletto.codec.quantity(uint.U256.from_u64(b.pin.number))}\",\"0x0\"]")?
+    if text == "null" { return Extra {} }
+    let first = read_transaction(std.json.Cursor.new(text)) catch { _ => return Extra {} }
+    let .Some(p) = data_price(first, b.env.timestamp) else { return Extra {} }
+    // Signatures do not compress, and neither do these bytes.
+    let noise = stiletto.codec.keccak(c.data)
+    let tx = stiletto.codec.Transaction {
+        ty: 2, chain_id: .Some(b.pin.chain_id), nonce: 100, max_fee: b.env.base_fee.saturating_mul(uint.U256.from_u64(2)), priority_fee: uint.U256.from_u64(1_000_000), gas_limit: gas
+        to: c.to, value: c.value, data: c.data.clone(), access_list: [], max_blob_fee: uint.U256.ZERO, blob_hashes: [], authorizations: []
+        y_parity: 1, r: noise.to_word(), s: stiletto.codec.keccak(noise.bytes).to_word()
+    }
+    Extra { data_fee: .Some(p.data_fee(stiletto.codec.rlp.encode_tx(tx))), operator_fee: .Some(p.operator_fee(gas)) }
+}

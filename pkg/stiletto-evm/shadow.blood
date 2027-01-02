@@ -20,6 +20,7 @@ priv struct Ghost {
     /// What it returns.
     output: Vec<u64> = []
     value: u32 = 0
+    caller: u32 = 0
     /// Where the caller wants the output.
     out_at: u64 = 0
     out_len: u64 = 0
@@ -49,6 +50,8 @@ priv struct Turn {
     open: bool
     /// The other side's number among the watcher's branches, if it is a branch.
     edge: Option<u64>
+    /// The opcode that made it one.
+    op: u8
 }
 
 /// Where an input stands in a sequence.
@@ -58,6 +61,8 @@ priv enum Place {
     Argument { at: u64, len: u64, bits: u64, signed: bool }
     Payment
     Wait
+    /// Gas and balances, which depend on the inputs and have no term.
+    Unsaid
 }
 
 @derive(Copy)
@@ -88,6 +93,22 @@ priv struct Shadow {
     over: bool = false
     /// A term differs from what the interpreter computed, so none of them is to be trusted.
     wrong: bool = false
+    /// Note in `lost` what is not followed, instead of letting it pass.
+    strict: bool = false
+    lost: Vec<str> = []
+    /// Slots in use before the run, and those among them that no known hash leads to.
+    slots: Map<stiletto.codec.Address, Vec<uint.U256>> = Map.new()
+    unknown: Vec<uint.U256> = []
+    /// The opcode that runs now, and the gas before it.
+    op: u8 = 0
+    gas: u64 = 0
+    /// The next call from the frame at this depth is to fail, and, if so said, with certain data.
+    refusal: Option<(u64, bool)> = .None
+    /// What calls from the frame at this depth have for a caller: one call, or all that follow.
+    prank: Option<(u64, u32, bool)> = .None
+    /// Cheatcodes look at logs, or at what calls are given.
+    reads_logs: bool = false
+    mocks: bool = false
 }
 
 priv const MAX_SHADOW_STEPS: u64 = 3_000_000
@@ -185,7 +206,7 @@ priv fn turn(mut p: Shadow, term: u32, site: u64, open: bool, edge: Option<u64>)
         p.over = true
         return
     }
-    p.turns.push(Turn { claim, site: mix(site, p.method), open, edge })
+    p.turns.push(Turn { claim, site: mix(site, p.method), open, edge, op: p.op })
 }
 
 /// Other inputs must give `term` the value it has.
@@ -219,7 +240,9 @@ priv fn use_slot(mut p: Shadow, address: stiletto.codec.Address, era: u64, key: 
         let same = equal(mut p.terms, key, u.key)
         turn(mut p, same, mix(site, u.pc + 1), true, .None)
     }
-    if fresh && p.used.len() < MAX_USED { p.used.push(Used { address, era, key, pc }) }
+    if !fresh { return }
+    if p.used.len() < MAX_USED { p.used.push(Used { address, era, key, pc }) } else { lose(mut p, "more than $MAX_USED storage slots in one run") }
+    if era == 0 { meet_slots(mut p, address, key, site) }
 }
 
 priv fn set_slot(mut p: Shadow, at: Spot, term: u32) {
@@ -247,7 +270,17 @@ priv fn shadow_cheat(mut p: Shadow, f: Frame, site: u64, cells: [u64], data: [u8
     let name = called.name.strip_suffix("Decimal") ?? called.name.clone()
     // Storage goes back without a frame failing.
     if name == "revertToState" || name == "revertTo" { p.over = true }
-    if cells.is_empty() && name != "warp" && name != "store" { return [] }
+    let depth = p.ghosts.len()
+    match name {
+        "expectRevert" | "expectPartialRevert" => p.refusal = .Some((depth, called.inputs.name() != "()"))
+        "expectEmit" | "recordLogs" => p.reads_logs = true
+        "mockCall" | "mockCallRevert" => p.mocks = true
+        "prank" | "startPrank" | "stopPrank" => p.prank = .None
+        _ => ()
+    }
+    // What these give may depend on the inputs though what they are given does not.
+    if name == "getBlockTimestamp" { return if p.clock == 0 || is_fixed(p.terms, p.clock) { [] } else { cells_of(p.clock) } }
+    if cells.is_empty() && name != "warp" && name != "store" && name != "load" { return [] }
     let args: Vec<u32> = []
     for i in 0..3 {
         let w = word_term(mut p, cells, data, 4 + 32 * i)
@@ -280,6 +313,10 @@ priv fn shadow_cheat(mut p: Shadow, f: Frame, site: u64, cells: [u64], data: [u8
             turn(mut p, far, site, true, .None)
         }
         "warp" => p.clock = a
+        "prank" | "startPrank" if called.inputs.name().starts_with("(address") => {
+            if called.inputs.name() != "(address)" { pin(mut p, b) }
+            if !is_fixed(p.terms, a) { p.prank = .Some((depth, a, name == "prank")) }
+        }
         "store" => {
             pin(mut p, a)
             pin(mut p, b)
@@ -298,6 +335,9 @@ priv fn shadow_cheat(mut p: Shadow, f: Frame, site: u64, cells: [u64], data: [u8
 }
 
 // ---- opcodes ----
+
+/// Whether what the contract is paid is an input.
+priv fn is_paid(p: Shadow) -> bool { p.sources.any { s => s.place is .Payment } }
 
 priv fn place_of(x: uint.U256) -> u64 { std.num.min(x.to_u64_saturating(), 1 << 40) }
 
@@ -354,8 +394,10 @@ priv fn follow(mut p: Shadow, mut g: Ghost, f: Frame, pc: u64, op: u8) {
                 out = hash_term(mut p.terms, words, len, stiletto.codec.keccak_word(padded(bytes, 0, len)))
             } else { pin_cells(mut p, cells) }
         }
+        0x33 => out = g.caller
         0x34 => out = g.value
         0x42 => out = p.clock
+        0x5a if p.strict => out = unsaid(mut p, uint.U256.from_u64(p.gas.saturating_sub(2)))
         0x35 => {
             pin(mut p, terms[0])
             if !g.creates { out = word_term(mut p, g.input, g.data, place_of(top(f, 0))) }
@@ -407,6 +449,11 @@ priv fn follow(mut p: Shadow, mut g: Ghost, f: Frame, pc: u64, op: u8) {
             let at = place_of(top(f, 1))
             p.steps += std.num.min(place_of(top(f, 2)), g.memory.len()) / 32
             let cells = take_cells(g.memory, at, place_of(top(f, 2)))
+            if p.prank is .Some(x) && x.0 == p.ghosts.len() {
+                lose(mut p, "a contract made by an account that depends on the inputs")
+                if x.2 { p.prank = .None }
+            }
+            if terms[0] != 0 && !is_fixed(p.terms, terms[0]) { lose(mut p, "a payment whose amount depends on the inputs") }
             p.next = .Some(Ghost { data: bytes_at(f, cells, at, place_of(top(f, 2))), input: cells, creates: true, value: terms[0] })
         }
         0xf1 | 0xf2 | 0xf4 | 0xfa => {
@@ -418,7 +465,9 @@ priv fn follow(mut p: Shadow, mut g: Ghost, f: Frame, pc: u64, op: u8) {
             // Handing memory to a call costs no gas, and copying its cells takes time.
             p.steps += std.num.min(len, g.memory.len()) / 32
             let cells = take_cells(g.memory, at, len)
+            if k == 3 && terms[2] != 0 && !is_fixed(p.terms, terms[2]) { lose(mut p, "a payment whose amount depends on the inputs") }
             let to = stiletto.codec.Address.from_word(top(f, 1))
+            if p.mocks && to != CHEATS && !cells.is_empty() { lose(mut p, "a call that vm.mockCall may answer") }
             let next = Ghost { value: if op == 0xf4 { g.value } else if k == 3 { terms[2] } else { 0 }, out_at: place_of(top(f, k + 2)), out_len: place_of(top(f, k + 3)) }
             if to == CHEATS && !p.names.is_empty() {
                 next.output = shadow_cheat(mut p, f, site, cells, padded(f.memory, at, std.num.min(len, 4096)))
@@ -427,6 +476,11 @@ priv fn follow(mut p: Shadow, mut g: Ghost, f: Frame, pc: u64, op: u8) {
             } else {
                 next.data = bytes_at(f, cells, at, len)
                 next.input = cells
+            }
+            if op == 0xf4 { next.caller = g.caller } else if p.prank is .Some(x) && x.0 == p.ghosts.len() && !(to == CHEATS && !p.names.is_empty()) {
+                if op != 0xf2 { next.caller = x.1 }
+                if k == 3 && !top(f, 2).is_zero() { lose(mut p, "a payment from an account that depends on the inputs") }
+                if x.2 { p.prank = .None }
             }
             p.next = .Some(next)
         }
@@ -437,6 +491,14 @@ priv fn follow(mut p: Shadow, mut g: Ghost, f: Frame, pc: u64, op: u8) {
             g.output = take_cells(g.memory, place_of(top(f, 0)), place_of(top(f, 1)))
         }
         0x50 => ()
+        0xa0 | 0xa1 | 0xa2 | 0xa3 | 0xa4 if p.reads_logs => {
+            let any_topic = false
+            for i in 2..pops { if terms[i] != 0 && !is_fixed(p.terms, terms[i]) { any_topic = true } }
+            if any_topic || !take_cells(g.memory, place_of(top(f, 0)), place_of(top(f, 1))).is_empty() { lose(mut p, "a log that a cheatcode looks at") }
+            for i in 0..2 { pin(mut p, terms[i]) }
+        }
+        // Asked only when a payment to the contract is among the inputs.
+        0x31 | 0x47 if p.strict && is_paid(p) => lose(mut p, "a balance, in a function that takes ether")
         // Balances, code and logs have no terms. Nothing follows from the data of a log.
         _ => if op < 0xa0 || op > 0xa4 { for i in 0..pops { pin(mut p, terms[i]) } }
     }
@@ -452,7 +514,7 @@ priv fn bytes_at(f: Frame, cells: [u64], at: u64, len: u64) -> Vec<u8> {
 
 impl Probe for Shadow {
     fn wants_steps() -> bool { true }
-    fn step(mut p: Self, f: Frame, pc: u64, op: u8, _gas: u64, _depth: u64) {
+    fn step(mut p: Self, f: Frame, pc: u64, op: u8, gas: u64, _depth: u64) {
         if p.over || p.wrong { return }
         let .Some(g) = p.ghosts.try_pop() else { return }
         let n = g.stack.len()
@@ -461,6 +523,8 @@ impl Probe for Shadow {
         if n != f.stack.len() || (n > 0 && g.stack[n - 1] != 0 && term_at(p.terms, g.stack[n - 1]).value != f.stack[n - 1]) { p.wrong = true } else if p.steps > MAX_SHADOW_STEPS || p.terms.list.len() > MAX_TERMS { p.over = true } else {
             // Kept until here only to be compared.
             if n > 0 && is_fixed(p.terms, g.stack[n - 1]) { g.stack[n - 1] = 0 }
+            p.op = op
+            p.gas = gas
             follow(mut p, mut g, f, pc, op)
         }
         p.ghosts.push(g)
@@ -485,7 +549,15 @@ impl Probe for Shadow {
             return
         }
         // Cheatcodes may replace what a failed call gives, so nothing of that is followed.
-        let cells: Vec<u64> = if ok && !g.creates { g.output } else { [] }
+        let made = ok && g.creates
+        if p.strict && made && !g.output.is_empty() { lose(mut p, "a contract whose code depends on the inputs") }
+        // To its caller, a call that failed as it should looks like one that gave zeros.
+        let meant = p.refusal is .Some(r) && r.0 + 1 == p.ghosts.len()
+        if meant {
+            if !ok && !g.output.is_empty() && (p.refusal is .Some(r) && r.1) { lose(mut p, "what a call that should fail says") }
+            p.refusal = .None
+        }
+        let cells: Vec<u64> = if (ok || (p.strict && !meant)) && !made { g.output } else { [] }
         let len = if ok { std.num.min(g.out_len, o.output.len()) } else { g.out_len }
         let .Some(parent) = p.ghosts.try_pop() else { return }
         put_cells(mut parent.memory, g.out_at, cells, 0, len)

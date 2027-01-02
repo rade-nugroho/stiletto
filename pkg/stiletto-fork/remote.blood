@@ -122,4 +122,5 @@ pub layer Remote(url: str, pin: Pin, cache: Option<str>, plan: Plan): stiletto.e
         let b = Shared.with_mutex(state) { mut c => read_through(mut c, key_of(pin, 2, uint.U256.from_u64(number).to_be_bytes(), b"")) { => fetch_hash(url, number)? }? }
         stiletto.codec.B256.from_slice(b)
     }
+    fn beyond(asked: stiletto.evm.Beyond) -> stiletto.evm.Told { stiletto.evm.refused(asked) }
 }

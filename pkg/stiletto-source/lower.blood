@@ -1,0 +1,988 @@
+namespace stiletto.source
+
+// A function as a graph of steps: what it reads, writes, calls and tests, in the order in which that happens, with its
+// modifiers around it and with the functions that a call really reaches in the contract being looked at.
+
+@derive(Copy, Eq, Show)
+pub enum Deed {
+    Read, Write
+    /// A call to another contract.
+    Outside
+    /// A call to a function of the same contract or of a library.
+    Inner
+    /// From here on a test has gone one way.
+    Known
+    Emit
+    /// msg.value is read.
+    Paid
+    /// A lock known by its modifier's name is taken, or given back.
+    Lock, Unlock
+    /// Arithmetic or a conversion that may lose bits.
+    Loose
+    /// A signature is checked.
+    Signed
+}
+
+pub struct Act {
+    pub deed: Deed
+    pub node: u32
+    pub cell: u32 = 0
+    /// What is written, called, lost or signed.
+    pub value: Origin = Origin {}
+    pub key: Origin = Origin {}
+    pub inside: bool = false
+    /// Written as it is, and not added to what was there; or appended to an array.
+    pub plain: bool = false
+    pub push: bool = false
+    /// The function called, as a place in `Ctx.sums`.
+    pub callee: u32 = 0
+    pub args: Vec<Val> = []
+    /// For a call outside: how, such as `external` or `barecall`; and for that and what may be lost, its name.
+    pub how: str = ""
+    pub name: str = ""
+    /// How much ether goes with the call; not ZERO when some may.
+    pub ether: Origin = Origin { flags: 1048576 }
+    /// The test: about the sender, these parameters, these variables and these cells.
+    pub asked: bool = false
+    pub about: u64 = 0
+    pub vars: u64 = 0
+    pub cells: Vec<u32> = []
+    /// The test: whether it is for oneself, by a signature or a proof; and of something stored.
+    pub mine: bool = false
+    pub stored: bool = false
+    /// For a function called, its names for cells and this function's.
+    pub moves: Vec<Move> = []
+    /// Where the calls outside that it makes begin in this function's list of them.
+    pub first: u32 = 0
+}
+
+/// A cell that a function knows by a parameter, and what its caller knows it by, with the keys the caller found it with.
+@derive(Copy)
+pub struct Move { pub from: u32, pub to: u32, pub key: Origin = Origin {} }
+
+pub struct Edge { pub to: u32, pub back: bool = false }
+pub struct Block { pub acts: Vec<Act> = [], pub next: Vec<Edge> = [] }
+
+/// A loop: its blocks, and the stored arrays whose length ends it.
+pub struct Loop { pub node: u32, pub first: u32, pub last: u32, pub lists: Vec<u32> = [] }
+
+pub struct Lowered {
+    pub f: u32
+    pub blocks: Vec<Block> = []
+    pub loops: Vec<Loop> = []
+    pub results: Vec<Option<Val>> = []
+    /// A zero signer is refused, or cannot pass.
+    pub signer_tested: bool = false
+    /// Ways it rounds.
+    pub up: bool = false
+    pub down: bool = false
+
+    priv now: u32 = 0
+    priv exit: u32 = 1
+    priv layer: u64 = 0
+    priv mods: Vec<u32> = []
+    priv outs: Vec<(u32, u32)> = []
+    priv unchecked: bool = false
+    priv log: Vec<u32> = []
+    priv known: std.BTreeMap<u32, u32> = std.BTreeMap.new()
+    priv vals: Vec<Option<Val>> = []
+    priv last: Vec<Val> = []
+    priv signer_with: u64 = 0
+    priv zeroed: u64 = 0
+}
+
+/// One contract with all it inherits, while it is looked at.
+pub struct Ctx {
+    pub me: u32
+    pub line: Vec<u32>
+    pub cells: Cells = Cells {}
+    pub sums: Vec<Summary> = []
+    pub findings: Vec<Finding> = []
+    /// Work left, for all contracts together.
+    pub fuel: u64
+    pub partial: bool = false
+    priv best: std.BTreeMap<u32, u32> = std.BTreeMap.new()
+    priv sum_of: std.BTreeMap<u32, u32> = std.BTreeMap.new()
+    /// CHAIN and SELF for variables that have them in them.
+    priv traits: std.BTreeMap<u32, u32> = std.BTreeMap.new()
+    priv deep: u64 = 0
+}
+
+/// Nested calls and syntax together; the stack has room for more.
+priv const DEEP: u64 = 600
+
+pub fn Ctx.new(m: Model, c: Contract, fuel: u64) -> Ctx {
+    let x = Ctx { me: c.node, line: c.line.clone(), fuel, sums: [Summary { f: NONE }] }
+    for b in c.line {
+        for kind in [Kind.Function, Kind.Modifier] {
+            for f in m.own(b, kind) {
+                let key = m.key(f)
+                // The nearest wins, unless it has no body and a further one has.
+                let old = x.best.get_cloned(key)
+                if old is .None || m.tree.kid(old ?? NONE, .Body) == NONE { x.best.insert(key, f) }
+            }
+        }
+    }
+    x
+}
+
+/// The function that a call to `f` runs in this contract.
+pub fn Ctx.really(c: Ctx, m: Model, f: u32) -> u32 {
+    if !c.line.contains(m.tree.above(f, .Contract)) { return f }
+    c.best.get_cloned(m.key(f)) ?? f
+}
+
+/// The function `super.f` means in a base contract.
+pub fn Ctx.next_up(c: Ctx, m: Model, f: u32, from: u32) -> u32 {
+    let i = c.line.index_of(from) catch { _ => return f }
+    for k in i + 1..c.line.len() {
+        for x in m.own(c.line[k], .Function) { if m.key(x) == m.key(f) && m.tree.kid(x, .Body) != NONE { return x } }
+    }
+    f
+}
+
+pub fn Ctx.spend(mut c: Ctx, n: u64) -> bool {
+    if c.fuel < n { c.fuel = 0; c.partial = true; return false }
+    c.fuel -= n
+    true
+}
+
+pub fn Ctx.note(mut c: Ctx, kind: str, node: u32, f: u32) {
+    if !(c.findings.any { x => x.kind == kind && x.node == node }) { c.findings.push(Finding { kind: kind.clone(), node, function: f }) }
+}
+
+// ---- the graph ----
+
+pub fn Lowered.block(mut l: Lowered) -> u32 {
+    l.blocks.push(Block {})
+    (l.blocks.len() - 1).to_u32()
+}
+
+pub fn Lowered.go(mut l: Lowered, to: u32) { let at = l.now; l.blocks[at.to_u64()].next.push(Edge { to }) }
+pub fn Lowered.back(mut l: Lowered, to: u32) { let at = l.now; l.blocks[at.to_u64()].next.push(Edge { to, back: true }) }
+
+/// What follows is never reached from here.
+pub fn Lowered.stop(mut l: Lowered) { l.now = l.block() }
+
+pub fn Lowered.act(mut l: Lowered, move a: Act) { let at = l.now; l.blocks[at.to_u64()].acts.push(a) }
+
+pub fn Lowered.read(mut l: Lowered, node: u32, cell: u32) {
+    l.log.push(cell)
+    l.act(Act { deed: .Read, node, cell })
+}
+
+priv fn bit(i: u32) -> u64 { 1u64 << std.num.min(i, 63).to_u64() }
+
+pub fn Lowered.local(mut l: Lowered, decl: u32) -> u32 {
+    if l.known.get_cloned(decl) is .Some(i) { return i }
+    let i = l.vals.len().to_u32()
+    l.vals.push(.None)
+    l.known.insert(decl, i)
+    i
+}
+
+pub fn Lowered.put(mut l: Lowered, decl: u32, v: Val) {
+    let i = l.local(decl).to_u64()
+    l.vals[i] = .Some(if l.vals[i] is .Some(old) { old.join(v) } else { v })
+}
+
+/// Turns a function into a graph. Local variables may be used in a loop before the line that sets them, so this is
+/// done again until what is known of them stays the same.
+pub fn Ctx.lower(mut c: Ctx, m: Model, f: u32) -> Lowered {
+    let vals: Vec<Option<Val>> = []
+    let known: std.BTreeMap<u32, u32> = std.BTreeMap.new()
+    let pass: u64 = 0
+    while true {
+        let l = Lowered { f, mods: m.tree.kids(f, .Modifiers), vals: vals.clone(), known: known.clone() }
+        let entry = l.block()
+        let exit = l.block()
+        l.now = entry
+        l.exit = exit
+        let params = m.tree.params(f)
+        for i in 0..params.len() {
+            let p = params[i]
+            let o = if i < 64 { Origin { same: 1u64 << i, from: 1u64 << i } } else { Origin {} }
+            let cell = if m.tree.has(p, STORAGE) { c.cells.number(Cell { root: p }) } else { NONE }
+            let n = l.local(p)
+            l.put(p, Val { o, cell, vars: bit(n), bits: bits_of(m.tree.nodes[p.to_u64()].ty) })
+        }
+        c.layer(m, mut l, 0)
+        l.go(exit)
+        let results = m.tree.results(f)
+        for i in 0..results.len() {
+            // Results with a name are returned at the end without a word.
+            if !m.tree.nodes[results[i].to_u64()].name.is_empty() {
+                let v = c.variable(m, mut l, results[i])
+                l.give(i, v)
+            }
+        }
+        if l.signer_with & l.zeroed != 0 { l.signer_tested = true }
+        pass += 1
+        if pass >= 4 || std.slice.eq(l.vals.view_of(), vals.view_of()) { return l }
+        vals = l.vals.clone()
+        known = l.known.clone()
+    }
+    Lowered { f }
+}
+
+pub fn Lowered.give(mut l: Lowered, i: u64, v: Val) {
+    while l.results.len() <= i { l.results.push(.None) }
+    l.results[i] = .Some(if l.results[i] is .Some(old) { old.join(v) } else { v })
+}
+
+priv fn bits_of(ty: str) -> u64 {
+    if whole_bits(ty) is .Some(b) { return b.0 }
+    if ty.starts_with("enum") || ty == "bool" { 8 } else if ty.starts_with("address") || ty.starts_with("contract") { 160 } else { 256 }
+}
+
+// ---- statements ----
+
+/// The function's body inside what is left of its modifiers.
+pub fn Ctx.layer(mut c: Ctx, m: Model, mut l: Lowered, i: u64) {
+    if i >= l.mods.len() {
+        let body = m.tree.kid(l.f, .Body)
+        if body != NONE { c.statement(m, mut l, body) }
+        return
+    }
+    let use = l.mods[i]
+    let named = m.tree.kid(use, .Expression)
+    let to = if named == NONE { NONE } else { m.tree.nodes[named.to_u64()].to }
+    let args: Vec<Val> = []
+    for a in m.tree.kids(use, .Args) { args.push(c.expr(m, mut l, a)) }
+    // A base contract's constructor runs on its own.
+    if !m.tree.is(to, .Modifier) {
+        let name = if named == NONE { "" } else { m.tree.nodes[named.to_u64()].name.clone() }
+        if guards_by_name(name) { l.act(Act { deed: .Known, node: use, asked: true }) }
+        if locks_by_name(name) { l.act(Act { deed: .Lock, node: use }) }
+        c.layer(m, mut l, i + 1)
+        return
+    }
+    let x = c.really(m, to)
+    let params = m.tree.params(x)
+    for k in 0..std.num.min(params.len(), args.len()) { l.put(params[k], args[k]) }
+    let name = m.tree.nodes[x.to_u64()].name.clone()
+    if guards_by_name(name) { l.act(Act { deed: .Known, node: use, asked: true }) }
+    let lock = locks_by_name(name)
+    if lock { l.act(Act { deed: .Lock, node: use }) }
+    let after = l.block()
+    let exit = std.mem.replace(mut l.exit, after)
+    let layer = std.mem.replace(mut l.layer, i + 1)
+    let body = m.tree.kid(x, .Body)
+    if body != NONE { c.statement(m, mut l, body) }
+    l.go(after)
+    l.now = after
+    l.exit = exit
+    l.layer = layer
+    if lock { l.act(Act { deed: .Unlock, node: use }) }
+}
+
+/// Locks that are made in ways too odd to be seen for what they are.
+priv fn locks_by_name(name: str) -> bool {
+    let s = std.text.ascii_lower_str(name)
+    s.contains("nonreentran") || s.contains("noreentran") || s.contains("reentrancyguard") || s == "lock" || s == "mutex" || s == "locked"
+}
+
+/// Checks of the sender that go through other contracts or assembly.
+priv fn guards_by_name(name: str) -> bool {
+    for no in ["onlyInit", "onlyProxy", "onlyDeleg", "onlyOnce", "onlyWhen", "onlyIf", "onlyValid", "onlyAfter", "onlyBefore", "onlyDuring", "onlyActive", "onlyNot", "onlyExisting"] { if name.starts_with(no) { return false } }
+    name.starts_with("only") || name.starts_with("auth") || name.starts_with("requiresAuth") || name == "restricted" || name == "governance" || name == "ifAdmin"
+}
+
+pub fn Ctx.statements(mut c: Ctx, m: Model, mut l: Lowered, n: u32) {
+    for s in m.tree.kids(n, .Statements) { c.statement(m, mut l, s) }
+}
+
+pub fn Ctx.statement(mut c: Ctx, m: Model, mut l: Lowered, n: u32) {
+    if c.deep > DEEP { c.partial = true; return }
+    if !c.spend(1) { return }
+    c.deep += 1
+    let t = m.tree.nodes[n.to_u64()]
+    match t.kind {
+        .Block => c.statements(m, mut l, n)
+        .Unchecked => {
+            let old = std.mem.replace(mut l.unchecked, true)
+            c.statements(m, mut l, n)
+            l.unchecked = old
+        }
+        .If => {
+            let yes = l.block()
+            let no = l.block()
+            let after = l.block()
+            c.condition(m, mut l, m.tree.kid(n, .Condition), yes, no)
+            l.now = yes
+            c.statement(m, mut l, m.tree.kid(n, .True))
+            l.go(after)
+            l.now = no
+            let other = m.tree.kid(n, .False)
+            if other != NONE { c.statement(m, mut l, other) }
+            l.go(after)
+            l.now = after
+        }
+        .For | .While | .DoWhile => c.repeat(m, mut l, n, t.kind)
+        .Return => {
+            let e = m.tree.kid(n, .Expression)
+            if e != NONE {
+                let count = m.tree.results(l.f).len()
+                let v = c.returned(m, mut l, e, count)
+                // A modifier returns nothing.
+                for i in 0..v.len() { l.give(i, v[i]) }
+            }
+            let to = l.exit
+            l.go(to)
+            l.stop()
+        }
+        .Declare => {
+            let names = m.tree.kids(n, .Declarations)
+            let e = m.tree.kid(n, .Expression)
+            if e != NONE {
+                if names.len() == 1 {
+                    let v = if m.tree.has(names[0], STORAGE) { c.place(m, mut l, e) } else { c.expr(m, mut l, e) }
+                    l.put(names[0], if m.tree.has(names[0], STORAGE) { v } else { narrowed(v, m.tree.nodes[names[0].to_u64()].ty) })
+                } else {
+                    let v = c.returned(m, mut l, e, names.len())
+                    for i in 0..names.len() { if m.tree.is(names[i], .Variable) { l.put(names[i], v[i]) } }
+                }
+            }
+        }
+        .Do => { let _ = c.expr(m, mut l, m.tree.kid(n, .Expression)) }
+        .Emit => {
+            let _ = c.expr(m, mut l, m.tree.kid(n, .Expression))
+            l.act(Act { deed: .Emit, node: n })
+        }
+        .Revert => {
+            let _ = c.expr(m, mut l, m.tree.kid(n, .Expression))
+            l.stop()
+        }
+        .Try => {
+            let _ = c.expr(m, mut l, m.tree.kid(n, .Expression))
+            let from = l.now
+            let got = l.last.clone()
+            let after = l.block()
+            for k in m.tree.kids(n, .Clauses) {
+                let b = l.block()
+                l.blocks[from.to_u64()].next.push(Edge { to: b })
+                l.now = b
+                let params = m.tree.params(k)
+                for i in 0..params.len() { l.put(params[i], if i < got.len() { got[i] } else { Val { o: Origin { flags: OUTSIDE } } }) }
+                c.statement(m, mut l, m.tree.kid(k, .Body))
+                l.go(after)
+            }
+            l.now = after
+        }
+        .Placeholder => {
+            let i = l.layer
+            // The rest returns to here.
+            let after = l.block()
+            let exit = std.mem.replace(mut l.exit, after)
+            let old = std.mem.replace(mut l.unchecked, false)
+            c.layer(m, mut l, i)
+            l.unchecked = old
+            l.go(after)
+            l.now = after
+            l.exit = exit
+            l.layer = i
+        }
+        .Assembly => c.assembly(m, mut l, n)
+        .Break | .Continue => {
+            if l.outs.len() > 0 {
+                let to = l.outs[l.outs.len() - 1]
+                if t.kind == .Break { l.go(to.1) } else { l.go(to.0) }
+            }
+            l.stop()
+        }
+        _ => { let _ = c.expr(m, mut l, n) }
+    }
+    c.deep -= 1
+}
+
+pub fn Ctx.repeat(mut c: Ctx, m: Model, mut l: Lowered, n: u32, kind: Kind) {
+    let init = m.tree.kid(n, .Init)
+    if init != NONE { c.statement(m, mut l, init) }
+    // What comes after the loop is no part of it.
+    let after = l.block()
+    let first = l.block()
+    let body = l.block()
+    let step = l.block()
+    l.go(if kind == .DoWhile { body } else { first })
+    l.now = first
+    let lists: Vec<u32> = []
+    let e = m.tree.kid(n, .Condition)
+    if e == NONE { l.go(body) } else {
+        c.condition(m, mut l, e, body, after)
+        // `i < list.length`, or a local variable that holds the length.
+        for i in e.to_u64()..m.tree.nodes[e.to_u64()].end.to_u64() {
+            let x = m.tree.nodes[i]
+            if x.kind != .Name && x.kind != .Member { continue }
+            let v = if x.kind == .Member && x.name == "length" { Val { o: Origin { flags: LENGTH }, cell: c.place_quietly(m, mut l, m.tree.kid(i.to_u32(), .Expression)) } } else if m.tree.is(x.to, .Variable) && l.known.get_cloned(x.to) is .Some(k) { l.vals[k.to_u64()] ?? Val {} } else { continue }
+            if v.o.is(LENGTH) && v.cell != NONE && !v.o.is(CALLER) && v.o.same | v.o.from == 0 && !lists.contains(v.cell) { lists.push(v.cell) }
+        }
+    }
+    l.outs.push((step, after))
+    l.now = body
+    c.statement(m, mut l, m.tree.kid(n, .Body))
+    l.go(step)
+    l.now = step
+    let s = m.tree.kid(n, .Step)
+    if s != NONE { c.statement(m, mut l, s) }
+    l.back(first)
+    let _ = l.outs.try_pop()
+    l.loops.push(Loop { node: n, first, last: l.blocks.len().to_u32(), lists })
+    l.now = after
+}
+
+/// The cell of a place, without noting that it is read.
+pub fn Ctx.place_quietly(mut c: Ctx, m: Model, mut l: Lowered, n: u32) -> u32 {
+    let at = l.now
+    let count = l.blocks[at.to_u64()].acts.len()
+    let log = l.log.len()
+    let v = c.place(m, mut l, n)
+    let now = l.now.to_u64()
+    if l.now == at { l.blocks[now].acts.truncate(count) }
+    l.log.truncate(log)
+    v.cell
+}
+
+/// As many values as are wanted from one expression.
+pub fn Ctx.returned(mut c: Ctx, m: Model, mut l: Lowered, e: u32, count: u64) -> Vec<Val> {
+    let out: Vec<Val> = []
+    let parts = m.tree.kids(e, .Components)
+    if m.tree.is(e, .Tuple) && parts.len() == count && count > 1 {
+        for p in parts { out.push(if m.tree.is(p, .Nothing) { Val {} } else { c.expr(m, mut l, p) }) }
+        return out
+    }
+    l.last.clear()
+    // A pointer is returned as one.
+    let results = m.tree.results(l.f)
+    let v = if count == 1 && results.len() == 1 && m.tree.has(results[0], STORAGE) { c.place(m, mut l, e) } else { c.expr(m, mut l, e) }
+    if count == 1 { return [v] }
+    for i in 0..count { out.push(if m.tree.is(e, .Call) && i < l.last.len() { l.last[i] } else { v }) }
+    out
+}
+
+/// Assembly is not followed: what it touches is taken from the variables it names and the instructions in it.
+pub fn Ctx.assembly(mut c: Ctx, m: Model, mut l: Lowered, n: u32) {
+    let x = m.tree.nodes[n.to_u64()]
+    let ops: std.BTreeSet<str> = std.BTreeSet.new()
+    let calls: Vec<(u32, str)> = []
+    for i in n.to_u64()..x.end.to_u64() {
+        if m.tree.nodes[i].kind != .YulCall { continue }
+        let f = m.tree.kid(i.to_u32(), .Expression)
+        if f == NONE { continue }
+        let name = m.tree.nodes[f.to_u64()].name.clone()
+        if name == "call" || name == "callcode" || name == "delegatecall" || name == "staticcall" { calls.push((i.to_u32(), name.clone())) }
+        let _ = ops.insert(name)
+    }
+    let all = Val { o: Origin { flags: FIXED } }
+    for d in x.links {
+        if !m.tree.is(d.to_u32(), .Variable) { continue }
+        let v = c.variable(m, mut l, d.to_u32())
+        if v.cell != NONE {
+            if ops.contains("sload") || ops.contains("tload") { l.read(n, v.cell) }
+            if ops.contains("sstore") || ops.contains("tstore") { l.act(Act { deed: .Write, node: n, cell: v.cell }) }
+        }
+        all = all.join(v.made())
+    }
+    for p in [("timestamp", TIME), ("number", TIME), ("chainid", CHAIN), ("address", SELF), ("keccak256", HASHED), ("calldataload", CALLER), ("call", OUTSIDE), ("staticcall", OUTSIDE), ("sload", STORED), ("sstore", COUNTER)] {
+        if ops.contains(p.0) { all.o.flags = (all.o.flags | p.1) & ~FIXED }
+    }
+    for k in calls {
+        let to = m.tree.kids(k.0, .Args)
+        let target = all.o
+        // call(gas, address, ...)
+        if to.len() > 1 && m.tree.is(to[1], .YulName) {
+            for d in x.links { if m.tree.is(d.to_u32(), .Variable) && m.tree.nodes[d].name == m.tree.nodes[to[1].to_u64()].name { target = c.variable(m, mut l, d.to_u32()).o } }
+        }
+        // A contract that is part of the chain.
+        if to.len() > 1 && m.tree.is(to[1], .YulLiteral) { target = Origin { flags: FIXED } }
+        let ether = if k.1 == "call" && to.len() > 2 && !m.tree.is(to[2], .YulLiteral) { Origin {} } else { Origin { flags: ZERO } }
+        l.act(Act { deed: .Outside, node: k.0, value: target, how: if k.1 == "staticcall" { "view" } else { "bare${k.1}" }, name: k.1.clone(), ether })
+    }
+    for d in x.links {
+        // Any of them may have been set here.
+        if m.tree.is(d.to_u32(), .Variable) && !m.tree.has(d.to_u32(), STATE) && !m.tree.has(d.to_u32(), STORAGE) { l.put(d.to_u32(), all) }
+    }
+    let asks = ops.contains("caller") && ops.contains("revert") && ops.contains("sload")
+    l.act(Act { deed: .Known, node: n, asked: asks, vars: all.vars })
+    for i in 0..5u64 { if ops.contains("log$i") { l.act(Act { deed: .Emit, node: n }); break } }
+}
+
+// ---- tests ----
+
+/// Goes to `yes` or `no`, in the order in which `&&` and `||` look at their parts.
+pub fn Ctx.condition(mut c: Ctx, m: Model, mut l: Lowered, n: u32, yes: u32, no: u32) {
+    if n == NONE || c.deep > DEEP { l.go(yes); l.go(no); return }
+    c.deep += 1
+    defer { c.deep -= 1 }
+    let x = m.tree.nodes[n.to_u64()]
+    if x.kind == .Unary && x.name == "!" { return c.condition(m, mut l, m.tree.kid(n, .Expression), no, yes) }
+    let inner = m.tree.kids(n, .Components)
+    if x.kind == .Tuple && inner.len() == 1 { return c.condition(m, mut l, inner[0], yes, no) }
+    if x.kind == .Binary && (x.name == "&&" || x.name == "||") {
+        let next = l.block()
+        if x.name == "&&" { c.condition(m, mut l, m.tree.kid(n, .Left), next, no) } else { c.condition(m, mut l, m.tree.kid(n, .Left), yes, next) }
+        l.now = next
+        return c.condition(m, mut l, m.tree.kid(n, .Right), yes, no)
+    }
+    l.log.clear()
+    let v = answer(c.expr(m, mut l, n))
+    if v.o.is(ORIGIN) { c.note("tx-origin", n, l.f) }
+    let cells = l.log.clone()
+    let from = l.now
+    for way in [true, false] {
+        let b = l.block()
+        l.blocks[from.to_u64()].next.push(Edge { to: b })
+        l.now = b
+        let meant = way != v.o.is(NOT)
+        l.act(Act { deed: .Known, node: n, asked: meant && v.o.is(ASKED), about: if meant { v.o.about } else { 0 }, vars: v.vars, cells: cells.clone(), mine: meant && v.o.is(MINE), stored: v.o.is(STORED) })
+        l.go(if way { yes } else { no })
+    }
+}
+
+/// A yes or no that was looked up under somebody is an answer about them.
+priv fn answer(v: Val) -> Val {
+    let o = v.o
+    if o.is(KEYED) { o.flags |= ASKED }
+    o.about |= o.keyed
+    Val { o, ..v }
+}
+
+// ---- expressions ----
+
+priv fn narrowed(v: Val, ty: str) -> Val { Val { bits: std.num.min(v.bits, bits_of(ty)), ..v } }
+
+/// The size of a constant, when it is written out.
+priv fn constant_bits(t: Tree, d: u32) -> u64 {
+    let v = t.kid(d, .Value)
+    let room = bits_of(t.nodes[d.to_u64()].ty)
+    if v == NONE || !t.nodes[v.to_u64()].ty.starts_with("int_const ") { return room }
+    let k = uint.U256.parse_dec(t.nodes[v.to_u64()].ty[10..]) catch { _ => return room }
+    k.bit_len()
+}
+
+/// What a variable holds, or stands for.
+pub fn Ctx.variable(mut c: Ctx, m: Model, mut l: Lowered, d: u32) -> Val {
+    let x = m.tree.nodes[d.to_u64()]
+    if x.flags & STATE != 0 {
+        let traits = c.traits_of(m, d)
+        if x.flags & (CONSTANT | IMMUTABLE) != 0 { return Val { o: Origin { flags: FIXED | traits }, bits: constant_bits(m.tree, d) } }
+        return Val { o: Origin { flags: STORED | traits }, cell: c.cells.number(Cell { root: d }), bits: bits_of(x.ty) }
+    }
+    // A constant outside of any contract.
+    if x.flags & CONSTANT != 0 { return Val { o: Origin { flags: FIXED }, bits: constant_bits(m.tree, d) } }
+    let i = l.local(d)
+    let v = l.vals[i.to_u64()] ?? Val {}
+    if x.flags & STORAGE != 0 && v.cell == NONE {
+        let named = m.tree.named_type(d)
+        v.cell = c.cells.number(Cell { root: if named == NONE { d } else { named } })
+        v.o.flags |= STORED
+    }
+    v.vars |= bit(i)
+    v.o.flags |= told(x.name)
+    v
+}
+
+/// Whether the chain's id or the contract's address is in a variable.
+pub fn Ctx.traits_of(mut c: Ctx, m: Model, d: u32) -> u32 {
+    if c.traits.get_cloned(d) is .Some(f) { return f }
+    let f: u32 = 0
+    for i in d.to_u64()..m.tree.nodes[d.to_u64()].end.to_u64() {
+        let y = m.tree.nodes[i]
+        if y.kind == .Member && y.name == "chainid" { f |= CHAIN }
+        if y.kind == .Name && y.name == "this" { f |= SELF }
+    }
+    f |= told(m.tree.nodes[d.to_u64()].name)
+    c.traits.insert(d, f)
+    f
+}
+
+/// Taken at its word: a domain separator is there to hold the chain and the contract.
+priv fn told(name: str) -> u32 {
+    let s = std.text.ascii_lower_str(name)
+    if s.contains("domain") { CHAIN | SELF } else if s.contains("chainid") || s.contains("chain_id") { CHAIN } else { 0 }
+}
+
+/// The storage an expression stands for. Keys on the way are worked out; the storage itself is not read.
+pub fn Ctx.place(mut c: Ctx, m: Model, mut l: Lowered, n: u32) -> Val {
+    if n == NONE || c.deep > DEEP { return Val {} }
+    c.deep += 1
+    defer { c.deep -= 1 }
+    let x = m.tree.nodes[n.to_u64()]
+    match x.kind {
+        .Name => if m.tree.is(x.to, .Variable) { c.variable(m, mut l, x.to) } else { c.value(m, mut l, n) }
+        .Tuple => {
+            let parts = m.tree.kids(n, .Components)
+            if parts.len() == 1 { c.place(m, mut l, parts[0]) } else { c.value(m, mut l, n) }
+        }
+        .Member => {
+            let base = m.tree.kid(n, .Expression)
+            if m.tree.is(x.to, .Variable) && m.tree.has(x.to, STATE) { return c.variable(m, mut l, x.to) }
+            if !m.tree.is(x.to, .Variable) || base == NONE { return c.value(m, mut l, n) }
+            let v = c.place(m, mut l, base)
+            v.bits = bits_of(x.ty)
+            v.o.flags |= told(x.name)
+            if v.cell == NONE { return v }
+            let cell = c.cells.all[v.cell.to_u64()]
+            if cell.field == NONE { v.cell = c.cells.number(Cell { root: cell.root, field: x.to }) }
+            v
+        }
+        .Index => {
+            let v = c.place(m, mut l, m.tree.kid(n, .Base))
+            let i = m.tree.kid(n, .Index)
+            if i == NONE { return v }
+            let key = c.expr(m, mut l, i)
+            v.bits = bits_of(x.ty)
+            if v.cell == NONE { return v }
+            v.inside = true
+            v.key = v.key.join(key.o)
+            if key.o.is(SENDER) { v.o.flags |= KEYED }
+            if key.o.is(ORIGIN) { v.o.flags |= ORIGIN }
+            v.o.flags &= ~LENGTH
+            v.o.keyed |= key.o.same
+            v
+        }
+        .Conditional | .Call => c.value(m, mut l, n)
+        _ => c.value(m, mut l, n)
+    }
+}
+
+/// What an expression gives. Storage that it stands for is read.
+pub fn Ctx.expr(mut c: Ctx, m: Model, mut l: Lowered, n: u32) -> Val {
+    if n == NONE || !c.spend(1) { return Val {} }
+    let kind = m.tree.nodes[n.to_u64()].kind
+    let v = if kind == .Name || kind == .Member || kind == .Index { c.place(m, mut l, n) } else { c.value(m, mut l, n) }
+    if v.cell != NONE && !v.o.is(LENGTH) {
+        let local = kind == .Name && !m.tree.has(m.tree.nodes[n.to_u64()].to, STATE) && !m.tree.has(m.tree.nodes[n.to_u64()].to, STORAGE)
+        if !local {
+            l.read(n, v.cell)
+            v.o = v.o.of(v.cell)
+        }
+    }
+    v
+}
+
+pub fn Ctx.value(mut c: Ctx, m: Model, mut l: Lowered, n: u32) -> Val {
+    if c.deep > DEEP { c.partial = true; return Val {} }
+    c.deep += 1
+    defer { c.deep -= 1 }
+    let x = m.tree.nodes[n.to_u64()]
+    match x.kind {
+        .Literal => literal(x)
+        .Name => if x.name == "now" { Val { o: Origin { flags: TIME }, bits: 40 } } else if x.name == "this" { Val { o: Origin { flags: SELF | FIXED } } } else { Val {} }
+        .Member => c.member(m, mut l, n)
+        .Range => c.expr(m, mut l, m.tree.kid(n, .Base))
+        .Call => c.call(m, mut l, n)
+        .Assign => c.assign(m, mut l, n)
+        .Unary => c.unary(m, mut l, n)
+        .Binary => c.binary(m, mut l, n)
+        .Conditional => {
+            let yes = l.block()
+            let no = l.block()
+            let after = l.block()
+            c.condition(m, mut l, m.tree.kid(n, .Condition), yes, no)
+            l.now = yes
+            let a = c.place_or_value(m, mut l, m.tree.kid(n, .True))
+            l.go(after)
+            l.now = no
+            let b = c.place_or_value(m, mut l, m.tree.kid(n, .False))
+            l.go(after)
+            l.now = after
+            a.join(b)
+        }
+        .Tuple => {
+            let out: Option<Val> = .None
+            for p in m.tree.kids(n, .Components) {
+                if m.tree.is(p, .Nothing) { continue }
+                let v = c.expr(m, mut l, p)
+                out = .Some(if out is .Some(o) { o.join(v) } else { v })
+            }
+            out ?? Val {}
+        }
+        // Statements can stand where a loop's parts do.
+        .Do | .Declare => { c.statement(m, mut l, n); Val {} }
+        _ => Val {}
+    }
+}
+
+/// A branch of `?:` may be storage pointed at, whose cell is wanted.
+pub fn Ctx.place_or_value(mut c: Ctx, m: Model, mut l: Lowered, n: u32) -> Val {
+    if n != NONE && m.tree.nodes[n.to_u64()].ty.contains(" storage ") { c.place(m, mut l, n) } else {
+        let v = c.expr(m, mut l, n)
+        Val { cell: NONE, ..v }
+    }
+}
+
+priv fn literal(x: Node) -> Val {
+    let v = Val { o: Origin { flags: FIXED } }
+    if x.sub == "number" {
+        // The type has the value, with units and exponents worked out.
+        let digits = if x.ty.starts_with("int_const ") { x.ty[10..].clone() } else { x.name.clone() }
+        let k = uint.U256.parse_dec(digits) catch { _ => return v }
+        v.bits = k.bit_len()
+        if k.is_zero() { v.o.flags |= ZERO }
+    }
+    v
+}
+
+pub fn Ctx.member(mut c: Ctx, m: Model, mut l: Lowered, n: u32) -> Val {
+    let x = m.tree.nodes[n.to_u64()]
+    let base = m.tree.kid(n, .Expression)
+    if base == NONE { return Val {} }
+    let b = m.tree.nodes[base.to_u64()]
+    if b.kind == .Name && (b.ty == "msg" || b.ty == "tx" || b.ty == "block") {
+        return match x.name {
+            "sender" => Val { o: Origin { flags: SENDER }, bits: 160 }
+            "value" => {
+                l.act(Act { deed: .Paid, node: n })
+                Val { o: Origin { flags: PAID | CALLER } }
+            }
+            "data" | "sig" => Val { o: Origin { flags: CALLER } }
+            "origin" => Val { o: Origin { flags: ORIGIN }, bits: 160 }
+            "timestamp" | "number" => Val { o: Origin { flags: TIME }, bits: 40 }
+            "difficulty" | "prevrandao" | "coinbase" => Val { o: Origin { flags: CHANCE } }
+            "chainid" => Val { o: Origin { flags: CHAIN } }
+            _ => Val {}
+        }
+    }
+    if m.tree.is(x.to, .EnumValue) { return Val { o: Origin { flags: FIXED }, bits: 8 } }
+    if b.ty.starts_with("type(") && (x.name == "max" || x.name == "min") { return Val { o: Origin { flags: FIXED }, bits: bits_of(x.ty) } }
+    if x.name == "length" {
+        let v = c.place(m, mut l, base)
+        if v.cell != NONE {
+            l.read(n, v.cell)
+            return Val { o: Origin { flags: STORED | LENGTH }, cell: v.cell, vars: v.vars }
+        }
+        return v.made()
+    }
+    let v = c.expr(m, mut l, base)
+    // A contract's own balance, a selector, or a field of something in memory.
+    if x.name == "balance" { Val { o: Origin { flags: OUTSIDE } } } else { narrowed(Val { o: v.o, vars: v.vars }, x.ty) }
+}
+
+pub fn Ctx.unary(mut c: Ctx, m: Model, mut l: Lowered, n: u32) -> Val {
+    let x = m.tree.nodes[n.to_u64()]
+    let e = m.tree.kid(n, .Expression)
+    match x.name {
+        "++" | "--" => {
+            let v = c.place(m, mut l, e)
+            if v.cell != NONE && !v.o.is(LENGTH) && (v.o.is(STORED) || c.cells.all[v.cell.to_u64()].root != NONE) && !c.is_local(m, e) {
+                l.read(n, v.cell)
+                l.act(Act { deed: .Write, node: n, cell: v.cell, value: Origin { flags: STORED }, key: v.key, inside: v.inside })
+                return Val { o: Origin { flags: STORED | COUNTER }, bits: v.bits }
+            }
+            v.made()
+        }
+        "delete" => {
+            let v = c.place(m, mut l, e)
+            if v.cell != NONE && !c.is_local(m, e) { l.act(Act { deed: .Write, node: n, cell: v.cell, value: Origin { flags: FIXED }, key: v.key, inside: v.inside, plain: true }) }
+            Val {}
+        }
+        "!" => {
+            let v = answer(c.expr(m, mut l, e))
+            v.o.flags ^= NOT
+            v
+        }
+        _ => c.expr(m, mut l, e).made()
+    }
+}
+
+/// A plain local variable, even when it holds the length of something stored.
+pub fn Ctx.is_local(c: Ctx, m: Model, e: u32) -> bool {
+    if !m.tree.is(e, .Name) { return false }
+    let to = m.tree.nodes[e.to_u64()].to
+    !m.tree.has(to, STATE)
+}
+
+pub fn Ctx.binary(mut c: Ctx, m: Model, mut l: Lowered, n: u32) -> Val {
+    let op = m.tree.nodes[n.to_u64()].name.clone()
+    if op == "&&" || op == "||" {
+        let yes = l.block()
+        let after = l.block()
+        c.condition(m, mut l, n, yes, after)
+        l.now = yes
+        l.go(after)
+        l.now = after
+        // Both sides have been looked at; what the whole says of the sender is seen where it decides.
+        let a = c.quiet(m, mut l, m.tree.kid(n, .Left))
+        let b = c.quiet(m, mut l, m.tree.kid(n, .Right))
+        if op == "||" && a.o.is(ASKED) != b.o.is(ASKED) { a.o.flags &= ~ASKED; b.o.flags &= ~ASKED }
+        return Val { o: a.o.join(b.o), vars: a.vars | b.vars }
+    }
+    let a = c.expr(m, mut l, m.tree.kid(n, .Left))
+    let b = c.expr(m, mut l, m.tree.kid(n, .Right))
+    c.combine(m, mut l, n, op, a, b, m.tree.kid(n, .Right))
+}
+
+/// An expression's value without its steps, which are in the graph already.
+pub fn Ctx.quiet(mut c: Ctx, m: Model, mut l: Lowered, n: u32) -> Val {
+    let at = l.now
+    l.now = l.block()
+    let v = answer(c.expr(m, mut l, n))
+    l.now = at
+    v
+}
+
+pub fn Ctx.combine(mut c: Ctx, m: Model, mut l: Lowered, n: u32, op: str, a: Val, b: Val, right: u32) -> Val {
+    let o = a.o.join(b.o).made()
+    let out = Val { o, vars: a.vars | b.vars }
+    match op {
+        "==" | "!=" | "<" | ">" | "<=" | ">=" => {
+            if a.o.is(ORIGIN) != b.o.is(ORIGIN) && !a.o.is(SENDER) && !b.o.is(SENDER) && !a.o.is(FIXED) && !b.o.is(FIXED) { c.note("tx-origin", n, l.f) }
+            let zero = a.o.is(ZERO) || b.o.is(ZERO)
+            if a.o.is(SIGNER) || b.o.is(SIGNER) {
+                let other = if a.o.is(SIGNER) { b } else { a }
+                if zero || other.o.is(SENDER) { l.signer_tested = true }
+                l.signer_with |= other.vars
+            }
+            // `amount > 0` sets no limit.
+            if zero { l.zeroed |= out.vars; out.vars = 0 }
+            out.o = Origin { flags: o.flags & ~(CALLER | DIVIDED), from: o.from, near: o.near, far: o.far }
+            if op == "==" || op == "!=" {
+                let who = Origin {}
+                for p in [(a, b), (b, a)] {
+                    // The sender against somebody; against what the sender gave it only means "for yourself".
+                    if p.0.o.is(SENDER) && !p.1.o.is(CALLER) && !p.1.o.is(ZERO) && p.1.o.same == 0 { who.flags |= ASKED }
+                    if p.0.o.is(SENDER) && (p.1.o.is(CALLER) || p.1.o.same != 0) { who.flags |= MINE }
+                    if !p.1.o.is(ZERO) && !p.1.o.is(CALLER) { who.about |= p.0.o.same }
+                    // `wards[msg.sender] == 1`.
+                    if p.1.o.is(FIXED) && !p.1.o.is(ZERO) {
+                        if p.0.o.is(KEYED) { who.flags |= ASKED }
+                        who.about |= p.0.o.keyed
+                    }
+                }
+                if op == "!=" { who.flags |= NOT }
+                out.o = out.o.join(who)
+            }
+            out.bits = 1
+        }
+        "%" => {
+            if a.o.is(CHANCE) || a.o.is(HASHED) && a.o.is(TIME) || a.o.is(TIME) && (b.o.is(LENGTH) || b.o.is(FIXED) && b.bits < 6) { c.note("weak-randomness", n, l.f) }
+            out.bits = b.bits
+        }
+        "/" => {
+            // Scaled up before, as fixed-point numbers are, it keeps enough.
+            let scaled = a.o.is(SCALED) || a.o.is(FIXED) && a.bits > 30
+            out.o.flags = out.o.flags & ~DIVIDED | (if scaled { 0 } else { DIVIDED })
+            out.by = right
+            l.down = true
+            out.bits = if b.o.is(FIXED) && b.bits > 0 { a.bits - std.num.min(a.bits, b.bits - 1) } else { a.bits }
+        }
+        "&" => out.bits = std.num.min(a.bits, b.bits)
+        "|" | "^" => out.bits = std.num.max(a.bits, b.bits)
+        ">>" => {
+            out.bits = a.bits
+            if m.tree.is(right, .Literal) { out.bits = a.bits - std.num.min(a.bits, std.num.parse_u64(m.tree.nodes[right.to_u64()].name) ?? 0) }
+        }
+        "+" | "-" | "*" => {
+            if op == "*" {
+                for p in [(a, b, right), (b, a, m.tree.kid(n, .Left))] {
+                    if p.0.o.is(DIVIDED) && !(p.0.o.is(FIXED) && p.1.o.is(FIXED)) && p.0.by != NONE && !same_text(m.tree, p.0.by, p.2) && !l.keeps_rest(m, p.0.by) && p.1.bits > 1 && before(m.tree, p.0.by, n) { c.note("divide-before-multiply", n, l.f) }
+                }
+                out.o.flags = out.o.flags & ~DIVIDED | SCALED
+            } else {
+                out.by = if a.by == NONE { b.by } else { a.by }
+                // `(x + y - 1) / y` and the like are seen by their name alone.
+            }
+            let wide = if op == "+" { std.num.max(a.bits, b.bits) + 1 } else if op == "*" { a.bits + b.bits } else { a.bits }
+            let room = if whole_bits(m.tree.nodes[n.to_u64()].ty) is .Some(w) { w.0 } else { 256 }
+            if l.unchecked && whole_bits(m.tree.nodes[n.to_u64()].ty) is .Some(_) {
+                if (wide > room || op == "-") && !caught(m.tree, n) { l.loose(n, "unchecked-math", a, b) }
+            } else {
+                // Without `unchecked` this reverts unless it fits, which limits both sides.
+                l.act(Act { deed: .Known, node: n, vars: out.vars })
+            }
+            out.bits = std.num.min(wide, room)
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Whether the result goes straight into a conversion that reverts when it does not fit, such as `(a + b).toUint128()`.
+priv fn caught(t: Tree, n: u32) -> bool {
+    let up = t.nodes[n.to_u64()].up
+    while t.is(up, .Tuple) { up = t.nodes[up.to_u64()].up }
+    t.is(up, .Member) && (t.nodes[up.to_u64()].name.starts_with("toUint") || t.nodes[up.to_u64()].name.starts_with("toInt"))
+}
+
+/// Whether the first is done before the second when both are: not in the other branch, and not further down.
+priv fn before(t: Tree, a: u32, b: u32) -> bool {
+    if a > b && !(t.nodes[b.to_u64()].end > a) { return false }
+    let at = a
+    let below = a
+    while at != NONE && !(at <= b && b < t.nodes[at.to_u64()].end) { below = at; at = t.nodes[at.to_u64()].up }
+    if !t.is(at, .If) && !t.is(at, .Conditional) { return true }
+    below == t.kid(at, .Condition)
+}
+
+/// One side chosen by the caller and not tested before. There is not enough ether for msg.value to matter.
+pub fn Lowered.loose(mut l: Lowered, n: u32, name: str, a: Val, b: Val) {
+    for v in [a, b] {
+        if v.o.is(FIXED) || v.o.same == 0 { continue }
+        l.act(Act { deed: .Loose, node: n, name: name.clone(), value: v.o, vars: v.vars })
+    }
+}
+
+/// Whether the remainder of the same division is used as well, so that nothing is lost.
+pub fn Lowered.keeps_rest(l: Lowered, m: Model, by: u32) -> bool {
+    for i in l.f.to_u64()..m.tree.nodes[l.f.to_u64()].end.to_u64() {
+        let x = m.tree.nodes[i]
+        if x.kind == .Binary && x.name == "%" && same_text(m.tree, m.tree.kid(i.to_u32(), .Right), by) { return true }
+    }
+    false
+}
+
+/// Whether two expressions are written the same.
+pub fn same_text(t: Tree, a: u32, b: u32) -> bool {
+    if a == NONE || b == NONE { return false }
+    let n = t.nodes[a.to_u64()].end - a
+    if t.nodes[b.to_u64()].end - b != n { return false }
+    for i in 0..n {
+        let x = t.nodes[(a + i).to_u64()]
+        let y = t.nodes[(b + i).to_u64()]
+        if x.kind != y.kind || x.name != y.name || x.to != y.to { return false }
+    }
+    true
+}
+
+pub fn Ctx.assign(mut c: Ctx, m: Model, mut l: Lowered, n: u32) -> Val {
+    let op = m.tree.nodes[n.to_u64()].name.clone()
+    let left = m.tree.kid(n, .Left)
+    let right = m.tree.kid(n, .Right)
+    let parts = m.tree.kids(left, .Components)
+    if m.tree.is(left, .Tuple) && parts.len() > 1 {
+        let v = c.returned(m, mut l, right, parts.len())
+        for i in 0..parts.len() { if !m.tree.is(parts[i], .Nothing) { c.store(m, mut l, n, parts[i], v[i], true) } }
+        return Val {}
+    }
+    let pointer = m.tree.is(left, .Name) && m.tree.has(m.tree.nodes[left.to_u64()].to, STORAGE)
+    let v = if pointer { c.place(m, mut l, right) } else { c.expr(m, mut l, right) }
+    if op == "=" || !op.ends_with("=") { c.store(m, mut l, n, left, v, true); return v }
+    let old = c.expr(m, mut l, left)
+    let sum = c.combine(m, mut l, n, op[0..op.len() - 1].clone(), old, v, right)
+    c.store(m, mut l, n, left, sum, false)
+    sum
+}
+
+/// Writes to storage, or learns what a local variable holds.
+pub fn Ctx.store(mut c: Ctx, m: Model, mut l: Lowered, n: u32, left: u32, v: Val, plain: bool) {
+    if m.tree.is(left, .Name) {
+        let to = m.tree.nodes[left.to_u64()].to
+        if !m.tree.is(to, .Variable) { return }
+        if !m.tree.has(to, STATE) {
+            l.put(to, if m.tree.has(to, STORAGE) { v } else { narrowed(v, m.tree.nodes[to.to_u64()].ty) })
+            return
+        }
+        // Immutables are written once, and known later by what went into them.
+        let traits = c.traits_of(m, to) | v.o.flags & (CHAIN | SELF)
+        c.traits.insert(to, traits)
+    }
+    let p = c.place(m, mut l, left)
+    if p.cell != NONE && !p.o.is(LENGTH) && !(m.tree.is(left, .Name) && p.o.is(FIXED)) {
+        l.act(Act { deed: .Write, node: n, cell: p.cell, value: v.o, key: p.key, inside: p.inside, plain })
+        return
+    }
+    // A field or an element in memory: its owner now has this in it.
+    let at = left
+    while m.tree.is(at, .Member) || m.tree.is(at, .Index) { at = if m.tree.is(at, .Member) { m.tree.kid(at, .Expression) } else { m.tree.kid(at, .Base) } }
+    if m.tree.is(at, .Name) && m.tree.is(m.tree.nodes[at.to_u64()].to, .Variable) && !m.tree.has(m.tree.nodes[at.to_u64()].to, STATE) { l.put(m.tree.nodes[at.to_u64()].to, v.made()) }
+}

@@ -1,0 +1,633 @@
+namespace stiletto.source
+
+// The faults looked for. Each is a place to read and not a proof: what is said of a place is what its code shows, and
+// the reader has to know whether it matters there.
+
+/// Something to look at, still as places in the tree.
+pub struct Finding {
+    pub kind: str
+    pub node: u32
+    pub function: u32 = 0
+    /// Overrides the rule's.
+    pub severity: Option<stiletto.bytecode.Severity> = .None
+    /// What is particular here, after the rule's own words.
+    pub more: str = ""
+    /// Places that lead there, from the function that anyone can call.
+    pub trail: Vec<u32> = []
+}
+
+/// What each kind of finding is about, with the code of the audit question it answers; see `stiletto.bytecode.map`.
+pub struct Rule { pub kind: str, pub code: str, pub severity: stiletto.bytecode.Severity, pub note: str }
+
+pub const RULES: [Rule; 31] = [
+    Rule { kind: "reentrancy", code: "RE-01", severity: .High, note: "storage read before an outside call is written after it, and no lock is held: whoever is called can come back while the old value stands" }
+    Rule { kind: "cross-function-reentrancy", code: "RE-01", severity: .Medium, note: "storage is written after an outside call, and another function that uses it can be entered meanwhile" }
+    Rule { kind: "read-only-reentrancy", code: "OR-05", severity: .Medium, note: "a view function can be asked during an outside call, when only part of what it reads is up to date" }
+    Rule { kind: "missing-access-check", code: "AC-01", severity: .High, note: "anyone can set this, while a sibling tests the sender before it sets such a thing" }
+    Rule { kind: "rate-without-accrual", code: "RW-07", severity: .Medium, note: "what accrued until now is settled with this value, and it is changed before that is done" }
+    Rule { kind: "unchecked-call", code: "TK-04", severity: .Medium, note: "nothing looks at whether this call succeeded" }
+    Rule { kind: "unchecked-transfer", code: "TK-04", severity: .Medium, note: "some tokens return false instead of reverting, and nothing looks at what this one returns" }
+    Rule { kind: "divide-before-multiply", code: "MA-01", severity: .Low, note: "a quotient is multiplied, and with it what the division cut off" }
+    Rule { kind: "rounding-differs", code: "MA-01", severity: .Medium, note: "this rounds the other way than it should" }
+    Rule { kind: "narrowing-cast", code: "TK-05", severity: .Low, note: "a value from the caller is cut to fewer bits without a limit: high bits vanish silently" }
+    Rule { kind: "unchecked-math", code: "", severity: .Low, note: "inside `unchecked`, with a value from the caller that nothing has limited: it can wrap around" }
+    Rule { kind: "zero-signer", code: "SG-02", severity: .Medium, note: "ecrecover gives zero for a bad signature, and nothing refuses zero" }
+    Rule { kind: "signature-replay", code: "SG-01", severity: .Medium, note: "what is signed leaves out something that would tie it to one use" }
+    Rule { kind: "packed-hash", code: "SG-01", severity: .Low, note: "abi.encodePacked with two values of any length: moving bytes from one to the other gives the same hash" }
+    Rule { kind: "stale-oracle", code: "OR-03", severity: .Medium, note: "the price feed's answer is used as it comes" }
+    Rule { kind: "weak-randomness", code: "", severity: .Medium, note: "a block value picks the result, and whoever makes the block, or calls from a contract, knows or steers it" }
+    Rule { kind: "tx-origin", code: "AC-04", severity: .Medium, note: "a decision depends on tx.origin, which is the victim when they call a hostile contract" }
+    Rule { kind: "unbounded-loop", code: "DS-02", severity: .Low, note: "a call outside for each entry of a stored list: a long list, or one receiver that reverts, blocks it for all" }
+    Rule { kind: "value-in-loop", code: "IN-10", severity: .High, note: "msg.value is used once for each round, but was sent once" }
+    Rule { kind: "value-in-multicall", code: "IN-10", severity: .High, note: "a payable batch calls its own functions, and each of them sees the same msg.value" }
+    Rule { kind: "shadowed-variable", code: "PX-03", severity: .Low, note: "a base contract has a variable of the same name, and functions of each use their own" }
+    Rule { kind: "missing-gap", code: "PX-03", severity: .Info, note: "an upgradeable base with variables and no gap after them: one more here moves everything that follows" }
+    Rule { kind: "open-initialiser", code: "DS-05", severity: .High, note: "anyone can call this, and again" }
+    Rule { kind: "implementation-open", code: "PX-01", severity: .Low, note: "the constructor does not disable the initialiser, so anyone can initialise the implementation itself" }
+    Rule { kind: "never-written", code: "", severity: .Info, note: "no code sets this variable, so it is always zero" }
+    Rule { kind: "never-read", code: "", severity: .Info, note: "this variable is set, and no code reads it" }
+    Rule { kind: "unused-variable", code: "", severity: .Info, note: "no code uses this variable" }
+    Rule { kind: "silent-change", code: "", severity: .Info, note: "a setting is changed by those who may, and no event says so" }
+    Rule { kind: "layout-moved", code: "PX-03", severity: .High, note: "the next version looks for this variable elsewhere, or finds something else in its place" }
+    Rule { kind: "layout-retyped", code: "PX-03", severity: .High, note: "the next version reads what is stored there as another type" }
+    Rule { kind: "layout-changed", code: "PX-03", severity: .Low, note: "the next version has no such variable; what was stored stays" }
+]
+
+pub fn rule(kind: str) -> Rule {
+    for r in RULES { if r.kind == kind { return r.clone() } }
+    Rule { kind: kind.clone(), code: "", severity: .Info, note: "" }
+}
+
+/// A function that anyone can call, and what it does.
+pub struct Entry { pub f: u32, pub s: u64, pub view: bool, pub setup: bool }
+
+/// A call that moves tokens: their contract runs, and it is usually known, even where the caller names it.
+priv fn moves_tokens(t: Tree, trail: Vec<u32>) -> bool {
+    for n in trail {
+        if !t.is(n, .Call) { continue }
+        let e = called(t, n).1
+        if e == NONE || t.kids(n, .Args).len() > 4 { continue }
+        for s in ["safeTransfer", "safeTransferFrom", "transfer", "transferFrom", "approve", "safeApprove", "forceApprove", "safeIncreaseAllowance", "safeDecreaseAllowance", "permit"] { if t.nodes[e.to_u64()].name == s { return true } }
+    }
+    false
+}
+
+/// Functions that run once, when a contract is set up.
+priv fn is_setup(t: Tree, f: u32) -> bool {
+    for u in t.kids(f, .Modifiers) {
+        let n = t.kid(u, .Expression)
+        if n != NONE && std.text.ascii_lower_str(t.nodes[n.to_u64()].name).contains("initializ") { return true }
+    }
+    named_setup(t.nodes[f.to_u64()].name)
+}
+
+/// `init`, `initPool` and `initialize`, but not `initiate`.
+priv fn named_setup(name: str) -> bool {
+    if name == "init" || name == "setUp" || name == "setup" || name.starts_with("initiali") || name.starts_with("__") && name.contains("init") { return true }
+    if !name.starts_with("init") { return false }
+    let next: u8 = std.text.byte(name, 4)
+    next < 'a' || next > 'z'
+}
+
+pub fn Ctx.entries(mut c: Ctx, m: Model) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for p in c.best.entries_cloned() {
+        let f = p.1
+        let n = m.tree.nodes[f.to_u64()]
+        if n.kind != .Function || n.sub == "constructor" || !(n.flags & (PUBLIC | EXTERNAL) != 0 || n.sub == "fallback" || n.sub == "receive") { continue }
+        let s = c.summary(m, f)
+        if s == NONE { continue }
+        out.push(Entry { f, s: s.to_u64(), view: n.flags & VIEW != 0, setup: is_setup(m.tree, f) })
+    }
+    out.sort_by { a, b => a.f.cmp(b.f) }
+    out
+}
+
+/// Looks at a contract with all it inherits.
+pub fn Ctx.look(mut c: Ctx, m: Model) {
+    let library = m.tree.nodes[c.me.to_u64()].sub == "library"
+    // Constructors first: what they put into variables says what those are.
+    for only in [true, false] {
+        for k in 0..c.line.len() {
+            let base = c.line[c.line.len() - 1 - k]
+            for f in m.own(base, .Function) { if (m.tree.nodes[f.to_u64()].sub == "constructor") == only { let _ = c.summary(m, f) } }
+        }
+    }
+    let all = c.entries(m)
+    if !library {
+        c.find_reentrancy(m, all)
+        c.find_open_siblings(m, all)
+        c.find_unsettled(m, all)
+        c.find_setup(m, all)
+        c.find_value_in_batch(m, all)
+        c.find_silent(m, all)
+        c.find_rounding(m, all)
+    }
+    c.find_signed(m, all)
+    c.find_loose(m, all)
+    c.find_loops(m, all)
+}
+
+pub fn Ctx.found(mut c: Ctx, kind: str, node: u32, f: u32, trail: Vec<u32>, more: str) -> bool {
+    if (c.findings.any { x => x.kind == kind && x.node == node }) { return false }
+    let whole: Vec<u32> = [f]
+    whole.append_copy(trail)
+    c.findings.push(Finding { kind: kind.clone(), node, function: f, more: more.clone(), trail: whole })
+    true
+}
+
+priv fn Ctx.weigh(mut c: Ctx, severity: stiletto.bytecode.Severity) {
+    let i = c.findings.len() - 1
+    c.findings[i].severity = .Some(severity)
+}
+
+/// The last place of a way that is not in a dependency; that is where there is something to change.
+pub fn own_place(t: Tree, trail: Vec<u32>) -> u32 {
+    let out = trail[0]
+    // All of it is, when dependencies are asked for.
+    if t.units[t.nodes[out.to_u64()].unit.to_u64()].foreign { return trail[trail.len() - 1] }
+    for n in trail { if !t.units[t.nodes[n.to_u64()].unit.to_u64()].foreign { out = n } }
+    out
+}
+
+priv fn title(t: Tree, f: u32) -> str { t.nodes[f.to_u64()].name.clone() }
+
+// ---- calls that can come back ----
+
+/// Whether whoever calls decides who is called.
+priv fn chosen(t: Tree, o: Out) -> bool {
+    let who = o.target.open()
+    if who.flags & (CALLER | SENDER | ORIGIN) != 0 && !(moves_tokens(t, o.trail) && o.ether.is(ZERO)) { return true }
+    // Tokens that call the receiver.
+    let hooks = o.name == "safeTransferFrom" || o.name == "safeMint" || o.name == "safeBatchTransferFrom"
+    hooks && o.to.open().flags & (CALLER | SENDER) != 0
+}
+
+pub fn Ctx.takes_lock(c: Ctx, m: Model, e: Entry) -> bool {
+    for u in m.tree.kids(e.f, .Modifiers) {
+        let n = m.tree.kid(u, .Expression)
+        if n != NONE && locks_by_name(m.tree.nodes[n.to_u64()].name) { return true }
+    }
+    !c.sums[e.s].held.is_empty()
+}
+
+priv fn Ctx.find_reentrancy(mut c: Ctx, m: Model, all: Vec<Entry>) {
+    let locks = Bits {}
+    for s in c.sums { let _ = locks.join(s.held) }
+    let told: Vec<u32> = []
+    for e in all {
+        if e.view || e.setup { continue }
+        for i in 0..c.sums[e.s].outs.len() {
+            let o = c.sums[e.s].outs[i].clone()
+            if o.how == "view" || o.how == "send" || o.how == "transfer" || o.asked || o.after.is_empty() { continue }
+            // A call to itself leaves nobody else a turn.
+            if o.target.is(SELF) && !o.target.is(STORED) && o.how == "external" { continue }
+            let free = chosen(m.tree, o)
+            let token = !free && o.target.open().is(CALLER)
+            if !free && !token && !(!o.ether.is(ZERO) && o.how == "barecall" && !o.target.is(FIXED)) { continue }
+            for x in o.after {
+                if locks.has(x.0) { continue }
+                let place = own_place(m.tree, x.1)
+                let call = own_place(m.tree, o.trail)
+                // One call is one thing to look at, whatever is written after it.
+                if told.contains(call) { continue }
+                let trail = o.trail.clone()
+                trail.append_copy(x.1)
+                let cell = c.cells.name(m.tree, x.0)
+                if !o.locked && c.cells.any_meets(o.before, x.0) {
+                    told.push(call)
+                    if c.found("reentrancy", place, e.f, trail, "`$cell`, after the call at ${m.tree.place(call)}") && !free { c.weigh(.Medium) }
+                    continue
+                }
+                if token { continue }
+                let other = c.also_uses(m, all, e, o, x.0)
+                if other is .Some(g) {
+                    told.push(call)
+                    let _ = c.found("cross-function-reentrancy", place, e.f, trail, "`$cell`, which `${title(m.tree, g)}` uses, after the call at ${m.tree.place(call)}")
+                }
+            }
+            if !token { c.find_half_read(m, all, e, o, locks) }
+        }
+    }
+}
+
+/// Another function that changes things and uses the cell, and that can be entered during the call.
+priv fn Ctx.also_uses(c: Ctx, m: Model, all: Vec<Entry>, e: Entry, o: Out, cell: u32) -> Option<u32> {
+    for g in all {
+        if g.view || g.setup || g.f == e.f || o.locked && c.takes_lock(m, g) { continue }
+        let s = c.sums[g.s]
+        if s.writes.is_empty() || !c.cells.any_meets(s.reads, cell) { continue }
+        // Those that only some may call are no way in.
+        if (s.writes.all { w => w.asked }) { continue }
+        return .Some(g.f)
+    }
+    .None
+}
+
+/// View functions that read one thing written before the call and another written after it.
+priv fn Ctx.find_half_read(mut c: Ctx, m: Model, all: Vec<Entry>, e: Entry, o: Out, locks: Bits) {
+    for v in all {
+        if !v.view || c.takes_lock(m, v) { continue }
+        let reads = c.sums[v.s].reads.clone()
+        // It looks at the lock itself.
+        if (reads.list().any { r => locks.has(r) }) { continue }
+        let late: Option<(u32, Vec<u32>)> = .None
+        for x in o.after { if late is .None && !locks.has(x.0) && c.cells.any_meets(reads, x.0) { late = .Some(x.clone()) } }
+        let .Some(x) = late else { continue }
+        let early: u32 = NONE
+        for w in o.wrote.list() { if !locks.has(w) && !c.cells.meet(w, x.0) && c.cells.any_meets(reads, w) { early = w } }
+        if early == NONE { continue }
+        let trail = o.trail.clone()
+        trail.append_copy(x.1)
+        let _ = c.found("read-only-reentrancy", v.f, e.f, trail, "`${c.cells.name(m.tree, early)}` is written before the call at ${m.tree.place(own_place(m.tree, o.trail))} and `${c.cells.name(m.tree, x.0)}` after it, in `${title(m.tree, e.f)}`")
+    }
+}
+
+// ---- who may ----
+
+priv fn Ctx.find_open_siblings(mut c: Ctx, m: Model, all: Vec<Entry>) {
+    for e in all {
+        if e.view || e.setup { continue }
+        let s = e.s
+        // A signature, or a test of the sender for anything at all, is taken for a check.
+        if c.sums[s].asks || !c.sums[s].signed.is_empty() { continue }
+        for i in 0..c.sums[s].writes.len() {
+            let w = c.sums[s].writes[i].clone()
+            let value = w.value.open()
+            let key = w.key.open()
+            if w.asked || w.locked || !w.plain || value.is(SENDER) && !w.inside || key.is(SENDER) { continue }
+            // The caller picks what is written, or where.
+            if w.inside {
+                // An entry made just now is the caller's to fill; one that only moves what is stored is no choice.
+                if !key.is(CALLER) || key.flags & (COUNTER | LENGTH) != 0 || !value.is(CALLER) && !value.is(FIXED) { continue }
+            } else if !value.is(CALLER) { continue }
+            if c.sums[s].settled.has(w.cell) { continue }
+            let guarded: Option<u32> = .None
+            let open: u64 = 0
+            for g in all {
+                if g.view || g.setup || g.f == e.f { continue }
+                let writes = c.sums[g.s].writes
+                let here = writes.filter { x => x.cell == w.cell && x.plain }
+                if here.is_empty() { continue }
+                if (here.all { x => x.asked }) { guarded = .Some(g.f) } else { open += 1 }
+            }
+            // No other function sets it, but other settings are only for some.
+            if guarded is .None && open == 0 && !w.inside && w.value.same != 0 { guarded = c.other_setting(all, e) }
+            let .Some(g) = guarded else { continue }
+            // Where most are open, the one with a check is the odd one.
+            if open > 0 { continue }
+            if c.found("missing-access-check", own_place(m.tree, w.trail), e.f, w.trail, "`${c.cells.name(m.tree, w.cell)}`; compare `${title(m.tree, g)}`") && w.inside { c.weigh(.Medium) }
+        }
+    }
+}
+
+/// A function that sets a variable to what it is given, after a test of the sender.
+priv fn Ctx.other_setting(c: Ctx, all: Vec<Entry>, e: Entry) -> Option<u32> {
+    for g in all {
+        if g.view || g.setup || g.f == e.f { continue }
+        if (c.sums[g.s].writes.any { w => w.asked && w.plain && !w.inside && w.value.same != 0 }) { return .Some(g.f) }
+    }
+    .None
+}
+
+// ---- what accrues ----
+
+/// The same field, where one function knows its struct by a parameter and the other by its variable.
+priv fn Ctx.alike(c: Ctx, a: u32, b: u32) -> bool {
+    let x = c.cells.all[a.to_u64()]
+    let y = c.cells.all[b.to_u64()]
+    c.cells.meet(a, b) || x.field != NONE && x.field == y.field
+}
+
+/// Whether writing the one replaces the whole struct that the other is a field of.
+priv fn Ctx.remakes(c: Ctx, whole: u32, part: u32) -> bool {
+    let x = c.cells.all[whole.to_u64()]
+    let y = c.cells.all[part.to_u64()]
+    x.root == y.root && x.field == NONE && y.field != NONE
+}
+
+priv fn Ctx.find_unsettled(mut c: Ctx, m: Model, all: Vec<Entry>) {
+    // Functions that set a clock they also read, and add to something by the time that went by.
+    for a in 0..c.sums.len() {
+        if m.tree.nodes[c.sums[a].f.to_u64()].sub == "constructor" { continue }
+        let clocks = c.sums[a].stamped.clone()
+        clocks.retain_in(c.sums[a].reads)
+        if clocks.is_empty() { continue }
+        let rates: Vec<u32> = []
+        for w in c.sums[a].writes {
+            if !w.value.is(TIME) || w.value.is(HASHED) || c.cells.any_meets(clocks, w.cell) || !w.value.near_any(clocks) { continue }
+            for r in c.sums[a].reads.list() {
+                if w.value.may_hold(r) && !c.cells.any_meets(c.sums[a].wrote, r) && !rates.contains(r) && c.is_number(m, r) { rates.push(r) }
+            }
+        }
+        if rates.is_empty() { continue }
+        for e in all {
+            if e.view || e.setup { continue }
+            for i in 0..c.sums[e.s].writes.len() {
+                let w = c.sums[e.s].writes[i].clone()
+                if w.push || !(rates.any { r => c.alike(r, w.cell) }) || (w.stamped.list().any { k => clocks.list().any { x => c.alike(x, k) } }) { continue }
+                let clock = clocks.list()[0]
+                // The whole entry is made anew, its clock too.
+                if (clocks.list().any { x => c.remakes(w.cell, x) }) { continue }
+                let _ = c.found("rate-without-accrual", own_place(m.tree, w.trail), e.f, w.trail, "`${c.cells.name(m.tree, w.cell)}`; `${title(m.tree, c.sums[a].f)}` multiplies it by the time since `${c.cells.name(m.tree, clock)}`")
+            }
+        }
+    }
+}
+
+/// Only what is counted can be a rate: not an address, and not a flag.
+priv fn Ctx.is_number(c: Ctx, m: Model, cell: u32) -> bool {
+    let x = c.cells.all[cell.to_u64()]
+    let n = if x.field == NONE { x.root } else { x.field }
+    whole_bits(m.tree.nodes[n.to_u64()].ty) is .Some(_)
+}
+
+// ---- setting up ----
+
+priv fn Ctx.find_setup(mut c: Ctx, m: Model, all: Vec<Entry>) {
+    let setup: Option<u32> = .None
+    let marks = Bits {}
+    let forwards = false
+    for e in all {
+        if (c.sums[e.s].outs.any { o => o.how == "baredelegatecall" }) { forwards = true }
+        if e.view || !e.setup { continue }
+        let by_name = false
+        for u in m.tree.kids(e.f, .Modifiers) {
+            let n = m.tree.kid(u, .Expression)
+            if n != NONE && std.text.ascii_lower_str(m.tree.nodes[n.to_u64()].name).contains("init") { by_name = true }
+        }
+        let s = c.sums[e.s]
+        // A contract's own variables, and not those of whoever borrows its code.
+        let own = s.writes.any { w => !w.inside && m.tree.has(c.cells.all[w.cell.to_u64()].root, STATE) }
+        let once = own && !s.settled.is_empty()
+        if by_name || once || own && s.gated { setup = .Some(e.f); let _ = marks.join(s.settled) }
+        if by_name || once || s.asks || s.gated || !s.signed.is_empty() { continue }
+        let writes = s.writes.filter { w => !w.inside && !w.asked && !w.locked }
+        if writes.is_empty() { continue }
+        let w = writes[0]
+        let _ = c.found("open-initialiser", e.f, e.f, w.trail, "it sets `${c.cells.name(m.tree, w.cell)}`")
+    }
+    let .Some(f) = setup else { return }
+    for b in c.line {
+        for k in m.own(b, .Function) {
+            if m.tree.nodes[k.to_u64()].sub != "constructor" { continue }
+            if is_setup(m.tree, k) { return }
+            let s = c.summary(m, k)
+            if s == NONE { continue }
+            if (c.sums[s.to_u64()].calls.any { g => std.text.ascii_lower_str(m.tree.nodes[g.to_u64()].name).contains("disableinit") }) { return }
+            if (c.sums[s.to_u64()].wrote.list().any { x => marks.has(x) }) { return }
+        }
+    }
+    if c.found("implementation-open", c.me, f, [], "`${title(m.tree, f)}`") && forwards { c.weigh(.Medium) }
+}
+
+// ---- msg.value ----
+
+priv fn Ctx.find_value_in_batch(mut c: Ctx, m: Model, all: Vec<Entry>) {
+    for e in all {
+        if !m.tree.has(e.f, PAYABLE) { continue }
+        let trail: Option<Vec<u32>> = .None
+        for o in c.sums[e.s].outs { if o.how == "baredelegatecall" && o.target.is(SELF) && !o.asked { trail = .Some(o.trail.clone()) } }
+        let .Some(t) = trail else { continue }
+        for g in all {
+            if g.f == e.f || !m.tree.has(g.f, PAYABLE) || c.sums[g.s].paid is .None { continue }
+            let _ = c.found("value-in-multicall", e.f, e.f, t, "such as `${title(m.tree, g.f)}`")
+            break
+        }
+    }
+}
+
+/// Whether the loop ends right after the block that this is in.
+priv fn leaves(t: Tree, n: u32, whole: u32) -> bool {
+    let at = t.above(n, .Block)
+    if at == NONE || at <= whole { return false }
+    let all = t.kids(at, .Statements)
+    if all.is_empty() { return false }
+    let last = all[all.len() - 1]
+    t.is(last, .Return) || t.is(last, .Break)
+}
+
+priv fn Ctx.find_loops(mut c: Ctx, m: Model, all: Vec<Entry>) {
+    for i in 0..c.sums.len() {
+        for k in 0..c.sums[i].loops.len() {
+            let x = c.sums[i].loops[k].clone()
+            let f = c.sums[i].f
+            if x.paid is .Some(t) && !leaves(m.tree, t[0], x.node) { let _ = c.found("value-in-loop", t[0], f, t, "") }
+            let .Some(out) = x.out else { continue }
+            // Whoever asks a view function pays for it alone.
+            if m.tree.has(f, VIEW) && m.tree.has(f, EXTERNAL) { continue }
+            let asks = m.tree.nodes[out[out.len() - 1].to_u64()].kind == .Call && is_question(m.tree, out[out.len() - 1])
+            for list in x.lists {
+                let by_all = false
+                let grows = false
+                for e in all { for w in c.sums[e.s].writes {
+                    if !w.push || !c.cells.meet(w.cell, list) { continue }
+                    grows = true
+                    if !w.asked { by_all = true }
+                } }
+                if !grows { continue }
+                let trail: Vec<u32> = [x.node]
+                trail.append_copy(out)
+                if c.found("unbounded-loop", x.node, f, trail, "`${c.cells.name(m.tree, list)}`, which ${if by_all { "anyone" } else { "only some" }} can lengthen") && by_all && !asks { c.weigh(.Medium) }
+            }
+        }
+    }
+}
+
+/// A call to a view function.
+priv fn is_question(t: Tree, n: u32) -> bool {
+    let e = called(t, n).1
+    e != NONE && (t.nodes[e.to_u64()].sub.ends_with("_view") || t.nodes[e.to_u64()].sub.ends_with("_pure"))
+}
+
+// ---- signatures and numbers ----
+
+priv fn Ctx.find_signed(mut c: Ctx, m: Model, all: Vec<Entry>) {
+    for e in all {
+        for i in 0..c.sums[e.s].signed.len() {
+            let x = c.sums[e.s].signed[i].clone()
+            if x.name == "ecrecover" && !c.sums[e.s].signer_tested { let _ = c.found("zero-signer", own_place(m.tree, x.trail), e.f, x.trail, "") }
+            if e.view || !x.value.is(HASHED) { continue }
+            let missing: Vec<str> = []
+            if !c.used_once(m, e, x.value) { missing.push("a nonce") }
+            if !x.value.is(CHAIN) { missing.push("the chain's id") }
+            if !x.value.is(SELF) { missing.push("this contract's address") }
+            if missing.is_empty() { continue }
+            let _ = c.found("signature-replay", own_place(m.tree, x.trail), e.f, x.trail, std.text.join(missing, ", "))
+        }
+    }
+}
+
+/// Something is counted up or crossed off so that the same signature does not serve twice.
+priv fn Ctx.used_once(c: Ctx, m: Model, e: Entry, signed: Origin) -> bool {
+    if signed.is(COUNTER) { return true }
+    for w in c.sums[e.s].writes {
+        if w.key.is(HASHED) || signed.may_hold(w.cell) && signed.near != 0 { return true }
+        let name = std.text.ascii_lower_str(c.cells.name(m.tree, w.cell))
+        for s in ["nonce", "used", "claim", "execut", "process", "consum", "spent", "cancel", "fill", "replay", "seen", "digest", "invalid", "redeem"] { if name.contains(s) { return true } }
+        // A flag that was tested and is then set.
+        let x = c.cells.all[w.cell.to_u64()]
+        if w.inside && w.plain && c.cells.any_meets(c.sums[e.s].reads, w.cell) && m.tree.nodes[(if x.field == NONE { x.root } else { x.field }).to_u64()].ty.contains("=> bool)") { return true }
+    }
+    false
+}
+
+priv fn Ctx.find_loose(mut c: Ctx, m: Model, all: Vec<Entry>) {
+    for e in all {
+        if e.setup { continue }
+        for i in 0..c.sums[e.s].loose.len() {
+            let x = c.sums[e.s].loose[i].clone()
+            // Those who run the contract are trusted to give sound numbers.
+            if c.sums[e.s].asked { continue }
+            // A library's own arithmetic is not this project's to mend.
+            if m.is_foreign(x.trail[x.trail.len() - 1]) && !m.is_foreign(c.me) { continue }
+            let _ = c.found(x.name, own_place(m.tree, x.trail), e.f, x.trail, "")
+        }
+    }
+}
+
+// ---- small things ----
+
+priv fn Ctx.find_silent(mut c: Ctx, m: Model, all: Vec<Entry>) {
+    for e in all {
+        if e.view || e.setup || c.sums[e.s].emits { continue }
+        for i in 0..c.sums[e.s].writes.len() {
+            let w = c.sums[e.s].writes[i].clone()
+            if !w.asked || w.inside || !w.plain || !w.value.open().is(CALLER) { continue }
+            let _ = c.found("silent-change", e.f, e.f, w.trail, "`${c.cells.name(m.tree, w.cell)}`")
+            break
+        }
+    }
+}
+
+/// ERC-4626 says which way each of these rounds, always for the vault.
+priv const ROUNDING: [(str, bool); 8] = [("previewDeposit", false), ("previewMint", true), ("previewWithdraw", true), ("previewRedeem", false), ("deposit", false), ("mint", true), ("withdraw", true), ("redeem", false)]
+
+priv fn Ctx.find_rounding(mut c: Ctx, m: Model, all: Vec<Entry>) {
+    let named: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..all.len() { if named.get_cloned(title(m.tree, all[i].f)) is .None { named.insert(title(m.tree, all[i].f), i) } }
+    let vault = named.contains("convertToShares") && named.contains("convertToAssets")
+    for r in ROUNDING {
+        let .Some(i) = (if vault { named.get_cloned(r.0) } else { Option<u64>.None }) else { continue }
+        let s = c.sums[all[i].s]
+        if s.up == s.down || s.up == r.1 { continue }
+        let _ = c.found("rounding-differs", all[i].f, all[i].f, [], "ERC-4626 wants `${r.0}` to round ${if r.1 { "up" } else { "down" }}")
+    }
+    // What a function announces and what it does.
+    for i in 0..all.len() {
+        let name = title(m.tree, all[i].f)
+        for before in ["preview", "quote", "estimate", "calculate"] {
+            if !name.starts_with(before) || name.len() == before.len() || std.text.byte(name, before.len()) >= 128 { continue }
+            let rest = name[before.len()..name.len()].clone()
+            let first = std.text.ascii_lower_str(rest[0..1].clone())
+            let .Some(k) = named.get_cloned("$first${rest[1..rest.len()]}") else { continue }
+            let a = c.sums[all[i].s]
+            let b = c.sums[all[k].s]
+            if a.up == a.down || b.up == b.down || a.up == b.up { continue }
+            let _ = c.found("rounding-differs", all[k].f, all[k].f, [], "`$name` rounds ${if a.up { "up" } else { "down" }}, and this ${if b.up { "up" } else { "down" }}")
+        }
+    }
+}
+
+// ---- what the tree alone shows ----
+
+/// Results that are thrown away, and price feeds taken at their word.
+pub fn look_at_calls(t: Tree, f: u32, mut out: Vec<Finding>) {
+    for i in f.to_u64()..t.nodes[f.to_u64()].end.to_u64() {
+        let n = i.to_u32()
+        if t.nodes[i].kind != .Call { continue }
+        let (head, e) = called(t, n)
+        if e == NONE { continue }
+        let name = t.nodes[e.to_u64()].name.clone()
+        let up = t.nodes[i].up
+        let alone = t.is(up, .Do)
+        if head.starts_with("bare") || head == "send" {
+            if alone || head != "send" && forgotten(t, f, up) { out.push(Finding { kind: "unchecked-call", node: n, function: f }) }
+        }
+        if head != "external" { continue }
+        // Wrapped ether reverts.
+        let base = t.kid(e, .Expression)
+        let weth = base != NONE && std.text.ascii_lower_str(t.nodes[base.to_u64()].name).contains("weth")
+        if alone && !weth && t.nodes[i].ty == "bool" && (name == "transfer" || name == "transferFrom" || name == "approve") {
+            out.push(Finding { kind: "unchecked-transfer", node: n, function: f, severity: if name == "approve" { .Some(.Low) } else { .None }, more: "`$name`" })
+        }
+        if name == "latestAnswer" { out.push(Finding { kind: "stale-oracle", node: n, function: f, more: "latestAnswer() does not say when it was set" }) }
+        if name == "latestRoundData" { look_at_feed(t, f, n, up, mut out) }
+    }
+}
+
+/// The variable that gets one of several results, if they are taken apart; `NONE` in place of one that is left out.
+priv fn part(t: Tree, up: u32, i: u64) -> Option<u32> {
+    let parts = if t.is(up, .Declare) { t.kids(up, .Declarations) } else if t.is(up, .Assign) { t.kids(t.kid(up, .Left), .Components) } else { return .None }
+    if i >= parts.len() { return .None }
+    if t.is(parts[i], .Nothing) { return .Some(NONE) }
+    if t.is(parts[i], .Name) { .Some(t.nodes[parts[i].to_u64()].to) } else { .Some(parts[i]) }
+}
+
+/// Whether a call's success goes into nothing, or into a variable that is never looked at.
+priv fn forgotten(t: Tree, f: u32, up: u32) -> bool {
+    let .Some(d) = part(t, up, 0) else { return false }
+    if d == NONE { return true }
+    if !t.is(d, .Variable) { return false }
+    // A result with a name is looked at by whoever called.
+    if t.is(t.nodes[d.to_u64()].up, .Params) { return false }
+    for i in f.to_u64()..t.nodes[f.to_u64()].end.to_u64() {
+        let x = t.nodes[i]
+        // A lone `ok;` only silences the compiler.
+        if x.kind == .Name && x.to == d && x.up != t.kid(up, .Left) && !t.is(x.up, .Do) { return false }
+        if x.kind == .Assembly && x.links.contains(d.to_u64()) { return false }
+    }
+    true
+}
+
+priv fn look_at_feed(t: Tree, f: u32, n: u32, up: u32, mut out: Vec<Finding>) {
+    let .Some(answer) = part(t, up, 1) else { return }
+    let time = part(t, up, 3) ?? NONE
+    let missing: Vec<str> = []
+    if time == NONE || !tested(t, f, time, true) { missing.push("when it was set is not looked at") }
+    if answer != NONE && !tested(t, f, answer, false) { missing.push("zero and less are not refused") }
+    if missing.is_empty() { return }
+    out.push(Finding { kind: "stale-oracle", node: n, function: f, more: std.text.join(missing, ", and ") })
+}
+
+/// Whether a variable, or one made from it, is compared with something, or handed on to code that may do so.
+priv fn tested(t: Tree, f: u32, d: u32, returned: bool) -> bool {
+    if !t.is(d, .Variable) { return true }
+    // A result with a name.
+    if t.is(t.nodes[d.to_u64()].up, .Params) && returned { return true }
+    let same: Vec<u32> = [d]
+    for _ in 0..4 {
+        let more: Vec<u32> = []
+        for i in f.to_u64()..t.nodes[f.to_u64()].end.to_u64() {
+            let x = t.nodes[i]
+            if x.kind == .Assembly && (x.links.any { k => same.contains(k.to_u32()) }) { return true }
+            if x.kind != .Name || !same.contains(x.to) { continue }
+            let at = x.up
+            let below = i.to_u32()
+            while at != NONE {
+                let y = t.nodes[at.to_u64()]
+                match y.kind {
+                    .Binary => if y.name == "<" || y.name == ">" || y.name == "<=" || y.name == ">=" || y.name == "==" || y.name == "!=" { return true }
+                    .Call => {
+                        let head = called(t, at).0
+                        if head == "internal" || head == "delegatecall" || head == "structConstructorCall" { return true }
+                    }
+                    .Return => { if returned { return true } }
+                    .Declare => for v in t.kids(at, .Declarations) { if t.is(v, .Variable) && !same.contains(v) { more.push(v) } }
+                    .Assign => {
+                        let to = t.kid(at, .Left)
+                        if to == below { break }
+                        if t.is(to, .Name) { if !same.contains(t.nodes[to.to_u64()].to) { more.push(t.nodes[to.to_u64()].to) } } else if returned { return true }
+                    }
+                    .Block | .Unchecked | .Function | .If => break
+                    _ => {}
+                }
+                below = at
+                at = y.up
+            }
+        }
+        if more.is_empty() { break }
+        for x in more { if !same.contains(x) && same.len() < 64 { same.push(x) } }
+    }
+    false
+}

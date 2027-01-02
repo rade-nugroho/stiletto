@@ -1,0 +1,128 @@
+namespace stiletto.codec.trie
+
+priv fn entry(key: str, value: str) -> Entry { Entry { key: std.bytes.of_str(key), value: std.bytes.of_str(value) } }
+
+priv fn hex(s: str) -> Vec<u8> { stiletto.codec.from_hex(s) ?? [] }
+
+priv fn why(r: Result<uint.U256, BadProof>) -> str { match r { .Ok(x) => "proves $x", .Err(e) => e.what.clone() } }
+
+test "the roots of Ethereum's own trie tests" {
+    assert root([]) == EMPTY_ROOT && ordered_root([]) == EMPTY_ROOT && secure_root([]) == EMPTY_ROOT
+    assert stiletto.codec.keccak([0x80]) == EMPTY_ROOT
+    assert root([entry("doe", "reindeer"), entry("dog", "puppy"), entry("dogglesworth", "cat")]).hex()
+        == "0x8aad789dff2f538bca5d8ea56e8abe10f4c7ba3a5dea95fea4cd6e7c3a1168d3"
+    assert root([entry("do", "verb"), entry("horse", "stallion"), entry("doge", "coin"), entry("dog", "puppy")]).hex()
+        == "0x5991bb8c6514148a29db676a14ac506cd2cd5775ace63c30a4fe457715e9ac84"
+    assert root([entry("A", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]).hex()
+        == "0xd23786fb4a010da3ce639d66d5e904a11dbc02746d1ce25029e53290cabf28ab"
+}
+
+// The expected roots below come from a plain recursive trie written in Python, which also gives the roots above.
+
+test "many entries, short nodes and keys that begin other keys" {
+    let list: Vec<Vec<u8>> = []
+    for i in 0..300 { list.push(Vec.filled(1 + i % 50, (i % 256).to_u8())) }
+    assert ordered_root(move list).hex() == "0x275e344129962133c41570e3c32be226e9cbf6aecb545ab3c826f54add088f80"
+    let nested: Vec<Entry> = []
+    for i in 0..500 {
+        let n = uint.U256.from_u64(i * i + 1)
+        let v = uint.U256.from_u64(i + 1)
+        nested.push(Entry { key: n.to_be_bytes()[32 - n.byte_len()..].to_vec(), value: v.to_be_bytes()[32 - v.byte_len()..].to_vec() })
+    }
+    assert root(move nested).hex() == "0x3d69efdf2c2793b019c95d04df2b51760a86c9f5fadc88ed1a7398948684a85d"
+    let deep: Vec<Entry> = []
+    for i in 1..200 { deep.push(Entry { key: Vec.filled(i, 0x61), value: Vec.filled(i, 0x78) }) }
+    assert root(move deep).hex() == "0x31a1884ac26ea17b311c4a3460a5c36430999ed093f0e1f89c1adff8d073d0c0"
+}
+
+test "a trie as deep as its keys are long does not overflow the stack" {
+    let deep: Vec<Entry> = []
+    for i in 1..5000 { deep.push(Entry { key: Vec.filled(i, 0), value: [1] }) }
+    assert root(move deep) != EMPTY_ROOT
+}
+
+// A block mined by Anvil: a legacy, a dynamic fee and an access list transaction to 0x1000, which logs one zero topic.
+test "the transactions and receipts roots of a block" {
+    let txs = [
+        "0xf866808477359400830186a0940000000000000000000000000000000000001000808082f4f5a012d6db47071ee809b55b55182ce6f33ed866eba77192e4a831770979ca8568e0a0189839bd37a1848c062280beb6aba8abe3aaf216c670867207fee7f9cbaab4d1"
+        "0x02f86d827a6901843b9aca008477359400830186a09400000000000000000000000000000000000010000180c001a0096d7a2176c80f285380a9eb9501a4edb4c068baa0ce663f6339d1b6dbff12d2a0594c99514b9fc3e1604ef07a8698bf126d2f8d9f94f5f7edc893687a8a3337ef"
+        "0x01f8a1827a69028477359400830186a09400000000000000000000000000000000000010000280f838f7940000000000000000000000000000000000001000e1a0000000000000000000000000000000000000000000000000000000000000000101a06df21e183cb8e42da3516c8b61eb2deca880366f1b8fbe3023284dfdeac07e9aa0079875579e7a2a27052b0ea374577ae0e9f6b0e51ab98198db38057a41487cde"
+    ]
+    let envelopes: Vec<Vec<u8>> = []
+    for t in txs { envelopes.push(stiletto.codec.rlp.encode_tx(stiletto.codec.rlp.decode_tx(hex(t))?)) }
+    assert ordered_root(move envelopes).hex() == "0x636a047f7ae9d2e5aa94bac0524bd7d6cb639183bc7796371de87e375f3c93b1"
+    let logs: Vec<stiletto.codec.Log> = [stiletto.codec.Log { address: stiletto.codec.Address.from_low_u64(0x1000), topics: [stiletto.codec.B256.ZERO], data: [] }]
+    let receipts: Vec<Vec<u8>> = []
+    for r in [(0u8, 0x54ffu64), (2, 0xa9fe), (1, 0x10fc9)] { receipts.push(stiletto.codec.rlp.encode_receipt(r.0, true, r.1, logs)) }
+    assert ordered_root(move receipts).hex() == "0x08b0072a7acc9a64d127baa1bb62b2788eff0054fa4ed082431c22fb22d0ea23"
+}
+
+// Anvil's answers to `eth_getProof` after that block. Slot 14 of 0x1000 holds 5 and slot 18 holds 0x1234.
+priv const TOP: str = "0xf8d1a0b91a8b7a7e9d3eab90afd81da3725030742f663c6ed8c26657bf00d842a9f4aaa02c45fff767e7961e176eb930ff54d0b24fc211c4fa519150347f5444b709ee9680a0fd6802aea6f5a2b8501d1974423c2f1b6a5551ac50b1b08b9c6001df62066672a037658e942168bc0b2a5e6b7278ff4aadd9e919f7ae5768dc98b36eb3761508c1a0eae197d277863ec194a986c07105ed4a511b1e3cad9457ee6823612e028586fd8080808080808080a05a19be63fb02c988de7bfb2247daf57543fee2e2b904c620cf905869ef7fcad78080"
+priv const CONTRACT: str = "0xf869a03d7dcb6a0ce5227c5379fc5b0e004561d7833b063355f69bfea3178f08fbaab4b846f8448003a0863239242a107409672e50bace39dbbcf96f2f191e12a821aff1612cb571e850a0c0d408cb0f10964a3c7da5125fca83c838a934a6077ebb391e90b5e776b9cb5b"
+priv const STEP: str = "0xe48200bba0f93f413463b0a678de36e110f111284e1e77373d638ec70bf48f775f6b3e27b1"
+priv const FORK: str = "0xf85180808080808080a0a3f15e3d1ea402e81bbfb780d892aaa68c7bbfca516057b6aae76d22b21177d7a095e3731a5a3199e83ff49161fef88df086541129e45aedefefdb0fa100f9c5dc8080808080808080"
+priv const FIVE: str = "0xe19f3b4a454dc3493923482f07822329ed19e8244eff582cc204f8554c3620c3fd05"
+
+test "an account proof" {
+    let state = stiletto.codec.b256_from_hex("0x0ef0714766e77cbe680bdee65cbde0165a2487488f7d86c37ad8ae982b690d83")?
+    let it = stiletto.codec.Address.from_low_u64(0x1000)
+    let nobody = stiletto.codec.Address.from_low_u64(0xdeadbeef)
+    let .Some(a) = proven_account(state, it, [hex(TOP), hex(CONTRACT)])? else { assert false; return }
+    assert a.nonce == 0 && a.balance == uint.U256.from_u64(3)
+    assert a.storage_root.hex() == "0x863239242a107409672e50bace39dbbcf96f2f191e12a821aff1612cb571e850"
+    assert a.code_hash.hex() == "0xc0d408cb0f10964a3c7da5125fca83c838a934a6077ebb391e90b5e776b9cb5b"
+    assert proven_account(state, nobody, [hex(TOP)])? is .None
+    // The proof of one account says nothing about another.
+    assert (try proven_account(state, nobody, [hex(TOP), hex(CONTRACT)])) is .Err(_)
+    assert (try proven_account(state, it, [hex(TOP)])) is .Err(_)
+    assert (try proven_account(stiletto.codec.B256.ZERO, it, [hex(TOP), hex(CONTRACT)])) is .Err(_)
+    assert proven_account(EMPTY_ROOT, it, [])? is .None
+}
+
+test "a storage proof, and every way to spoil it" {
+    let storage = stiletto.codec.b256_from_hex("0x863239242a107409672e50bace39dbbcf96f2f191e12a821aff1612cb571e850")?
+    let slot = uint.U256.from_u64(14)
+    let good: Vec<Vec<u8>> = [hex(STEP), hex(FORK), hex(FIVE)]
+    assert proven_slot(storage, slot, good)? == uint.U256.from_u64(5)
+    assert proven_slot(storage, uint.U256.ZERO, [hex(STEP)])?.is_zero()
+    for i in 0..good.len() {
+        for k in 0..good[i].len() {
+            let bad = good.clone()
+            bad[i][k] ^= 1
+            assert why(try proven_slot(storage, slot, bad)).contains("hash its parent names")
+        }
+        let less = good.clone()
+        let _ = less.remove(i)?
+        assert (try proven_slot(storage, slot, less)) is .Err(_)
+        let twice = good.clone()
+        twice.push(good[i].clone())
+        assert why(try proven_slot(storage, slot, twice)).contains("after its end")
+    }
+    assert why(try proven_slot(storage, slot, [])).contains("before the path")
+    assert why(try proven_slot(EMPTY_ROOT, slot, good)).contains("hash its parent names")
+}
+
+test "nodes that no trie has are refused even under their own hash" {
+    for c in [
+        ("0x", "malformed"), ("0x80ff", "malformed"), ("0xc0", "0 items"), ("0xc3010203", "3 items"), ("0xc22080", "wrong length")
+        // A path marked neither leaf nor extension, one with a nibble in the padding, and an extension of nothing.
+        ("0xc24080", "path is malformed"), ("0xc20180", "path is malformed"), ("0xc20080", "wrong length"), ("0xf800", "malformed"), ("0xc2208000", "malformed")
+    ] {
+        let node = hex(c.0)
+        assert why(try proven_slot(stiletto.codec.keccak(node), uint.U256.ZERO, [node])).contains(c.1)
+    }
+    // Slot 0 in a leaf at the root, holding 5, then zero, then nothing, then a list.
+    let path = stiletto.codec.to_hex(stiletto.codec.keccak(uint.U256.ZERO.to_be_bytes()).bytes)
+    for c in [("05", "proves 5"), ("00", "not a word"), ("80", "leaf is empty"), ("c0", "malformed")] {
+        let node = hex("0xe3a120${path[2..]}${c.0}")
+        assert why(try proven_slot(stiletto.codec.keccak(node), uint.U256.ZERO, [node])).contains(c.1)
+    }
+}
+
+test "a short leaf is read where it lies, inside its branch" {
+    let step = hex("0xe78500290decd9a0f6681db68d3aee1687475ba3ff038a7f13e2f76a9a12feb154f43e19bef21da4")
+    let fork = hex("0xf84d8080808080de9c348b62a8d60345a988386fc84ba6bc95484008f6362f93160ef3e56305de9c348b62a8d60345a988386fc84ba6bc95484008f6362f93160ef3e5630680808080808080808080")
+    let storage = stiletto.codec.b256_from_hex("0xe15238e6ce5d6dc29906e22995a88d7e15f381f3220c0df598a31fd8e2b5ff2d")?
+    assert proven_slot(storage, uint.U256.ZERO, [step, fork])? == uint.U256.from_u64(5)
+}

@@ -118,8 +118,8 @@ pick='import json,sys; t=json.load(sys.stdin); print([(k,t.get(k)) for k in ("ty
 check "delegation as the node gives it" "$(cast rpc --rpc-url $s eth_getTransactionByHash "$hash" | python3 -c "$pick")" "$(cast rpc --rpc-url $a eth_getTransactionByHash "$hash" | python3 -c "$pick")"
 check "a block to come" "$(cast rpc --rpc-url $s eth_getBlockByNumber 0xffff false)" "null"
 refused() { cast rpc --rpc-url $s "$@" 2>&1 | grep -c "error code"; }
-check "state overrides are refused" "$(refused eth_call "{\"to\":\"$to\"}" latest "{\"$to\":{\"balance\":\"0x1\"}}")" "1"
-check "earlier state is refused" "$(refused eth_call "{\"to\":\"$to\"}" 0x2)" "1"
+check "overrides it does not know are refused" "$(refused eth_call "{\"to\":\"$to\"}" latest "{\"$to\":{\"balanse\":\"0x1\"}}")" "1"
+check "state to come is refused" "$(refused eth_call "{\"to\":\"$to\"}" 0xffff)" "1"
 check "other tracers are refused" "$(refused debug_traceTransaction "$hash" '{"tracer":"prestateTracer"}')" "1"
 check "time does not run out" "$(refused evm_setNextBlockTimestamp 0xffffffffffffffff)$(refused evm_increaseTime 0xffffffffffffffff)" "11"
 check "a fee below the base fee" "$(refused eth_sendTransaction "{\"from\":\"$me\",\"to\":\"$to\",\"gas\":\"0x10000\",\"gasPrice\":\"0x1\"}")" "1"

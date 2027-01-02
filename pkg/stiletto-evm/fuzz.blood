@@ -71,6 +71,10 @@ pub struct FuzzConfig {
     pub profit: bool = true
     /// Ask the `Solver` for inputs when chance finds nothing new.
     pub solve: bool = false
+    /// Then go every way through one call of each function. Needs the `Solver`, and a state that is all here.
+    pub every: bool = false
+    /// What was hashed while the state was made.
+    pub hashes: Vec<Vec<u8>> = []
 }
 
 /// One call of a sequence.
@@ -106,6 +110,8 @@ pub struct FuzzReport {
     pub idle: Vec<str>
     /// What asking the solver came to, if it was to be asked.
     pub solved: Option<Solved> = .None
+    /// What came of going every way, if it was to be done.
+    pub explored: Vec<Explored> = []
 }
 
 // ---- random choices ----
@@ -223,8 +229,12 @@ priv struct Fuzzer {
     known: Vec<str>
     untested: Vec<str>
     mocks: Vec<Mock>
+    forks: Vec<(u32, BlockEnv)>
+    selected: Option<u64>
     /// Successful calls of each method.
     passes: Vec<u64>
+    /// Set while going every way.
+    start_known: Option<Start> = .None
 }
 
 /// Tests get the same sender and time each time, as in Foundry.
@@ -429,6 +439,8 @@ priv fn run_sequence(mut f: Fuzzer, mut m: Machine, steps: Vec<FuzzStep>) -> Opt
     let robbed = false
     m.cheats.meddled = false
     m.cheats.mocks = f.mocks.clone()
+    m.cheats.forks = f.forks.clone()
+    m.cheats.selected = f.selected
     for i in 0..steps.len() {
         let s = steps[i]
         let alone = f.target.methods[s.method].alone
@@ -571,7 +583,7 @@ pub fn Machine.fuzz(mut m: Machine, env: BlockEnv, move target: FuzzTarget, move
         target: target.address, wide: m.cheats.on, lent: [], read: 0, seen: Vec.filled(EDGES, 0), edges: 0, fresh: false, learned: [], at: 0, wrote: false, destroyed: false, frames: [], invalid: false
     }
     let rng = Rng { state: config.seed }
-    let f = Fuzzer { target, config, env, rng, w, words, start: m.world.snapshot(), wealth: uint.U256.ZERO, calls: 0, known: [], untested: [], mocks: m.cheats.mocks.clone(), passes: [] }
+    let f = Fuzzer { target, config, env, rng, w, words, start: m.world.snapshot(), wealth: uint.U256.ZERO, calls: 0, known: [], untested: [], mocks: m.cheats.mocks.clone(), forks: m.cheats.forks.clone(), selected: m.cheats.selected, passes: [] }
     f.passes = Vec.filled(f.target.methods.len(), 0)
     f.wealth = wealth_of(f, mut m)?
     let corpus: Vec<Vec<FuzzStep>> = []
@@ -598,8 +610,19 @@ pub fn Machine.fuzz(mut m: Machine, env: BlockEnv, move target: FuzzTarget, move
             stale = 0
         }
     }
+    let explored: Vec<Explored> = []
+    if f.config.every && guide.report.failed is .None {
+        m.world.restore(f.start)
+        f.start_known = .Some(start_of(m, std.mem.take(mut f.config.hashes), f.words))
+        for i in 0..f.target.methods.len() {
+            // The fault is known already.
+            let label = f.target.methods[i].label.clone()
+            if (failures.any { x => x.what == label }) { continue }
+            explored.push(explore(mut f, mut m, i, mut failures)?)
+        }
+    }
     m.world.restore(before)
     let idle: Vec<str> = []
     for i in 0..f.passes.len() { if f.passes[i] == 0 && !f.target.methods[i].alone { idle.push(f.target.methods[i].label.clone()) } }
-    FuzzReport { runs, calls: f.calls, edges: f.w.edges, corpus: corpus.len(), failures, untested: f.untested, idle, solved: if f.config.solve { .Some(guide.report) } else { .None } }
+    FuzzReport { runs, calls: f.calls, edges: f.w.edges, corpus: corpus.len(), failures, untested: f.untested, idle, solved: if f.config.solve { .Some(guide.report) } else { .None }, explored }
 }

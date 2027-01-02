@@ -1,0 +1,148 @@
+namespace stiletto.cli
+
+// Keys from files. None is ever taken from the command line, where other programs and the shell's history see it.
+
+/// Where a key comes from.
+priv struct KeySource { keystore: Option<str>, key_file: Option<str>, phrase_file: Option<str>, index: u32, password_file: Option<str> }
+
+/// A file's bytes without the spaces and newlines around them.
+priv fn read_bare(path: str) -> Vec<u8> needs { std.sys.Fs } fails { stiletto.mcp.ToolError } {
+    let b = std.sys.Fs.read(path) catch { _ => fail bad("cannot read $path") }
+    while !b.is_empty() && b[b.len() - 1] <= 32 { b.truncate(b.len() - 1) }
+    b
+}
+
+/// Asks twice for a new password.
+priv fn password_for(file: Option<str>, new: bool) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { stiletto.mcp.ToolError } {
+    if file is .Some(path) { return read_bare(path)? }
+    let first = std.sys.Tty.prompt_no_echo(if new { "new password: " } else { "password: " }, 1024) catch { _ => fail bad("no terminal to ask for the password: use --password-file") }
+    if new {
+        let second = std.sys.Tty.prompt_no_echo("once more: ", 1024) catch { _ => fail bad("no terminal to ask for the password: use --password-file") }
+        if first.view_of().to_vec() != second.view_of().to_vec() { fail bad("the two passwords differ") }
+        if first.is_empty() { fail bad("an empty password protects nothing") }
+    }
+    first.view_of().to_vec()
+}
+
+priv fn secret_from(k: KeySource) -> uint.U256 needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { stiletto.mcp.ToolError } {
+    let given: u64 = (if k.keystore is .Some(_) { 1 } else { 0 }) + (if k.key_file is .Some(_) { 1 } else { 0 }) + (if k.phrase_file is .Some(_) { 1 } else { 0 })
+    if given != 1 { fail bad("name one key: --keystore, --key-file or --phrase-file") }
+    if k.keystore is .Some(path) {
+        let json = std.sys.Fs.read_text(path) catch { _ => fail bad("cannot read $path") }
+        let password = password_for(k.password_file, false)?
+        defer std.crypto.Wipe.wipe_in_place(mut password)
+        return stiletto.crypto.open_keystore(json, password) catch { e => match e {
+            .WrongPassword => fail bad("wrong password")
+            .TooCostly => fail bad("$path asks for more work than any wallet does")
+            .Malformed(what) => fail bad("$path is no keystore: bad $what")
+        } }
+    }
+    if k.key_file is .Some(path) {
+        let text = read_bare(path)?
+        defer std.crypto.Wipe.wipe_in_place(mut text)
+        let b = stiletto.codec.from_hex(std.text.from_utf8_lossy(text)) catch { _ => fail bad("$path holds no hex key") }
+        defer std.crypto.Wipe.wipe_in_place(mut b)
+        if b.len() != 32 { fail bad("$path holds no 32-byte key") }
+        return uint.U256.from_be_slice(b) ?? uint.U256.ZERO
+    }
+    if k.index >= 10_000 { fail bad("--index goes up to 9999") }
+    let phrase = read_bare(k.phrase_file ?? "")?
+    defer std.crypto.Wipe.wipe_in_place(mut phrase)
+    let all = stiletto.crypto.phrase_keys(phrase, b"", k.index + 1) catch { _ => fail bad("no keys can be made from that phrase") }
+    all[k.index.to_u64()]
+}
+
+priv fn address_of(secret: uint.U256) -> stiletto.codec.Address fails { stiletto.mcp.ToolError } {
+    let p = stiletto.crypto.public_key(secret) catch { _ => fail bad("the key is not one that the curve has") }
+    p.address()
+}
+
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { stiletto.mcp.ToolError } {
+    let b = std.sys.Random.bytes(n) catch { _ => fail bad("the system gives no random bytes") }
+    if b.len() != n { fail bad("the system gives no random bytes") }
+    b
+}
+
+/// Writes a keystore that only its owner may read, and never over another file.
+priv fn save_key(path: str, secret: uint.U256, password_file: Option<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Random } fails { stiletto.mcp.ToolError } {
+    if std.sys.Fs.exists(path) ?? true { fail bad("$path exists already, and no file is replaced") }
+    let password = password_for(password_file, true)?
+    defer std.crypto.Wipe.wipe_in_place(mut password)
+    let chance = random_bytes(64)?
+    let json = stiletto.crypto.seal_keystore(secret, password, chance) catch { _ => fail bad("the key is not one that the curve has") }
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+        let written = try std.sys.Fs.write_all(fd, json)
+        std.sys.Fs.close(move fd)?
+        written?
+    } catch { std.sys.IoError { kind, .. } => fail bad("cannot write $path: $kind") }
+}
+
+priv fn key_command(action: str, file: Option<str>, k: KeySource) needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Random } fails { stiletto.mcp.ToolError, std.sys.IoError } {
+    match action {
+        "new" | "import" => {
+            let .Some(path) = file else { fail bad("name the file to write") }
+            let secret = if action == "import" { secret_from(KeySource { password_file: .None, ..k.clone() })? } else {
+                // One in 2^128 is no key.
+                let x = uint.U256.ZERO
+                while x.is_zero() || x.ge(stiletto.crypto.secp_order()) {
+                    let b = random_bytes(32)?
+                    x = uint.U256.from_be_slice(b) ?? uint.U256.ZERO
+                    std.crypto.Wipe.wipe_in_place(mut b)
+                }
+                x
+            }
+            save_key(path, secret, k.password_file)?
+            out(address_of(secret)?.checksum())?
+        }
+        "address" => {
+            let from = if file is .Some(_) { KeySource { keystore: file.clone(), ..k.clone() } } else { k.clone() }
+            out(address_of(secret_from(from)?)?.checksum())?
+        }
+        _ => fail bad("no action `$action`: use new, import or address")
+    }
+}
+
+priv fn word_or_zero(c: std.json.Cursor, name: str) -> uint.U256 fails { stiletto.codec.BadJson } {
+    if stiletto.codec.maybe(c, name)? is .Some(v) { stiletto.codec.read_u256(v, name)? } else { uint.U256.ZERO }
+}
+
+/// An unsigned transaction's JSON, with the names that nodes use.
+priv fn transaction_from(json: str) -> stiletto.codec.Transaction fails { stiletto.mcp.ToolError } {
+    let c = std.json.Cursor.new(json)
+    try {
+        let old = stiletto.codec.maybe(c, "gasPrice")? is .Some(_)
+        let data: Vec<u8> = []
+        for name in ["input", "data"] { if data.is_empty() && stiletto.codec.maybe(c, name)? is .Some(v) { data = stiletto.codec.read_data(v, name)? } }
+        stiletto.codec.Transaction {
+            ty: if old { 0 } else { 2 }, chain_id: .Some(stiletto.codec.read_u64(stiletto.codec.need(c, "chainId")?, "chainId")?)
+            nonce: stiletto.codec.read_u64(stiletto.codec.need(c, "nonce")?, "nonce")?, gas_limit: stiletto.codec.read_u64(stiletto.codec.need(c, "gas")?, "gas")?
+            max_fee: stiletto.codec.read_u256(stiletto.codec.need(c, if old { "gasPrice" } else { "maxFeePerGas" })?, "fee")?
+            priority_fee: word_or_zero(c, if old { "gasPrice" } else { "maxPriorityFeePerGas" })?, value: word_or_zero(c, "value")?, data
+            to: if stiletto.codec.maybe(c, "to")? is .Some(v) { .Some(stiletto.codec.read_address(v, "to")?) } else { .None }
+            access_list: [], max_blob_fee: uint.U256.ZERO, blob_hashes: [], authorizations: [], y_parity: 0, r: uint.U256.ZERO, s: uint.U256.ZERO
+        }
+    } catch { e => fail bad("bad ${e.what} in the transaction") }
+}
+
+priv fn sign_command(kind: str, value: str, k: KeySource) needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { stiletto.mcp.ToolError, std.sys.IoError } {
+    if kind == "tx" {
+        let tx = transaction_from(std.sys.Fs.read_text(value) catch { _ => fail bad("cannot read $value") })?
+        let secret = secret_from(k)?
+        stiletto.crypto.sign_transaction(mut tx, secret) catch { _ => fail bad("the key is not one that the curve has") }
+        return out(stiletto.codec.to_hex(stiletto.codec.rlp.encode_tx(tx)))?
+    }
+    let hash = match kind {
+        "message" => stiletto.codec.personal_hash(if value.starts_with("0x") { stiletto.mcp.parse_hex(value)? } else { std.bytes.of_str(value) })
+        "hash" => stiletto.codec.b256_from_hex(value) catch { _ => fail bad("not a 32-byte hash: $value") }
+        "typed" => {
+            let text = std.sys.Fs.read_text(value) catch { _ => fail bad("cannot read $value") }
+            let h = stiletto.codec.typed_data_hash(text) catch { e => fail bad("bad typed data at `${e.what}`") }
+            h.digest
+        }
+        _ => fail bad("no kind `$kind`: use message, typed, hash or tx")
+    }
+    let secret = secret_from(k)?
+    let sig = stiletto.crypto.sign(hash, secret) catch { _ => fail bad("the key is not one that the curve has") }
+    out(stiletto.codec.to_hex(sig.to_bytes()))?
+}

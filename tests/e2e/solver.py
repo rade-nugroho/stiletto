@@ -1,4 +1,5 @@
 """Fuzzes contracts whose faults chance does not find, without and with `--solver z3`. Needs solc, z3 and ./stiletto."""
+import concurrent.futures
 import json
 import os
 import shutil
@@ -137,6 +138,14 @@ with tempfile.TemporaryDirectory() as d:
         s = out["solver"]
         check(f"{name}: with z3", got == wanted and not err, f"missing {sorted(set(wanted) - set(got))}, unexpected {sorted(set(got) - set(wanted))}, {s} {err}")
         check(f"{name}: no mismatch", "mismatches" not in s)
+
+    # Every path: a fault is found, or something is named that was not followed. These need another call first.
+    later = {"use(uint256)", "late(uint256)", "spend(uint256,uint256)"}
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
+        ran = list(pool.map(lambda c: fuzz(os.path.join(d, c[0] + ".json"), "--solver", "z3", "--every-path", "--runs", "1", *c[2]), cases))
+    for (name, wanted, _), (got, out, _) in zip(cases, ran):
+        silent = [x["function"] for x in out.get("everyPath", []) if x["function"] in set(wanted) - later and x.get("allTried")]
+        check(f"{name}: no fault passes for none", not silent, silent)
 
     # The failures as tests for forge, which knows nothing of z3.
     if shutil.which("forge"):

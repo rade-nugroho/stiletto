@@ -1,0 +1,140 @@
+namespace stiletto.source
+
+// What is known of a value without running anything: where it came from, and which local variables it was made of.
+
+/// It is msg.sender.
+pub const SENDER: u32 = 1
+/// It is true only if msg.sender is someone, or false only then with NOT.
+pub const ASKED: u32 = 2
+pub const NOT: u32 = 4
+/// It was looked up under msg.sender.
+pub const KEYED: u32 = 8
+/// Whoever sends the transaction chose it, or what it was made from.
+pub const CALLER: u32 = 16
+pub const STORED: u32 = 32
+/// Nothing but constants and immutables are in it.
+pub const FIXED: u32 = 64
+/// Another contract gave it.
+pub const OUTSIDE: u32 = 128
+pub const TIME: u32 = 256
+/// A block value that is random only to those who do not make the block.
+pub const CHANCE: u32 = 512
+/// It is tx.origin, or was looked up under it.
+pub const ORIGIN: u32 = 1024
+/// These have gone into it.
+pub const HASHED: u32 = 2048
+pub const CHAIN: u32 = 4096
+pub const SELF: u32 = 8192
+pub const COUNTER: u32 = 16384
+/// A division made it, and what was cut off is lost.
+pub const DIVIDED: u32 = 32768
+/// It is what ecrecover gave.
+pub const SIGNER: u32 = 65536
+/// It is a stored array's length; the cell is the array.
+pub const LENGTH: u32 = 131072
+/// It is msg.value.
+pub const PAID: u32 = 262144
+/// Two or more values of any length stand in it side by side without their lengths.
+pub const PACKED: u32 = 524288
+/// It is zero.
+pub const ZERO: u32 = 1048576
+
+/// It is true only if msg.sender is who they say they are, or false only then with NOT.
+pub const MINE: u32 = 2097152
+/// A product is in it, so that dividing it loses little.
+pub const SCALED: u32 = 4194304
+
+/// What holds only of the very value, and not of what is made from it.
+priv const ITSELF: u32 = SENDER | ASKED | MINE | NOT | KEYED | ORIGIN | SIGNER | LENGTH | PAID | ZERO
+
+/// Numbers in the sets are those of the function's parameters, whose values only its callers know.
+@derive(Copy, Eq)
+pub struct Origin {
+    pub flags: u32 = 0
+    /// It is one of these.
+    pub same: u64 = 0
+    /// It says whether one of these may do something.
+    pub about: u64 = 0
+    /// It was looked up under one of these.
+    pub keyed: u64 = 0
+    /// It was made from these.
+    pub from: u64 = 0
+    /// Cells it was made from, as their numbers' rest by 64 and by 61: two are seldom taken for one another.
+    pub near: u64 = 0
+    pub far: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub struct Val {
+    pub o: Origin = Origin {}
+    /// The storage it stands for, if it does.
+    pub cell: u32 = 0
+    /// That storage is an entry of a mapping or an array, found with `key`.
+    pub inside: bool = false
+    pub key: Origin = Origin {}
+    /// Local variables in it.
+    pub vars: u64 = 0
+    /// No more than so many bits.
+    pub bits: u64 = 256
+    /// For a quotient, the expression it was divided by.
+    pub by: u32 = 0
+}
+
+pub fn Origin.is(o: Origin, flag: u32) -> bool { o.flags & flag != 0 }
+
+pub fn Origin.join(a: Origin, b: Origin) -> Origin {
+    Origin { flags: (a.flags | b.flags) & ~FIXED | a.flags & b.flags & FIXED, same: a.same | b.same, about: a.about | b.about, keyed: a.keyed | b.keyed, from: a.from | b.from, near: a.near | b.near, far: a.far | b.far }
+}
+
+/// Of something made from the value.
+pub fn Origin.made(o: Origin) -> Origin {
+    Origin { flags: o.flags & ~ITSELF | (if o.flags & (PAID | SENDER) != 0 { CALLER } else { 0 }), from: o.from | o.same, near: o.near, far: o.far }
+}
+
+pub fn Val.made(v: Val) -> Val { Val { o: v.o.made(), vars: v.vars } }
+
+pub fn Val.join(a: Val, b: Val) -> Val {
+    Val {
+        o: a.o.join(b.o), cell: if a.cell == NONE { b.cell } else { a.cell }, inside: a.inside || b.inside, key: a.key.join(b.key)
+        vars: a.vars | b.vars, bits: std.num.max(a.bits, b.bits), by: if a.by == NONE { b.by } else { a.by }
+    }
+}
+
+/// With what the caller gave in place of parameters.
+pub fn Origin.given(o: Origin, args: [Val]) -> Origin {
+    let out = Origin { flags: o.flags, near: o.near, far: o.far }
+    for i in 0..std.num.min(args.len, 64) {
+        let a = args[i].o
+        let bit = 1u64 << i
+        if o.same & bit != 0 { out = Origin { flags: out.flags | a.flags & ~FIXED, same: out.same | a.same, about: out.about | a.about, keyed: out.keyed | a.keyed, from: out.from | a.from, near: out.near | a.near, far: out.far | a.far } }
+        if o.from & bit != 0 {
+            let x = a.made()
+            out.flags |= x.flags & ~FIXED
+            out.from |= x.from
+            out.near |= x.near
+            out.far |= x.far
+        }
+        if o.about & bit != 0 {
+            if a.is(SENDER) { out.flags |= ASKED }
+            out.about |= a.same
+        }
+        if o.keyed & bit != 0 {
+            if a.is(SENDER) { out.flags |= KEYED }
+            if a.is(ORIGIN) { out.flags |= ORIGIN }
+            out.keyed |= a.same
+        }
+    }
+    out
+}
+
+/// With a cell it was read from.
+pub fn Origin.of(o: Origin, cell: u32) -> Origin { Origin { near: o.near | 1u64 << (cell % 64).to_u64(), far: o.far | 1u64 << (cell % 61).to_u64(), ..o } }
+
+pub fn Origin.may_hold(o: Origin, cell: u32) -> bool { o.near >> (cell % 64).to_u64() & 1 == 1 && o.far >> (cell % 61).to_u64() & 1 == 1 }
+
+pub fn Origin.near_any(o: Origin, cells: Bits) -> bool { cells.list().any { x => o.may_hold(x) } }
+
+/// For a function that anyone can call, whose parameters are the caller's.
+pub fn Origin.open(o: Origin) -> Origin {
+    Origin { flags: o.flags | (if o.same | o.from != 0 { CALLER } else { 0 }) }
+}

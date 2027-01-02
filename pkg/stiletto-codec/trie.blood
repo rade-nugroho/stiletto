@@ -1,0 +1,266 @@
+namespace stiletto.codec.trie
+
+// Merkle-Patricia tries: the root of a whole set of entries, and the check of a proof against a root. Neither recurses.
+
+/// The root of a trie that holds nothing: the hash of an empty RLP string.
+pub const EMPTY_ROOT: stiletto.codec.B256 = stiletto.codec.B256 { bytes: [
+    0x56, 0xe8, 0x1f, 0x17, 0x1b, 0xcc, 0x55, 0xa6, 0xff, 0x83, 0x45, 0xe6, 0x92, 0xc0, 0xf8, 0x6e,
+    0x5b, 0x48, 0xe0, 0x1b, 0x99, 0x6c, 0xad, 0xc0, 0x01, 0x62, 0x2f, 0xb5, 0xe3, 0x63, 0xb4, 0x21,
+] }
+
+/// One entry. The value must not be empty, which to a trie means that the key is absent.
+pub struct Entry { pub key: Vec<u8>, pub value: Vec<u8> }
+
+/// The four fields of an account that the state root covers.
+@derive(Eq)
+pub struct Account { pub nonce: u64, pub balance: uint.U256, pub storage_root: stiletto.codec.B256, pub code_hash: stiletto.codec.B256 }
+
+pub fn Account.encode(a: Account) -> Vec<u8> {
+    let out: Vec<u8> = []
+    stiletto.codec.rlp.put_u64(mut out, a.nonce)
+    stiletto.codec.rlp.put_u256(mut out, a.balance)
+    stiletto.codec.rlp.put_bytes(mut out, a.storage_root.bytes)
+    stiletto.codec.rlp.put_bytes(mut out, a.code_hash.bytes)
+    stiletto.codec.rlp.wrap_list(mut out, 0)
+    out
+}
+
+/// The root of a list whose keys are its positions, as for a block's transactions, receipts and withdrawals.
+pub fn ordered_root(move values: Vec<Vec<u8>>) -> stiletto.codec.B256 {
+    let entries: Vec<Entry> = []
+    for value in move values {
+        let key: Vec<u8> = []
+        stiletto.codec.rlp.put_u64(mut key, entries.len())
+        entries.push(Entry { key, value })
+    }
+    root(move entries)
+}
+
+/// The root of a trie filed under the hashes of its keys, as for accounts and storage. The keys must differ.
+pub fn secure_root(move entries: Vec<Entry>) -> stiletto.codec.B256 {
+    for i in 0..entries.len() { entries[i].key = stiletto.codec.keccak(entries[i].key).bytes.to_vec() }
+    root(move entries)
+}
+
+// ---- building ----
+
+priv fn nibble(key: [u8], i: u64) -> u64 { (if i % 2 == 0 { key[i / 2] >> 4 } else { key[i / 2] & 15 }).to_u64() }
+
+/// How many nibbles two keys begin with in common.
+priv fn shared(a: [u8], b: [u8]) -> u64 {
+    let end = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < end && a[i] == b[i] { i += 1 }
+    if i < end && a[i] >> 4 == b[i] >> 4 { 2 * i + 1 } else { 2 * i }
+}
+
+/// Writes the nibbles `from..to` of a key in the compact form that also tells a leaf from an extension.
+priv fn put_path(mut out: Vec<u8>, key: [u8], from: u64, to: u64, leaf: bool) {
+    let mark: u8 = if leaf { 0x20 } else { 0 }
+    let path: Vec<u8> = []
+    let at = from
+    if (to - from) % 2 == 1 {
+        path.push(mark | 0x10 | nibble(key, at).to_u8())
+        at += 1
+    } else { path.push(mark) }
+    while at < to {
+        path.push((nibble(key, at) << 4 | nibble(key, at + 1)).to_u8())
+        at += 2
+    }
+    stiletto.codec.rlp.put_bytes(mut out, path)
+}
+
+/// Replaces the node written since `from` by what its parent holds: its hash, or the node itself when that is shorter.
+priv fn seal(mut out: Vec<u8>, from: u64) {
+    if out.len() - from < 32 { return }
+    let hash = stiletto.codec.keccak(out[from..])
+    out.truncate(from)
+    stiletto.codec.rlp.put_bytes(mut out, hash.bytes)
+}
+
+/// A branch still being filled.
+@derive(Copy)
+priv struct Branch {
+    /// How many nibbles lead to its children, the one that tells them apart included.
+    below: u64
+    /// Where its children begin in the output.
+    from: u64
+    /// Children written so far, absent ones too.
+    filled: u64
+    /// The entry whose key ends here.
+    value: Option<u64>
+}
+
+/// Marks the children before `child` absent, so that it can be written next.
+priv fn fill(mut out: Vec<u8>, mut b: Branch, child: u64) {
+    while b.filled < child {
+        out.push(0x80)
+        b.filled += 1
+    }
+    b.filled += 1
+}
+
+/// Goes through the entries in order with one stack of the branches above the current one. Each entry hangs from the deeper of
+/// the two branches it shares with its neighbours, and a branch is complete once the next entry parts from it higher up.
+priv fn root(move entries: Vec<Entry>) -> stiletto.codec.B256 {
+    if entries.is_empty() { return EMPTY_ROOT }
+    entries.sort_unstable_by { a, b => a.key.cmp(b.key) }
+    let out: Vec<u8> = []
+    let open: Vec<Branch> = []
+    // `Branch.below` of the branch shared with the entry before, or 0.
+    let before: u64 = 0
+    for i in 0..entries.len() {
+        let key: [u8] = entries[i].key
+        let after: u64 = if i + 1 < entries.len() { shared(key, entries[i + 1].key) + 1 } else { 0 }
+        let under = std.num.max(before, after)
+        if after > before { open.push(Branch { below: after, from: out.len(), filled: 0, value: .None }) }
+        if 2 * key.len() < under {
+            open[open.len() - 1].value = .Some(i)
+        } else {
+            if under > 0 { fill(mut out, mut open[open.len() - 1], nibble(key, under - 1)) }
+            let at = out.len()
+            put_path(mut out, key, under, 2 * key.len(), true)
+            stiletto.codec.rlp.put_bytes(mut out, entries[i].value)
+            stiletto.codec.rlp.wrap_list(mut out, at)
+            if under > 0 { seal(mut out, at) }
+        }
+        while open.len() > 0 && open[open.len() - 1].below > after {
+            let b = open[open.len() - 1]
+            open.truncate(open.len() - 1)
+            fill(mut out, mut b, 16)
+            if b.value is .Some(v) { stiletto.codec.rlp.put_bytes(mut out, entries[v].value) } else { out.push(0x80) }
+            stiletto.codec.rlp.wrap_list(mut out, b.from)
+            let up = if open.len() > 0 { std.num.max(open[open.len() - 1].below, after) } else { after }
+            if up == 0 && b.below == 1 { break }
+            seal(mut out, b.from)
+            let node = out[b.from..].to_vec()
+            out.truncate(b.from)
+            if up > 0 {
+                if open.is_empty() || open[open.len() - 1].below < up { open.push(Branch { below: up, from: b.from, filled: 0, value: .None }) }
+                fill(mut out, mut open[open.len() - 1], nibble(key, up - 1))
+            }
+            let at = out.len()
+            if b.below - 1 > up { put_path(mut out, key, up, b.below - 1, false) }
+            out.push_bytes(node)
+            if b.below - 1 > up {
+                stiletto.codec.rlp.wrap_list(mut out, at)
+                if up > 0 { seal(mut out, at) }
+            }
+        }
+        before = after
+    }
+    stiletto.codec.keccak(out)
+}
+
+// ---- proofs ----
+
+/// A proof shows nothing; `what` says why.
+@derive(Show)
+pub struct BadProof { pub what: str }
+
+/// The account that an EIP-1186 `accountProof` proves, or nothing when it proves that there is none. Other fields of the
+/// answer, such as its balance, are the node's word alone until they are compared with this.
+pub fn proven_account(state_root: stiletto.codec.B256, address: stiletto.codec.Address, proof: Vec<Vec<u8>>) -> Option<Account> fails { BadProof } {
+    let .Some(value) = proven(state_root, address.bytes, proof)? else { return .None }
+    .Some(read_account(value) catch { _ => fail BadProof { what: "the value is not an account" } })
+}
+
+/// The value of a slot that an EIP-1186 `storageProof` proves. An absent slot holds zero.
+pub fn proven_slot(storage_root: stiletto.codec.B256, slot: uint.U256, proof: Vec<Vec<u8>>) -> uint.U256 fails { BadProof } {
+    let .Some(value) = proven(storage_root, slot.to_be_bytes(), proof)? else { return uint.U256.ZERO }
+    let x = read_slot(value) catch { _ => fail BadProof { what: "the value is not a word" } }
+    if x.is_zero() { fail BadProof { what: "a slot of zero is stored" } }
+    x
+}
+
+priv fn read_account(value: [u8]) -> Account fails { stiletto.codec.rlp.Error } {
+    let outer = stiletto.codec.rlp.Reader.new(value)
+    let r = outer.list()?
+    outer.finish()?
+    let a = Account { nonce: r.u64()?, balance: r.u256()?, storage_root: r.b256()?, code_hash: r.b256()? }
+    r.finish()?
+    a
+}
+
+priv fn read_slot(value: [u8]) -> uint.U256 fails { stiletto.codec.rlp.Error } {
+    let r = stiletto.codec.rlp.Reader.new(value)
+    let x = r.u256()?
+    r.finish()?
+    x
+}
+
+/// The value filed under the hash of `key`, or nothing when the proof shows that there is none. The proof lists every node that
+/// its parent names by hash, from the root down, and nothing else.
+priv fn proven(root: stiletto.codec.B256, key: [u8], proof: Vec<Vec<u8>>) -> Option<Vec<u8>> fails { BadProof } {
+    walk(root, stiletto.codec.keccak(key).bytes, proof) catch {
+        BadProof { what } => fail BadProof { what }
+        _ => fail BadProof { what: "a node is malformed" }
+    }
+}
+
+priv fn walk(root: stiletto.codec.B256, path: [u8], proof: Vec<Vec<u8>>) -> Option<Vec<u8>> fails { BadProof, stiletto.codec.rlp.Error } {
+    // Nodes send either nothing or the empty node for an empty trie.
+    if root == EMPTY_ROOT && (proof.is_empty() || (proof.len() == 1 && proof[0] == [0x80])) { return .None }
+    let used: u64 = 0
+    let at: u64 = 0
+    let link: Vec<u8> = []
+    stiletto.codec.rlp.put_bytes(mut link, root.bytes)
+    let found: Option<Vec<u8>> = .None
+    while true {
+        let node = follow(link, proof, mut used)?
+        let outer = stiletto.codec.rlp.Reader.new(node)
+        let r = outer.list()?
+        outer.finish()?
+        let items: u64 = 0
+        let rest = r
+        while !rest.is_done() {
+            let _ = rest.raw()?
+            items += 1
+        }
+        if items == 17 {
+            if at == 64 { fail BadProof { what: "a branch lies below the end of the path" } }
+            for _ in 0..nibble(path, at) { let _ = r.raw()? }
+            link = r.raw()?.to_vec()
+            at += 1
+            if link == [0x80] { break }
+            continue
+        }
+        if items != 2 { fail BadProof { what: "a node has $items items" } }
+        let part = r.bytes()?
+        if part.is_empty() || part[0] >= 0x40 || (part[0] & 0x10 == 0 && part[0] & 15 != 0) { fail BadProof { what: "a path is malformed" } }
+        let skip: u64 = if part[0] & 0x10 == 0 { 2 } else { 1 }
+        let len = 2 * part.len() - skip
+        let leaf = part[0] >= 0x20
+        // All keys are as long as the path, so a leaf ends exactly where it does, and an extension before.
+        if (if leaf { at + len != 64 } else { len == 0 || at + len >= 64 }) { fail BadProof { what: "a path has the wrong length" } }
+        let same = true
+        for i in 0..len { if nibble(part, skip + i) != nibble(path, at + i) { same = false } }
+        if leaf {
+            let value = r.bytes()?
+            if value.is_empty() { fail BadProof { what: "a leaf is empty" } }
+            if same { found = .Some(value.to_vec()) }
+            break
+        }
+        if !same { break }
+        link = r.raw()?.to_vec()
+        at += len
+    }
+    if used != proof.len() { fail BadProof { what: "the proof goes on after its end" } }
+    found
+}
+
+/// The node that `link` stands for: the next of the proof when it is a hash, and otherwise itself.
+priv fn follow(link: Vec<u8>, proof: Vec<Vec<u8>>, mut used: u64) -> Vec<u8> fails { BadProof, stiletto.codec.rlp.Error } {
+    let r = stiletto.codec.rlp.Reader.new(link)
+    if r.is_list()? {
+        if link.len() >= 32 { fail BadProof { what: "a node that should be hashed is not" } }
+        return link.clone()
+    }
+    let want = r.b256()?
+    if used >= proof.len() { fail BadProof { what: "the proof ends before the path does" } }
+    let node = proof[used].clone()
+    if stiletto.codec.keccak(node) != want { fail BadProof { what: "node $used does not have the hash its parent names" } }
+    if used > 0 && node.len() < 32 { fail BadProof { what: "a node is hashed that should not be" } }
+    used += 1
+    node
+}

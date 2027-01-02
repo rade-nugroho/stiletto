@@ -1,0 +1,7 @@
+/// `stiletto.source`: contracts read from solc's syntax tree, what each function does and in which order, and faults that bytecode does not show.
+Package {
+    name: "stiletto-source"
+    src: "."
+    caps: []
+    deps: [Dep { name: "stiletto-bytecode" }, Dep { name: "stiletto-codec" }, Dep { name: "uint", source: .Blood }]
+}

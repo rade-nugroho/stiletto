@@ -75,7 +75,7 @@ def main():
     send({"method": "notifications/initialized"})
 
     tools = {t["name"]: t for t in ask("tools/list", {})["result"]["tools"]}
-    assert set(tools) == {"map", "scan", "disassemble", "encode", "decode", "hash", "trace", "call", "fuzz"}
+    assert set(tools) == {"map", "scan", "source", "disassemble", "encode", "decode", "hash", "trace", "call", "fuzz"}
     assert all(t["annotations"]["readOnlyHint"] for t in tools.values())
 
     assert call("hash", kind="selector", value="transfer(address,uint256)") == (False, "0xa9059cbb")

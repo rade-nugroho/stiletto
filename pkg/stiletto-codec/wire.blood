@@ -190,3 +190,30 @@ pub fn decode_tx(src: [u8]) -> stiletto.codec.Transaction fails { Error } {
     }
 }
 
+/// The list of logs as receipts hold it.
+pub fn put_logs(mut out: Vec<u8>, logs: Vec<stiletto.codec.Log>) {
+    let from = out.len()
+    for l in logs {
+        let at = out.len()
+        put_bytes(mut out, l.address.bytes)
+        let topics = out.len()
+        for t in l.topics { put_bytes(mut out, t.bytes) }
+        wrap_list(mut out, topics)
+        put_bytes(mut out, l.data)
+        wrap_list(mut out, at)
+    }
+    wrap_list(mut out, from)
+}
+
+/// The receipt of a transaction of type `ty`, as the receipts root covers it. `total_gas` is the block's gas up to and with it.
+pub fn encode_receipt(ty: u8, success: bool, total_gas: u64, logs: Vec<stiletto.codec.Log>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if ty != 0 { out.push(ty) }
+    let from = out.len()
+    put_u64(mut out, if success { 1 } else { 0 })
+    put_u64(mut out, total_gas)
+    put_bytes(mut out, stiletto.codec.logs_bloom(logs))
+    put_logs(mut out, logs)
+    wrap_list(mut out, from)
+    out
+}

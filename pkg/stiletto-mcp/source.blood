@@ -1,0 +1,113 @@
+namespace stiletto.mcp
+
+// Finds the files that hold solc's syntax trees, and the sources they were made from.
+
+priv const MOST_FILE: u64 = 256 * 1024 * 1024
+priv const MOST_BYTES: u64 = 1024 * 1024 * 1024
+priv const MOST_FILES: u64 = 50_000
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let about = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    about.kind is .Dir
+}
+
+priv fn text_of(path: str, most: u64) -> Option<str> needs { std.sys.Fs } {
+    // Refuses pipes and devices, which may never end.
+    let b = std.sys.Fs.read_regular_bounded(path, most) catch { _ => return .None }
+    .Some(std.text.from_utf8_lossy(b.view_of()))
+}
+
+priv fn read_model(path: str) -> stiletto.source.Model needs { std.sys.Fs } fails { ToolError } {
+    let t = stiletto.source.Tree.new()
+    if is_folder(path) { read_folder(path, mut t)? } else {
+        let text = text_of(path, MOST_FILE) ?? fail no("not a file that can be read, or too large: $path")
+        t.add(text) catch { e => fail no("$path: ${e.what}") }
+    }
+    find_sources(path, mut t)
+    stiletto.source.Model.new(move t)
+}
+
+/// Every artifact with a tree, or else the newest build-info files.
+priv fn read_folder(path: str, mut t: stiletto.source.Tree) needs { std.sys.Fs } fails { ToolError } {
+    let entries = std.fs_ops.walk_dir(path) catch { _ => fail no("cannot read the folder $path") }
+    let left = MOST_BYTES
+    let builds: Vec<(i64, str)> = []
+    let why = "no JSON files in it"
+    let count: u64 = 0
+    for e in entries {
+        if e.is_dir || !e.path.ends_with(".json") { continue }
+        if e.path.contains("build-info/") {
+            let about = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(e.path)) catch { _ => continue }
+            builds.push((about.modified.ns, e.path.clone()))
+            continue
+        }
+        count += 1
+        if count > MOST_FILES { break }
+        let text = text_of(e.path, std.num.min(MOST_FILE, left)) ?? { continue }
+        left -= text.len()
+        t.add(text) catch { x => { why = x.what.clone(); continue } }
+    }
+    if !t.units.is_empty() { return }
+    builds.sort_by { a, b => b.0.cmp(a.0) }
+    for b in builds {
+        let text = text_of(b.1, std.num.min(MOST_FILE, left)) ?? { continue }
+        left -= text.len()
+        t.add(text) catch { x => { why = x.what.clone(); continue } }
+    }
+    if t.units.is_empty() { fail no("$path: $why") }
+}
+
+/// Looks for each source where the compiler was run: next to the file given, or a few folders above it.
+priv fn find_sources(path: str, mut t: stiletto.source.Tree) needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    let at = path.clone()
+    for _ in 0..5 {
+        let up: str = std.path.parent(at) ?? ""
+        roots.push(if up.is_empty() { "." } else { up.clone() })
+        if up.is_empty() || up == "/" || up == "." { break }
+        at = up
+    }
+    if !roots.contains(".") { roots.push(".") }
+    for i in 0..t.units.len() {
+        if !t.units[i].lines.is_empty() || t.units[i].path.is_empty() { continue }
+        let name = t.units[i].path.clone()
+        for r in roots {
+            let full = if name.starts_with("/") { name.clone() } else { "$r/$name" }
+            if text_of(full, 16 * 1024 * 1024) is .Some(text) && t.attach(i.to_u32(), text) { break }
+            if name.starts_with("/") { break }
+        }
+    }
+}
+
+/// What the sources of a project show; with `next`, also what an upgrade to that version does to storage.
+pub fn look_at_source(path: str, contract: Option<str>, all: bool, next: Option<str>) -> stiletto.source.Report needs { std.sys.Fs } fails { ToolError } {
+    let m = read_model(path)?
+    let o = stiletto.source.Options { contract: contract.clone(), all }
+    let r = m.look(o)
+    if r.contracts.is_empty() {
+        if contract is .Some(name) { fail no("no contract `$name` in $path") }
+        fail no("nothing but interfaces, dependencies, tests and scripts in $path; --all looks at those too")
+    }
+    if next is .Some(p) {
+        let changes = stiletto.source.compare_versions(m, read_model(p)?, o)
+        for f in r.findings { changes.push(f.clone()) }
+        r.findings = changes
+    }
+    r
+}
+
+/// The same as JSON of at most so many bytes, for which the least severe findings are left out, and counted.
+pub fn source(path: str, contract: Option<str>, all: bool, next: Option<str>, most: u64) -> str needs { std.sys.Fs } fails { ToolError } {
+    let r = look_at_source(path, contract, all, next)?
+    while true {
+        let json = written() { mut w => r.write(contract is .Some(_), mut w) }
+        if json.len() <= most { return json }
+        if r.findings.is_empty() { break }
+        let keep = r.findings.len() / 2
+        r.omitted += r.findings.len() - keep
+        r.findings.truncate(keep)
+    }
+    fail no("the result is too long to give: name one `contract`, or use the command line")
+}
+
+priv fn named(s: str) -> Option<str> { if s.is_empty() { .None } else { .Some(s.clone()) } }

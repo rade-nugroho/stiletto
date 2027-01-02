@@ -1,0 +1,25 @@
+namespace stiletto.cli
+
+priv fn print_source(r: stiletto.source.Report, functions: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    out("${r.contracts.len()} contracts${if r.left_out > 0 { "; ${r.left_out} of dependencies, tests and scripts left out (--all)" } else { "" }}")?
+    if r.partial { out("warning: not all of the code could be followed, so findings may be missing")? }
+    if r.lost > 0 { out("warning: ${r.lost} imports lead to files of another build, and what they say is missing here; build again with `forge build --force --ast`")? }
+    if functions { for c in r.contracts { print_part(c)? } }
+    out(if r.findings.is_empty() { "\nno findings" } else { "\nfindings (leads from the source, to be verified)" })?
+    for f in r.findings {
+        out("  ${f.severity.name()}: ${f.kind} at ${f.place}${if f.function.is_empty() { "" } else { " in ${f.function}" }}${if f.code.is_empty() { "" } else { " [${f.code}]" }}\n      ${f.note}")?
+        if !f.path.is_empty() { out("      by ${std.text.join(f.path, " > ")}")? }
+    }
+}
+
+priv fn print_part(c: stiletto.source.Part) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    out("\n${c.name} at ${c.place}${if c.bases.is_empty() { "" } else { ", is ${std.text.join(c.bases, ", ")}" }}")?
+    for f in c.functions {
+        out("  ${f.name}  ${if f.view { "view" } else if f.asked { "sender tested" } else { "anyone, as far as seen" }}${if f.locked { ", locks" } else { "" }}")?
+        if !f.reads.is_empty() { out("      reads ${std.text.join(f.reads, ", ")}")? }
+        if !f.writes.is_empty() { out("      writes ${std.text.join(f.writes, ", ")}")? }
+        if !f.calls.is_empty() { out("      calls ${std.text.join(f.calls, ", ")}")? }
+    }
+    if !c.layout.is_empty() { out("  storage")? }
+    for s in c.layout { out("    ${s.slot}${if s.offset > 0 { " + ${s.offset}" } else { "" }}  ${s.name}  ${s.ty}  (${s.contract})")? }
+}

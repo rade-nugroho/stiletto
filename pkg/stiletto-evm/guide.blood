@@ -89,8 +89,12 @@ priv fn shadow_run(mut f: Fuzzer, mut m: Machine, steps: Vec<FuzzStep>) -> Shado
     m.world.restore(f.start)
     m.cheats.meddled = false
     m.cheats.mocks = f.mocks.clone()
+    m.cheats.forks = f.forks.clone()
+    m.cheats.selected = f.selected
     let p = new_shadow(m.key, f.env.fork, m.cheats.names)
     let env = f.env
+    if f.start_known is .Some(s) { be_strict(mut p, s) }
+    p.mocks = !f.mocks.is_empty()
     p.clock = fixed(mut p.terms, uint.U256.from_u64(env.timestamp))
     for i in 0..steps.len() {
         if p.over || p.wrong { break }
@@ -113,6 +117,8 @@ priv fn shadow_run(mut f: Fuzzer, mut m: Machine, steps: Vec<FuzzStep>) -> Shado
         let clock = p.clock
         let out = m.send(env, c, mut p)?
         let passed = out.status.is_success()
+        // Other inputs may need a little more.
+        if out.gas_used > (if alone { TEST_GAS } else { 10_000_000 }) / 2 { lose(mut p, "a run that takes more than half of its gas") }
         if alone { break }
         if !passed {
             p.clock = clock
@@ -145,6 +151,7 @@ priv fn source(mut p: Shadow, s: Source, bits: u64, value: uint.U256) -> u32 {
 /// Gives every number in the encoded arguments at `at` a term. Lengths, and how many items a list has, stay as they are,
 /// and so does text: changing it freely would not leave it text.
 priv fn mark(mut p: Shadow, mut cells: Vec<u64>, t: stiletto.codec.abi.Type, data: [u8], at: u64, step: u64) {
+    if p.sources.len() > 2000 { lose(mut p, "more than 2000 arguments") }
     if at + 32 > data.len() || p.sources.len() > 2000 { return }
     match t {
         .Uint(n) => mark_number(mut p, mut cells, data, step, at, 32, n, false)
@@ -272,6 +279,7 @@ priv fn changed(f: Fuzzer, p: Shadow, steps: Vec<FuzzStep>, inputs: [u32], value
             match s.place {
                 .Payment => out[i].value = values[k]
                 .Wait => out[i].wait = values[k].low_u64()
+                .Unsaid => ()
                 .Argument { at, len, bits, signed } => {
                     let x = if signed && values[k].bit(bits - 1) { values[k].bit_or(above(bits)) } else { values[k] }
                     let word = x.to_be_bytes()

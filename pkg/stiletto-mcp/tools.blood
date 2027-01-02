@@ -161,6 +161,10 @@ pub struct Traced {
     pub matches: Option<bool> = .None
     /// The caller had less ether than the call sends and was given the rest.
     pub funded: bool = false
+    /// What was paid on the OP Stack for posting the transaction's data, in wei.
+    pub data_fee: Option<uint.U256> = .None
+    /// Gas that Arbitrum would take for posting it.
+    pub l1_gas: Option<u64> = .None
 }
 
 pub const FUNDED_WARNING: str = "the caller does not own the ether this call sends, and was given it for the simulation"
@@ -169,8 +173,10 @@ pub const PARTIAL_WARNING: str = "the trace is too large to keep whole: some cal
 /// A mined transaction run again.
 pub struct Replayed {
     pub applied: stiletto.evm.Applied
-    /// Gas and success are what the chain recorded.
+    /// Gas and success are what the chain recorded, and on the OP Stack the fee for the data.
     pub matches: bool
+    /// The fee for the data, on the OP Stack.
+    pub data_fee: Option<uint.U256> = .None
 }
 
 /// Runs a mined transaction again in the state it met. `alone` skips the block's earlier transactions.
@@ -185,7 +191,9 @@ pub fn trace<P: stiletto.evm.Probe>(s: Setup, hash: str, alone: bool, mut p: P) 
     try {
         provide { stiletto.fork.Remote(url, pin, s.cache.clone(), .Replay { located: l.clone(), alone }) } {
             let a = l.replay(mut m, alone, mut p)?
-            Replayed { applied: a, matches: a.gas_used == l.gas_used && a.status.is_success() == l.success }
+            let data_fee = l.block.data_fee(l.index)
+            let same_fee = l.data_fee is .None || data_fee == l.data_fee
+            Replayed { applied: a, matches: same_fee && a.gas_used == l.gas_used && a.status.is_success() == l.success, data_fee }
         }
     } catch {
         stiletto.evm.StateError { what } => fail no(what)
@@ -200,6 +208,18 @@ pub struct Query {
     pub from: str = "0x0000000000000000000000000000000000000000"
     pub value: str = "0"
     pub block: str = "latest"
+    /// Changes to accounts and to the block for this call, in the JSON that `eth_call` takes.
+    pub overrides: Option<str> = .None
+    pub block_overrides: Option<str> = .None
+}
+
+priv fn changes_of(q: Query) -> stiletto.fork.Overrides fails { ToolError } {
+    let out = stiletto.fork.Overrides.none()
+    try {
+        if q.overrides is .Some(text) { out = stiletto.fork.read_overrides(std.json.Cursor.new(text))? }
+        if q.block_overrides is .Some(text) { out.read_block(std.json.Cursor.new(text))? }
+    } catch { e => fail no("bad ${e.what}") }
+    out
 }
 
 pub fn call(s: Setup, q: Query) -> Traced needs { http.Client, std.sys.Clock, std.sys.Fs } fails { ToolError } {
@@ -208,21 +228,27 @@ pub fn call(s: Setup, q: Query) -> Traced needs { http.Client, std.sys.Clock, st
         from: parse_address(q.from)?, to: .Some(parse_address(q.to)?), data: q.data.clone()
         value: stiletto.codec.parse_amount(q.value) catch { _ => fail no("not an amount: ${q.value}") }
     }
+    let changes = changes_of(q)?
     let b = stiletto.fork.fetch_block(url, q.block, false, s.fork) catch { e => fail rpc_failed(e) }
+    let env = changes.env(b.inside())
     let m = stiletto.evm.Machine.new(s.key)
     let t = stiletto.evm.CallTracer.new()
     let funded = false
     let applied = try {
-        provide { stiletto.fork.Remote(url, b.pin, s.cache.clone(), .Call { env: b.env, call: c.clone() }) } {
+        provide { stiletto.fork.Remote(url, b.pin, s.cache.clone(), .Call { env, call: c.clone() }) } {
+            b.furnish(mut m)?
+            changes.apply(mut m)?
             // Without this a caller short of ether would only show that it is.
             if m.world.balance(c.from)?.lt(c.value) {
                 m.world.set_balance(c.from, c.value)?
                 funded = true
             }
-            m.send(b.env, c, mut t)?
+            m.send(env, c, mut t)?
         }
     } catch { e => fail state_failed(e) }
-    Traced { applied, trace: t, funded }
+    // Only when the node says; the result stands without it.
+    let extra = stiletto.fork.extra_costs(url, b, c, applied.gas_used.saturating_add(21_000)) catch { _ => stiletto.fork.Extra { l1_gas: .None } }
+    Traced { applied, trace: t, funded, data_fee: extra.data_fee, l1_gas: extra.l1_gas }
 }
 
 pub fn Traced.json(t: Traced, returns: Option<str>) -> str fails { ToolError } {
@@ -232,6 +258,8 @@ pub fn Traced.json(t: Traced, returns: Option<str>) -> str fails { ToolError } {
     w.begin_object()
     w.field_str("status", if t.applied.status.is_success() { "success" } else if t.applied.status is .Reverted { "reverted" } else { "${t.applied.status}" })
     w.field_u64("gasUsed", t.applied.gas_used)
+    if t.data_fee is .Some(x) { w.field_str("dataFee", "$x") }
+    if t.l1_gas is .Some(x) { w.field_u64("l1Gas", x) }
     if t.matches is .Some(same) { w.field_bool("matchesChain", same) }
     if t.funded { w.field_bool("fundedCaller", true) }
     if t.trace.partial { w.field_bool("partial", true) }
@@ -255,6 +283,8 @@ pub struct Hunt {
     pub funds: str = "0"
     /// z3, to find inputs with that chance does not. Only whoever starts the program sets it.
     pub solver: Option<str> = .None
+    /// What a test may reach outside its own chain. Only whoever starts the program sets it.
+    pub allowed: stiletto.fork.Allowed = stiletto.fork.Allowed {}
 }
 
 pub struct Hunted {
@@ -279,16 +309,18 @@ pub fn hunt(s: Setup, h: Hunt) -> Hunted needs { http.Client, std.sys.Clock, std
     if h.solver is .Some(program) { provide { Z3(program) } { hunt_with(s, h)? } } else { provide { stiletto.evm.Solver.Absent } { hunt_with(s, h)? } }
 }
 
-priv fn hunt_with(s: Setup, h: Hunt) -> Hunted needs { http.Client, std.sys.Clock, std.sys.Fs, stiletto.evm.Solver } fails { ToolError } {
+priv fn hunt_with(s: Setup, h: Hunt) -> Hunted needs { http.Client, std.sys.Clock, std.sys.Fs, std.sys.Process, stiletto.evm.Solver } fails { ToolError } {
     let l = load(s, h.target, h.block)?
     let config = h.config.clone()
     config.solve = h.solver is .Some(_)
+    if config.every && !config.solve { fail no("going every way needs a solver") }
+    if config.every && l.address is .Some(_) { fail no("going every way needs a compiled artifact: what a chain keeps in storage is not all known here") }
     if config.senders.is_empty() { for i in 1..4 { config.senders.push(stiletto.codec.Address.from_low_u64(i * 0x10000)) } }
     try {
         if l.address is .Some(_) {
             let url = s.url()?
             let b = stiletto.fork.fetch_block(url, h.block, false, s.fork) catch { e => fail rpc_failed(e) }
-            provide { stiletto.fork.Remote(url, b.pin, s.cache.clone(), .Unknown) } { hunt_in(s, h, l, b.env, config)? }
+            provide { stiletto.fork.Remote(url, b.pin, s.cache.clone(), .Unknown) } { hunt_in(s, h, l, b.inside(), config)? }
         } else {
             let env = stiletto.evm.BlockEnv { fork: s.fork ?? .Osaka, chain_id: 31337, number: 1, timestamp: 1_700_000_000 }
             // What Foundry's tests find, and some count on.
@@ -296,7 +328,13 @@ priv fn hunt_with(s: Setup, h: Hunt) -> Hunted needs { http.Client, std.sys.Cloc
                 env.timestamp = 1
                 env.gas_limit = stiletto.evm.TEST_GAS
             }
-            provide { stiletto.evm.StateAccess.Empty } { hunt_in(s, h, l, env, config)? }
+            if h.allowed.is_nothing() { provide { stiletto.evm.StateAccess.Empty } { hunt_in(s, h, l, env, config)? } } else {
+                // Artifacts are in `out/File.sol/` of the project.
+                let folder = std.path.parent_view(h.target) ?? "."
+                for _ in 0..2 { folder = std.path.parent_view(folder) ?? "." }
+                let allowed = stiletto.fork.Allowed { folder: if folder.is_empty() { ".".clone() } else { folder.to_owned() }, cache: s.cache.clone(), fork: s.fork, ..h.allowed.clone() }
+                provide { stiletto.fork.Outside(allowed, stiletto.fork.no_chains()) } { hunt_in(s, h, l, env, config)? }
+            }
         }
     } catch {
         stiletto.evm.StateError { what } => fail no(what)
@@ -326,7 +364,7 @@ priv fn hunt_in(s: Setup, h: Hunt, l: Loaded, env: stiletto.evm.BlockEnv, move c
     needs { stiletto.evm.StateAccess, stiletto.evm.Solver, std.sys.Fs } fails { stiletto.evm.StateError, ToolError }
 {
     let m = stiletto.evm.Machine.new(s.key)
-    let births = Births { open: [], places: [], made: [] }
+    let births = Births { open: [], places: [], made: [], hashed: stiletto.evm.Preimages {} }
     let address = stiletto.codec.Address.from_low_u64(0xc0de0000)
     // Code from a chain is not ours to trust with them.
     if l.address is .None { m.allow_cheats()? }
@@ -388,6 +426,7 @@ priv fn hunt_in(s: Setup, h: Hunt, l: Loaded, env: stiletto.evm.BlockEnv, move c
         if (x.inputs.size() ?? std.u64.MAX) > MOST_CALL_DATA { fail no("`${x.label}` takes more than $MOST_CALL_DATA bytes of arguments, more than a transaction can carry") }
     }
     if target.methods.is_empty() { fail no("nothing to call: no function that changes state was found; name some with signatures") }
+    config.hashes = births.hashed.list.clone()
     let report = m.fuzz(now, target.clone(), config.clone())?
     Hunted { target, senders: config.senders.clone(), report, env: now, loaded: l.clone(), funds: stiletto.codec.parse_amount(h.funds) ?? uint.U256.ZERO }
 }
@@ -422,6 +461,25 @@ pub fn Hunted.json(h: Hunted) -> str {
             if x.late { w.field_bool("outOfTime", true) }
             if x.failed is .Some(why) { w.field_str("failed", why) }
             w.end_object()
+        }
+        if !h.report.explored.is_empty() {
+            w.key("everyPath")
+            w.begin_array()
+            for x in h.report.explored {
+                w.begin_object()
+                w.field_str("function", x.label)
+                w.field_u64("paths", x.ways)
+                if x.failed { w.field_bool("failed", true) } else { w.field_bool("allTried", x.left.is_empty() && x.same.is_empty()) }
+                for list in [("notFollowed", x.left.clone()), ("alwaysTheSame", x.same.clone())] {
+                    if list.1.is_empty() { continue }
+                    w.key(list.0)
+                    w.begin_array()
+                    for y in list.1 { w.str(y) }
+                    w.end_array()
+                }
+                w.end_object()
+            }
+            w.end_array()
         }
         w.key("failures")
         w.begin_array()
