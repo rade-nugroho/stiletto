@@ -68,10 +68,10 @@ impl Visitor for Deeds {
             0x47 => note(mut v, "selfbalance", p.pc)
             0xf5 => note(mut v, "create2", p.pc)
             0x55 => if v.late.contains(p.pc) { note(mut v, "write-after-call", p.pc) }
-            0xf4 => if peek(p, 1) is .Input { note(mut v, "delegate-input", p.pc) }
+            0xf4 => if plain(peek(p, 1)) is .Input { note(mut v, "delegate-input", p.pc) }
             0xf1 | 0xfa => {
                 if constant(peek(p, 1)) == .Some(uint.U256.ONE) { note(mut v, "ecrecover", p.pc) }
-                if peek(p, 1) is .Input { note(mut v, "call-input", p.pc) }
+                if plain(peek(p, 1)) is .Input { note(mut v, "call-input", p.pc) }
                 if op == 0xf1 && !(constant(peek(p, 2)) is .Some(x) && x.is_zero()) { note(mut v, "ether", p.pc) }
             }
             _ => {}
@@ -132,7 +132,7 @@ pub fn map(code: [u8], names: Vec<str>, as_kinds: Vec<str>) -> Mapped {
     for i in 0..found.found.len() {
         let e = found.found[i]
         let d = Deeds { selector: e.selector, known: wanted.clone(), sends: [], does: [], late: late.clone() }
-        if !walk(code, targets, found.paths[i].clone(), mut d, mut budget) { out.partial = true }
+        if !walk(code, targets, found.paths[i].clone(), false, mut d, mut budget) { out.partial = true }
         let t = fresh(e.selector, e.pc)
         for x in report.functions { if x.selector == e.selector && x.pc == e.pc { t = x } }
         if !t.guarded && !t.is_view() && !has_any([e.selector], EVERYONES) { note(mut d, "open", e.pc) }

@@ -42,6 +42,16 @@ priv enum Abs {
     Check(Check)
     /// A word that has `value` in bits `lo` to `hi`, and anything in the others.
     Part { lo: u8, hi: u8, value: u8 }
+    /// One of `count` places in a table, `step` apart, that the selector chooses.
+    Rows { at: u32, step: u32, count: u32 }
+    /// Argument number so-and-so, as `Input` but known again when it is tested.
+    Arg(u8)
+    /// Tells whether that argument is below a length or a fixed limit: non-zero when so if `within`, zero when so otherwise.
+    Below { arg: u8, within: bool }
+    /// An argument that passed such a test.
+    Index
+    /// The slot `base` or one counted from it by no more than a length: an item of an array. `chosen` by the caller.
+    Around { base: uint.U256, chosen: bool }
 }
 
 /// One path in progress.
@@ -57,6 +67,8 @@ priv struct Path {
     /// A slot that could be a lock's was written, so what is read from now on may not be what was there at first.
     stored: bool
     locks: Vec<Lock>
+    /// The first word of memory.
+    scratch: Abs
 }
 
 /// What the walk met; `visit` sees each opcode with its operands, top first.
@@ -71,9 +83,11 @@ priv const MAX_STEPS: u64 = 300_000
 priv const MAX_OPEN: u64 = 1024
 /// What the EVM allows; code that goes beyond halts there.
 priv const MAX_STACK: u64 = 1024
-/// How often a place is followed with other constants on the stack before they are forgotten. A loop that counts would
-/// otherwise never come back to a state seen before.
+/// How often a place is followed with other constants on the stack before they are forgotten. A loop
+/// that counts would otherwise never come back to a state seen before.
 priv const MAX_CONSTANTS: u64 = 4
+/// The longest table whose every row is followed.
+priv const MAX_ROWS: u64 = 1024
 
 priv fn jump_targets(code: [u8]) -> Vec<bool> {
     let out: Vec<bool> = Vec.filled(code.len(), false)
@@ -138,7 +152,61 @@ priv fn binary(op: u8, a: Abs, b: Abs) -> Abs {
         }
     }
     if lock_binary(op, a, b) is .Some(v) { return v }
+    if rows(op, a, b) is .Some(v) { return v }
+    if item(op, a, b) is .Some(v) { return v }
     plain_binary(op, plain(a), plain(b))
+}
+
+/// Steps on the way from an argument to the slot of an array's item.
+priv fn item(op: u8, a: Abs, b: Abs) -> Option<Abs> {
+    if op == 0x10 && a is .Arg(arg) && limits(b) { return .Some(.Below { arg, within: true }) }
+    if op == 0x11 && b is .Arg(arg) && limits(a) { return .Some(.Below { arg, within: true }) }
+    let (one, other) = if b is .Const(_) { (a, b) } else { (b, a) }
+    let .Const(c) = other else { return .None }
+    // Items take a few slots each.
+    let few = c.bit_len() <= 16
+    match op {
+        0x01 => match one {
+            .Index => .Some(.Around { base: c, chosen: true })
+            // The start of an array is a hash. Near a small number, a stored value could reach anything.
+            .Stored | .Word(_) if c.bit_len() > 128 => .Some(.Around { base: c, chosen: false })
+            .Around { base, chosen } => .Some(.Around { base: base.wrapping_add(c), chosen })
+            _ => .None
+        }
+        0x02 => if one is .Index && few { .Some(.Index) } else { .None }
+        0x1b => if b is .Index && a is .Const(n) && n.to_u64_saturating() <= 16 { .Some(.Index) } else { .None }
+        0x03 => if a is .Around { base, chosen } && few { .Some(.Around { base: base.wrapping_sub(c), chosen }) } else { .None }
+        _ => .None
+    }
+}
+
+/// Whether what is below this is small. A length takes a write for each item, so none comes near 2^64.
+priv fn limits(x: Abs) -> bool {
+    match x {
+        .Const(c) => c.bit_len() <= 64
+        .Stored | .Word(_) | .CallerEntry => true
+        _ => false
+    }
+}
+
+/// A selector hashed to a row, as Vyper does from 0.3.10 on, and where that row is.
+priv fn rows(op: u8, a: Abs, b: Abs) -> Option<Abs> {
+    if op == 0x06 && a is .Selector | .Unknown && b is .Const(n) && !n.is_zero() && n.to_u64_saturating() <= MAX_ROWS {
+        return .Some(.Rows { at: 0, step: 1, count: n.low_u64().to_u32() })
+    }
+    let (one, other) = if a is .Rows { .. } { (a, b) } else { (b, a) }
+    let .Rows { at, step, count } = one else { return .None }
+    let .Const(c) = other else { return .None }
+    let n = c.to_u64_saturating()
+    let (first, apart) = match op {
+        0x01 => (at.to_u64().saturating_add(n), step.to_u64())
+        0x02 => (at.to_u64().saturating_mul(n), step.to_u64().saturating_mul(n))
+        0x1b if b is .Rows { .. } && n < 24 => (at.to_u64() << n, step.to_u64() << n)
+        _ => return .None
+    }
+    // No code is that long.
+    if first >= 1 << 24 || apart >= 1 << 24 { return .None }
+    .Some(.Rows { at: first.to_u32(), step: apart.to_u32(), count })
 }
 
 priv fn plain_binary(op: u8, a: Abs, b: Abs) -> Abs {
@@ -163,6 +231,9 @@ priv fn plain_binary(op: u8, a: Abs, b: Abs) -> Abs {
     // Non-zero only when both are; and moving the bits keeps zero apart from the rest. Anything else says less.
     if op == 0x16 && (a is .CallerTest(e) && e) { return a }
     if op == 0x16 && (b is .CallerTest(e) && e) { return b }
+    // With a test of the call data's length as well, it still holds for no other selector.
+    if op == 0x16 && (a is .Match { equal, .. } && equal) { return a }
+    if op == 0x16 && (b is .Match { equal, .. } && equal) { return b }
     if (op == 0x1b || op == 0x1c) && b is .CallerTest(_) && x is .Some(_) { return b }
     if tests && (a is .Origin || b is .Origin) { return .OriginTest }
     if a is .OriginTest || b is .OriginTest { return .OriginTest }
@@ -211,6 +282,7 @@ priv fn apply(mut p: Path, op: u8) {
             .Selector => .Match { selector: 0, equal: true }
             .CallerTest(equal) => .CallerTest { equal: !equal }
             .Caller | .Origin => .Unknown
+            .Below { arg, within } => .Below { arg, within: !within }
             x => if as_check(x) is .Some(c) { .Check(inverse(c)) } else { plain(x) }
         }
         0x19 => if peek(p, 0) is .Const(c) { .Const(c.bit_not()) } else { .Unknown }
@@ -218,13 +290,20 @@ priv fn apply(mut p: Path, op: u8) {
             let made = p.caller_in_memory
             p.caller_in_memory = false
             // Two words, as for a mapping. What is made of one may be a lock's own slot, worked out on the way.
-            if made { .CallerKey } else if peek(p, 1) == .Const(uint.U256.from_u64(64)) { .Hash } else { .Unknown }
+            if made { .CallerKey } else if peek(p, 1) == .Const(uint.U256.from_u64(64)) { .Hash } else if peek(p, 0) == .Const(uint.U256.ZERO) && peek(p, 1) == .Const(uint.U256.from_u64(32)) {
+                match p.scratch {
+                    .Const(c) => .Const(stiletto.codec.keccak_word(c.to_be_bytes()))
+                    .Hash | .CallerKey => .Hash
+                    _ => .Unknown
+                }
+            } else { .Unknown }
         }
         0x30 => .This
         0x32 => .Origin
         0x33 => .Caller
-        0x35 => if peek(p, 0) == .Const(uint.U256.ZERO) { .Head } else { .Input }
+        0x35 => argument(peek(p, 0))
         0x40 | 0x44 => .Chance
+        0x51 => if peek(p, 0) == .Const(uint.U256.ZERO) && p.scratch is .Const(_) { p.scratch } else { .Unknown }
         0x54 | 0x5c => load(p, op == 0x5c, peek(p, 0))
         0x5f => .Const(uint.U256.ZERO)
         0x58 => .Const(uint.U256.from_u64(p.pc))
@@ -232,6 +311,7 @@ priv fn apply(mut p: Path, op: u8) {
         _ => if op >= 0x01 && op < 0x20 && effect(op).0 == 2 { binary(op, peek(p, 0), peek(p, 1)) } else { .Unknown }
     }
     if op == 0x52 && peek(p, 1) is .Caller { p.caller_in_memory = true }
+    write_memory(mut p, op)
     // 2300 gas, the stipend of `transfer` and `send`, is too little to call back.
     if op == 0xf1 || op == 0xf2 {
         let stipend = peek(p, 0) is .Const(g) && g.lt(uint.U256.from_u64(2301))
@@ -244,6 +324,61 @@ priv fn apply(mut p: Path, op: u8) {
     if p.called { p.locks.clear() }
     let (pops, pushes) = effect(op)
     if pushes == 1 { replace(mut p, pops, v) } else { p.stack.truncate(p.stack.len() - std.num.min(pops, p.stack.len())) }
+}
+
+/// What CALLDATALOAD gives.
+priv fn argument(at: Abs) -> Abs {
+    let .Const(c) = at else { return .Input }
+    let n = c.to_u64_saturating()
+    if n == 0 { .Head } else if n % 32 == 4 && n < 32 * 256 { .Arg((n / 32).to_u8()) } else { .Input }
+}
+
+/// Keeps `scratch` right when `op` writes to memory.
+priv fn write_memory(mut p: Path, op: u8) {
+    // Where the operands have the place and the length.
+    let (to, size): (u64, Option<u64>) = match op {
+        0x52 | 0x53 => (0, .None)
+        0x37 | 0x39 | 0x3e | 0x5e => (0, .Some(2))
+        0x3c => (1, .Some(3))
+        0xf1 | 0xf2 => (5, .Some(6))
+        0xf4 | 0xfa => (4, .Some(5))
+        _ => return
+    }
+    if size is .Some(i) && peek(p, i) is .Const(n) && n.is_zero() { return }
+    let .Const(at) = peek(p, to) else {
+        p.scratch = .Unknown
+        return
+    }
+    if at.to_u64_saturating() < 32 { p.scratch = if op == 0x52 && at.is_zero() && peek(p, 1) is .Const(_) | .Hash | .CallerKey { peek(p, 1) } else { .Unknown } }
+}
+
+/// Follows a CODECOPY into the first word of memory: one path for each row it may read. False for any other.
+priv fn read_table(mut p: Path, code: [u8], mut open: Vec<Path>, mut whole: bool) -> bool {
+    let .Const(word) = p.scratch else { return false }
+    let .Const(to) = peek(p, 0) else { return false }
+    let .Const(size) = peek(p, 2) else { return false }
+    let at = to.to_u64_saturating()
+    let len = size.to_u64_saturating()
+    if at > 32 || len > 32 - at { return false }
+    let (from, step, count): (u64, u64, u64) = match peek(p, 1) {
+        .Const(c) => (c.to_u64_saturating(), 0, 1)
+        .Rows { at, step, count } => (at.to_u64(), step.to_u64(), count.to_u64())
+        _ => return false
+    }
+    p.stack.truncate(p.stack.len() - 3)
+    p.pc += 1
+    for i in 0..count {
+        let bytes = word.to_be_bytes()
+        for k in 0..len {
+            let x = from.saturating_add(i * step + k)
+            bytes[at + k] = if x < code.len() { code[x] } else { 0 }
+        }
+        p.scratch = .Const(uint.U256.from_be_bytes(bytes))
+        // The last one is followed at once.
+        if i + 1 == count { break }
+        if open.len() < MAX_OPEN { open.push(p.clone()) } else { whole = false }
+    }
+    true
 }
 
 /// DUPN, SWAPN and EXCHANGE. False for an operand that halts.
@@ -273,53 +408,68 @@ priv fn state_of(p: Path) -> stiletto.codec.B256 {
     b.push((if p.guarded { 1 } else { 0 }) | (if p.called { 2 } else { 0 }) | (if p.caller_in_memory { 4 } else { 0 }) | (if p.stored { 8 } else { 0 }))
     b.push(p.locks.len().to_u8())
     for l in p.locks { push_lock(mut b, l) }
-    for i in 0..p.stack.len() {
-        match p.stack[i] {
-            .Unknown => b.push(0)
-            .Const(c) => {
-                let low = c.to_u64_saturating()
-                // Most are places to return to, and most of a scan's time goes here.
-                if low < 65536 { b.push_bytes([100, (low >> 8).to_u8(), (low & 255).to_u8()]) } else {
-                    let n = c.byte_len()
-                    b.push(100 + n.to_u8())
-                    b.push_bytes(c.to_be_bytes()[32 - n..])
-                }
+    push_abs(mut b, p.scratch)
+    for x in p.stack { push_abs(mut b, x) }
+    stiletto.codec.keccak(b)
+}
+
+/// As many bytes as the first one tells.
+priv fn push_abs(mut b: Vec<u8>, x: Abs) {
+    match x {
+        .Unknown => b.push(0)
+        .Const(c) => {
+            let low = c.to_u64_saturating()
+            // Most are places to return to, and most of a scan's time goes here.
+            if low < 65536 { b.push_bytes([100, (low >> 8).to_u8(), (low & 255).to_u8()]) } else {
+                let n = c.byte_len()
+                b.push(100 + n.to_u8())
+                b.push_bytes(c.to_be_bytes()[32 - n..])
             }
-            .Head => b.push(1)
-            .Selector => b.push(2)
-            .Match { selector, equal } => {
-                b.push(if equal { 3 } else { 4 })
-                b.push_u32_be(selector)
-            }
-            .Input => b.push(5)
-            .Indexed => b.push(99)
-            .Caller => b.push(6)
-            .Origin => b.push(7)
-            .CallerTest(equal) => b.push(if equal { 8 } else { 9 })
-            .OriginTest => b.push(10)
-            .CallerKey => b.push(11)
-            .CallerEntry => b.push(12)
-            .Stored => b.push(13)
-            .Success(at) => {
-                b.push(14)
-                b.push_u32_be(at)
-            }
-            .Chance => b.push(15)
-            .This => b.push(16)
-            .Hash => b.push(17)
-            .Apart => b.push(18)
-            .Word(f) => {
-                b.push_bytes([19, f.lo, f.hi, f.shift])
-                push_slot(mut b, f.slot, f.transient)
-            }
-            .Check(c) => {
-                b.push(20)
-                push_check(mut b, c)
-            }
-            .Part { lo, hi, value } => b.push_bytes([21, lo, hi, value])
+        }
+        .Head => b.push(1)
+        .Selector => b.push(2)
+        .Match { selector, equal } => {
+            b.push(if equal { 3 } else { 4 })
+            b.push_u32_be(selector)
+        }
+        .Input => b.push(5)
+        .Indexed => b.push(99)
+        .Caller => b.push(6)
+        .Origin => b.push(7)
+        .CallerTest(equal) => b.push(if equal { 8 } else { 9 })
+        .OriginTest => b.push(10)
+        .CallerKey => b.push(11)
+        .CallerEntry => b.push(12)
+        .Stored => b.push(13)
+        .Success(at) => {
+            b.push(14)
+            b.push_u32_be(at)
+        }
+        .Chance => b.push(15)
+        .This => b.push(16)
+        .Hash => b.push(17)
+        .Apart => b.push(18)
+        .Word(f) => {
+            b.push_bytes([19, f.lo, f.hi, f.shift])
+            push_slot(mut b, f.slot, f.transient)
+        }
+        .Check(c) => {
+            b.push(20)
+            push_check(mut b, c)
+        }
+        .Part { lo, hi, value } => b.push_bytes([21, lo, hi, value])
+        .Rows { at, step, count } => {
+            b.push(22)
+            for n in [at, step, count] { b.push_u32_be(n) }
+        }
+        .Arg(i) => b.push_bytes([23, i])
+        .Below { arg, within } => b.push_bytes([24, arg, if within { 1 } else { 0 }])
+        .Index => b.push(25)
+        .Around { base, chosen } => {
+            b.push(if chosen { 26 } else { 27 })
+            push_slot(mut b, base, false)
         }
     }
-    stiletto.codec.keccak(b)
 }
 
 priv fn is_target(x: uint.U256, targets: Vec<bool>) -> bool {
@@ -327,19 +477,32 @@ priv fn is_target(x: uint.U256, targets: Vec<bool>) -> bool {
     at < targets.len() && targets[at]
 }
 
+/// A name for this place and where it returns to: a helper called from many places is no loop.
+priv fn context_of(p: Path, targets: Vec<bool>) -> u64 {
+    let out = p.pc
+    for x in p.stack { if x is .Const(c) && is_target(c, targets) { out = (out.rotate_left(5) ^ c.low_u64()).wrapping_mul(0x9e3779b97f4a7c15) } }
+    out
+}
+
 /// Forgets constants that cannot be return addresses, and what was known of stored words.
 priv fn widen(mut p: Path, targets: Vec<bool>) {
     let closed = locked(p)
+    p.scratch = .Unknown
     for i in 0..p.stack.len() {
         match p.stack[i] {
             .Const(c) => if !is_target(c, targets) { p.stack[i] = if closed { beside(p, c) } else { .Unknown } }
             .Hash | .Apart => if !closed { p.stack[i] = .Unknown }
             .This => p.stack[i] = .Unknown
             .Word(_) | .Check(_) | .Part { .. } => p.stack[i] = .Stored
+            .Rows { .. } => p.stack[i] = .Unknown
+            .Around { base, .. } => p.stack[i] = if closed && !near_lock(p, base) { .Apart } else { plain(p.stack[i]) }
             _ => {}
         }
     }
 }
+
+/// The argument is below a limit on this way.
+priv fn settle(mut p: Path, arg: u8) { for i in 0..p.stack.len() { if p.stack[i] == .Arg(arg) { p.stack[i] = .Index } } }
 
 /// Without this, a write to a variable whose slot was forgotten might have been one to the lock.
 priv fn beside(p: Path, c: uint.U256) -> Abs {
@@ -348,8 +511,9 @@ priv fn beside(p: Path, c: uint.U256) -> Abs {
 }
 
 /// Follows every path from `first` until each comes back to a state already followed. False when it had to stop before
-/// that, or met a jump whose target it cannot tell. `budget` is what is left of the steps for a whole scan.
-priv fn walk<V: Visitor>(code: [u8], targets: Vec<bool>, move first: Path, mut v: V, mut budget: u64) -> bool {
+/// that, or met a jump whose target it cannot tell. `budget` is what is left of the steps for a whole scan. A `fine` walk
+/// forgets less, and may need so many more steps that it sees less of a large function.
+priv fn walk<V: Visitor>(code: [u8], targets: Vec<bool>, move first: Path, fine: bool, mut v: V, mut budget: u64) -> bool {
     let whole = true
     let open: Vec<Path> = [first]
     let seen: Map<stiletto.codec.B256, bool> = Map.new()
@@ -362,8 +526,9 @@ priv fn walk<V: Visitor>(code: [u8], targets: Vec<bool>, move first: Path, mut v
             left -= 1
             let op = code[p.pc]
             if op == 0x5b {
-                let count = visits.get_cloned(p.pc) ?? 0
-                visits.insert(p.pc, count + 1)
+                let here = if fine { context_of(p, targets) } else { p.pc }
+                let count = visits.get_cloned(here) ?? 0
+                visits.insert(here, count + 1)
                 if count >= MAX_CONSTANTS { widen(mut p, targets) }
                 let state = state_of(p)
                 if seen.contains(state) { break }
@@ -403,6 +568,7 @@ priv fn walk<V: Visitor>(code: [u8], targets: Vec<bool>, move first: Path, mut v
                 taken.pc = target
                 // Only the side where the caller is the right one is closed to others.
                 if condition is .CallerTest(equal) { if equal { taken.guarded = true } else { p.guarded = true } }
+                if condition is .Below { arg, within } { if within { settle(mut taken, arg) } else { settle(mut p, arg) } }
                 if as_check(condition) is .Some(c) && valid && may_lock(p) {
                     p.pc += 1
                     note_check(code, targets, c, mut taken, mut p, mut left)
@@ -420,6 +586,7 @@ priv fn walk<V: Visitor>(code: [u8], targets: Vec<bool>, move first: Path, mut v
                 p.pc += 2
                 continue
             }
+            if op == 0x39 && read_table(mut p, code, mut open, mut whole) { continue }
             apply(mut p, op)
             p.pc += 1
         }

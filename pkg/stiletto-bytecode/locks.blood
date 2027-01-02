@@ -31,7 +31,9 @@ priv const MAX_REVERT: u64 = 512
 priv fn plain(x: Abs) -> Abs {
     match x {
         .Word(_) | .Check(_) | .Part { .. } => .Stored
-        .Hash | .Apart | .This => .Unknown
+        .Hash | .Apart | .This | .Rows { .. } => .Unknown
+        .Arg(_) | .Below { .. } | .Index => .Input
+        .Around { chosen, .. } => if chosen { .Indexed } else { .Stored }
         _ => x
     }
 }
@@ -72,7 +74,7 @@ priv fn lock_binary(op: u8, a: Abs, b: Abs) -> Option<Abs> {
     let (one, other) = if b is .Const(_) || a is .Part { .. } { (a, b) } else { (b, a) }
     // A caller who chooses the distance from a key could reach any slot.
     if op == 0x01 && (one is .Hash | .CallerKey || other is .Hash | .CallerKey) {
-        return if one is .Input | .Indexed | .Head | .Chance || other is .Input | .Indexed | .Head | .Chance { .None } else { .Some(.Hash) }
+        return if far(one) || far(other) { .None } else { .Some(.Hash) }
     }
     let tests = op == 0x14 || op == 0x03 || op == 0x18
     if tests && one is .This { return own_check(other, op == 0x14) }
@@ -94,6 +96,8 @@ priv fn lock_binary(op: u8, a: Abs, b: Abs) -> Option<Abs> {
         _ => .None
     }
 }
+
+priv fn far(x: Abs) -> bool { !(x is .Index | .Around { .. }) && plain(x) is .Input | .Indexed | .Head | .Chance }
 
 priv fn moved(f: Field, by: u64) -> Option<Abs> {
     let to = f.shift.to_u64() + std.num.min(by, 256)
@@ -148,6 +152,7 @@ priv fn store(mut p: Path, transient: bool, slot: Abs, v: Abs) {
     for i in 0..p.locks.len() {
         let c = p.locks[i].check
         if c.transient != transient || slot is .Const(s) && s != c.slot { continue }
+        if slot is .Around { base, .. } && apart(base, c.slot) { continue }
         p.locks[i] = Lock { check: c, value: if slot is .Const(_) { refused(c, v) } else { .Unknown } }
     }
 }
@@ -176,6 +181,14 @@ priv fn refused(c: Check, v: Abs) -> Abs {
     if differs.is_zero() { return .Unknown }
     let at = differs.trailing_zeros()
     .Part { lo: at.to_u8(), hi: at.to_u8(), value: (bits.shr(at).low_u64() & 1).to_u8() }
+}
+
+/// Whether counting up from `base` does not come to `slot`.
+priv fn apart(base: uint.U256, slot: uint.U256) -> bool { slot.wrapping_sub(base).bit_len() > 80 }
+
+priv fn near_lock(p: Path, base: uint.U256) -> bool {
+    for l in p.locks { if !apart(base, l.check.slot) { return true } }
+    false
 }
 
 priv fn locked(p: Path) -> bool {

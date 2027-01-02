@@ -23,11 +23,11 @@ impl Visitor for Finder {
 /// Steps for one scan, all functions together. A few million a second are followed.
 priv const SCAN_STEPS: u64 = 4_000_000
 
-priv fn entry_path() -> Path { Path { pc: 0, stack: [], guarded: false, called: false, caller_in_memory: false, stored: false, locks: [] } }
+priv fn entry_path() -> Path { Path { pc: 0, stack: [], guarded: false, called: false, caller_in_memory: false, stored: false, locks: [], scratch: .Const(uint.U256.ZERO) } }
 
 priv fn find_functions(code: [u8], targets: Vec<bool>, mut budget: u64) -> Finder {
     let f = Finder { found: [], paths: [], whole: true }
-    let whole = walk(code, targets, entry_path(), mut f, mut budget)
+    let whole = walk(code, targets, entry_path(), false, mut f, mut budget)
     f.whole = whole
     f
 }
